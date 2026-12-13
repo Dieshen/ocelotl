@@ -325,3 +325,24 @@ the ignored proof locally. The tensor contract uses OpenAI Whisper state-dict
 names as the canonical Ocelotl contract; aliases for HF/Burn-converted
 safetensors names should be added only after a local `model.safetensors`
 manifest proves the needed alternate names.
+
+## Parakeet TDT Decode On The Backend
+
+The prediction network's LSTM runs its two gate GEMVs through the selected
+`KernelBackend` (`ocelotl_kernels::recurrent::lstm_step`), so on the AVX2 backend
+it is no longer bit-identical to the Scalar oracle.
+
+- **Kernel contract, default-on**:
+  `ocelotl_kernels::recurrent::tests::lstm_step_through_avx2_matches_the_scalar_oracle_at_parakeet_size`
+  compares AVX2 against Scalar at hidden = input = 640 on bug-amplifying data and
+  requires `h` and `c` within `1e-5` relative, the same bound as the AVX2 linear
+  it is built on (sigmoid and tanh have derivative at most 1). Observed:
+  `2.4e-7`. Tightening the bound to `1e-12` fails, so the two paths do differ.
+- **End to end, opt-in local execution**: `crates/models/tests/parakeet_decoder_parity.rs`
+  stays token- and frame-exact against the reference decode on the AVX2 backend;
+  the per-step prediction output is within `6.9e-7` of the reference.
+- **Blank-step reuse is exact by construction**: after a blank, the fed token and
+  the committed state are unchanged, so `greedy_decode` reuses the previous
+  prediction output instead of recomputing it. `TdtDecode::prednet_evals` counts
+  evaluations; `blank_steps_reuse_the_prediction_network_output` and
+  `every_emission_re_evaluates_the_prediction_network` pin both sides.
