@@ -161,7 +161,7 @@ fn load_k_quant_tensor_from_manifest(
         })?;
     if !matches!(
         tensor.tensor_type,
-        GgmlTensorType::Q4K | GgmlTensorType::Q5K | GgmlTensorType::Q6K
+        GgmlTensorType::Q4K | GgmlTensorType::Q5K | GgmlTensorType::Q6K | GgmlTensorType::Q8_0
     ) {
         return Err(unsupported_gguf_k_quant_tensor_type(
             tensor.tensor_type,
@@ -195,7 +195,7 @@ fn load_tensor_bytes(
         GgmlTensorType::F32 => (SupportedDtype::F32, decode_f32(&data, path, tensor_name)?),
         GgmlTensorType::F16 => (SupportedDtype::F16, decode_f16(&data, path, tensor_name)?),
         GgmlTensorType::BF16 => (SupportedDtype::BF16, decode_bf16(&data, path, tensor_name)?),
-        GgmlTensorType::Q4K | GgmlTensorType::Q5K | GgmlTensorType::Q6K
+        GgmlTensorType::Q4K | GgmlTensorType::Q5K | GgmlTensorType::Q6K | GgmlTensorType::Q8_0
             if mode == GgufValueMode::DenseOrKQuantized =>
         {
             let element_count = element_count_from_shape(path, tensor)?;
@@ -250,7 +250,7 @@ fn unsupported_gguf_tensor_type(
 ) -> OcelotlError {
     let mut supported = vec!["F32".into(), "F16".into(), "BF16".into()];
     if mode == GgufValueMode::DenseOrKQuantized {
-        supported.extend(["Q4K".into(), "Q5K".into(), "Q6K".into()]);
+        supported.extend(["Q4K".into(), "Q5K".into(), "Q6K".into(), "Q8_0".into()]);
     }
     OcelotlError::from(UnsupportedError {
         feature: "gguf_tensor_type".to_string(),
@@ -420,6 +420,7 @@ fn dequantize_k_quant_payload_f32(
         GgmlTensorType::Q4K => dequantize_q4_k_blocks(data, &mut values),
         GgmlTensorType::Q5K => dequantize_q5_k_blocks(data, &mut values),
         GgmlTensorType::Q6K => dequantize_q6_k_blocks(data, &mut values),
+        GgmlTensorType::Q8_0 => dequantize_q8_0_blocks(data, &mut values),
         other => {
             return Err(unsupported_gguf_tensor_type(
                 other,
@@ -554,6 +555,14 @@ fn get_scale_min_k4(index: usize, scales: &[u8]) -> (u8, u8) {
             (scales[index + 4] & 0x0f) | ((scales[index - 4] >> 6) << 4),
             (scales[index + 4] >> 4) | ((scales[index] >> 6) << 4),
         )
+    }
+}
+
+/// `block_q8_0`: an f16 scale `d` then 32 int8 values; value = `d * q`.
+fn dequantize_q8_0_blocks(data: &[u8], values: &mut Vec<f32>) {
+    for block in data.chunks_exact(34) {
+        let d = f16_le_at(block, 0);
+        values.extend(block[2..34].iter().map(|&q| d * f32::from(q as i8)));
     }
 }
 
@@ -1214,6 +1223,53 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// One `block_q8_0`: an f16 scale then 32 int8 values. Scale 0.5 (0x3800) is
+    /// exact in f16 and f32, so every dequantized value is exactly `0.5 * q`.
+    fn q8_0_block() -> Vec<u8> {
+        let mut block = vec![0x00, 0x38];
+        block.extend((0..32).map(|i| (i as i8 - 16) as u8));
+        block
+    }
+
+    #[test]
+    fn load_gguf_tensor_dequantized_f32_loads_q8_0_values() {
+        let path = tmp_path("q8_0_dequant");
+        write_fixture(
+            &path,
+            &[FixtureTensor {
+                name: "q8.weight",
+                shape: &[32],
+                raw_type: 8,
+                payload: q8_0_block(),
+            }],
+        );
+        let loaded = load_gguf_tensor_dequantized_f32(&path, "q8.weight")
+            .expect("load dequantized Q8_0 tensor");
+        let expected: Vec<f32> = (0..32).map(|i| 0.5 * (i as f32 - 16.0)).collect();
+        assert_eq!(loaded.shape, vec![32]);
+        assert_eq!(loaded.values, expected);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn load_gguf_k_quant_tensor_bytes_returns_q8_0_blocks_untouched() {
+        let path = tmp_path("q8_0_raw");
+        write_fixture(
+            &path,
+            &[FixtureTensor {
+                name: "q8.weight",
+                shape: &[32],
+                raw_type: 8,
+                payload: q8_0_block(),
+            }],
+        );
+        let loaded =
+            load_gguf_k_quant_tensor_bytes(&path, "q8.weight").expect("load raw Q8_0 bytes");
+        assert_eq!(loaded.tensor_type, GgmlTensorType::Q8_0);
+        assert_eq!(loaded.shape, vec![32]);
+        assert_eq!(loaded.data, q8_0_block());
+        let _ = std::fs::remove_file(path);
+    }
     #[test]
     fn load_gguf_tensors_dequantized_f32_loads_dense_and_quantized_values() {
         let path = tmp_path("many_dequant");
