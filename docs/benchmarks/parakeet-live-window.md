@@ -205,3 +205,31 @@ rounds:
 | WER / words | 31.59% / 1065 | 31.59% / 1065, transcript identical |
 
 nemo-speech on CUDA does 0.103 s p50 on these windows (WER 31.80%).
+
+## CPU subsampler, channel-last
+
+The CPU subsampler took about 81 ms per window, timed by stage: the two 1x1
+convolutions sat between single-threaded transposes of 3M values each (pw1
+27.5 ms), the first depthwise conv ran at about 1 GMAC/s (26.8 ms), and the
+first conv was an im2col GEMM with K = 9 (11.6 ms). It now runs channel-last
+like the device subsampler: the 1x1 convolutions are linears over
+`[pixels][256]` with no transposes, and the strided convolutions loop taps
+outermost and channels innermost, in output-row chunks on the pool. Stage
+total about 22 ms.
+
+Same 23 windows, CPU encoder, the previous build and this one interleaved over
+six rounds. A background load of about 13% (indexer, antivirus, another
+session's `cargo-sweep`) was running and could not be stopped; this build won
+every round:
+
+| 15 s window, CPU | before | after |
+|---|---|---|
+| end to end p50, median of 6 (range) | 0.651 s (0.624-0.676) | **0.612 s** (0.579-0.623) |
+| max, median of 6 | 0.706 s | 0.644 s |
+| mel + subsample + encoder (`encode_p50_s`) | 0.586 s | 0.540 s |
+| WER / words | 31.59% / 1065 | 31.59% / 1065, transcript identical |
+
+nemo-speech's CPU sidecar does 0.688 s p50 on these windows (WER 31.66%).
+That figure is measured through the sidecar, and its timer includes the
+harness serializing each 4.4 MB request to JSON in Python (63.9 ms p50,
+measured on its own). ocelotl's figures are in-process.
