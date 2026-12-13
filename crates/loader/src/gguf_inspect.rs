@@ -252,6 +252,11 @@ impl GgmlTensorType {
                 block_element_count: 256,
                 block_byte_len: 210,
             }),
+            // block_q8_0 = half d + int8 qs[QK8_0], QK8_0 = 32: 34 bytes.
+            Self::Q8_0 => Some(GgmlQuantLayout {
+                block_element_count: 32,
+                block_byte_len: 34,
+            }),
             _ => None,
         }
     }
@@ -1559,6 +1564,14 @@ mod tests {
             Some(GgmlQuantLayout {
                 block_element_count: 256,
                 block_byte_len: 210
+            })
+        );
+        // block_q8_0 = half d + int8 qs[32] = 34 bytes per 32 values.
+        assert_eq!(
+            GgmlTensorType::Q8_0.quant_layout(),
+            Some(GgmlQuantLayout {
+                block_element_count: 32,
+                block_byte_len: 34
             })
         );
         assert_eq!(GgmlTensorType::F32.quant_layout(), None);

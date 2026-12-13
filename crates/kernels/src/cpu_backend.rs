@@ -387,6 +387,17 @@ impl KernelBackend for CpuKernelBackend {
         self.pool.as_deref()
     }
 
+    fn linear_q8_0(
+        &self,
+        x: &[f32],
+        rows: usize,
+        matrix: Q8_0MatrixRef<'_>,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+    ) -> Result<()> {
+        linear_q8_0_backend(self.pool.as_deref(), self.mode, x, rows, matrix, bias, out)
+    }
+
     fn matmul(
         &self,
         a: &[f32],
