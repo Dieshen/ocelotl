@@ -25,6 +25,7 @@
 //! benchmarking a workaround against a broken baseline.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use ocelotl_core::{OcelotlError, Result, RuntimeError};
 use ocelotl_kernels::{KernelBackend, LinearWeight};
@@ -39,6 +40,7 @@ use super::decoder::{
     JointWeights, LstmLayerWeights, PRED_LAYERS, PredNetWeights, TdtConfig, TdtDecode,
     greedy_decode,
 };
+use super::device_encoder::DeviceEncoder;
 use super::encoder::{BlockWeights, EncoderShape, encode};
 use super::subsample::{SubsampleWeights, subsample, subsampled_frames};
 
@@ -496,6 +498,9 @@ pub struct ParakeetModel {
     weights: ParakeetWeights,
     shape: EncoderShape,
     config: TdtConfig,
+    /// When set, the Conformer stack runs here (for example on a GPU) while
+    /// the frontend, subsampler and decoder keep the caller's backend.
+    device_encoder: Option<Arc<DeviceEncoder>>,
 }
 
 impl ParakeetModel {
@@ -504,7 +509,24 @@ impl ParakeetModel {
             weights,
             shape: EncoderShape::default(),
             config: TdtConfig::default(),
+            device_encoder: None,
         }
+    }
+
+    /// Run the encoder stack on `backend`, with its weights placed there once.
+    /// Everything else still runs on the backend passed to each call.
+    pub fn with_device_encoder(mut self, backend: Arc<dyn KernelBackend>) -> Result<Self> {
+        self.device_encoder = Some(Arc::new(DeviceEncoder::place(
+            &self.weights.blocks,
+            self.shape,
+            backend,
+        )?));
+        Ok(self)
+    }
+
+    /// The placed encoder, if [`Self::with_device_encoder`] was used.
+    pub fn device_encoder(&self) -> Option<&DeviceEncoder> {
+        self.device_encoder.as_deref()
     }
 
     pub fn from_safetensors(path: &Path) -> Result<Self> {
@@ -576,6 +598,9 @@ impl ParakeetModel {
         )?;
         let mut hidden = subsampled.values;
         let frames = subsampled.frames;
+        if let Some(device) = &self.device_encoder {
+            return Ok((device.encode(&hidden, frames)?, frames));
+        }
         encode(
             &mut hidden,
             frames,

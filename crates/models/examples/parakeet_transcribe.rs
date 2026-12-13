@@ -12,6 +12,12 @@
 //!   workload from the whole file: at ~188 encoder rows per 15 s window,
 //!   per-call costs that vanish in a long file dominate.
 //!
+//! `OCELOTL_PARAKEET_ENCODER=gpu` runs the encoder stack device-resident on the GPU
+//! (build with `--features cubecl-vulkan` for tensor cores, or `cubecl-wgpu`); the
+//! frontend, subsampler and decoder stay on the CPU backend. In window mode the
+//! first window is reported on its own (`first_window_s`): GPU pipeline compilation
+//! lands there, and a live caption shows it.
+//!
 //! Model load is timed separately and excluded from both. Text comes from
 //! `ocelotl-tokenizer`'s `JsonTokenizer`, the same path
 //! `tests/parakeet_text_parity.rs` pins to the reference transcript.
@@ -119,6 +125,11 @@ fn run(args: &[String]) -> Result<(), String> {
         ParakeetModel::from_safetensors(path)
     }
     .map_err(|e| e.to_string())?;
+    let model = place_encoder(model)?;
+    let encoder = model
+        .device_encoder()
+        .map_or("cpu", |d| d.linear_kind())
+        .to_string();
     let load_s = t.elapsed().as_secs_f64();
 
     if window_s > 0.0 {
@@ -127,9 +138,11 @@ fn run(args: &[String]) -> Result<(), String> {
         let first = windows
             .first()
             .ok_or_else(|| format!("audio is shorter than one {window_s} s window"))?;
+        let t = Instant::now();
         model
             .decode_audio(first, &backend)
-            .map_err(|e| e.to_string())?; // warm-up
+            .map_err(|e| e.to_string())?; // warm-up, reported on its own
+        let first_window_s = t.elapsed().as_secs_f64();
         let mut lat = Vec::with_capacity(windows.len());
         let mut words = 0usize;
         let mut transcript = Vec::with_capacity(windows.len());
@@ -143,12 +156,24 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         let mut sorted = lat.clone();
         sorted.sort_by(f64::total_cmp);
+        // A second, separate pass timing frontend + subsampler + encoder only,
+        // so the end-to-end numbers above are not perturbed by it. Decode is
+        // the difference.
+        let mut enc = Vec::with_capacity(windows.len());
+        for w in &windows {
+            let t = Instant::now();
+            model.encode_audio(w, &backend).map_err(|e| e.to_string())?;
+            enc.push(t.elapsed().as_secs_f64());
+        }
+        enc.sort_by(f64::total_cmp);
         let out = serde_json::json!({
             "mode": "windows", "model": weights, "backend": "avx2", "threads": threads,
-            "window_s": window_s, "windows": windows.len(), "load_s": load_s,
+            "encoder": encoder, "window_s": window_s, "windows": windows.len(),
+            "load_s": load_s, "first_window_s": first_window_s,
             "lat_mean_s": lat.iter().sum::<f64>() / lat.len() as f64,
             "lat_p50_s": sorted[sorted.len() / 2],
             "lat_max_s": sorted[sorted.len() - 1],
+            "encode_p50_s": enc[enc.len() / 2],
             "words": words,
             "text": transcript.join(" "),
         });
@@ -176,7 +201,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let transcript = text(&tokenizer, &tokens)?;
     let out = serde_json::json!({
         "mode": "whole", "model": weights, "backend": "avx2", "threads": threads,
-        "duration_s": duration_s, "load_s": load_s, "runs_s": runs, "best_s": best,
+        "encoder": encoder, "duration_s": duration_s, "load_s": load_s, "runs_s": runs, "best_s": best,
         "rtf_best": best / duration_s, "tokens": tokens.len(),
         "words": transcript.split_whitespace().count(), "text": transcript,
     });
@@ -185,6 +210,33 @@ fn run(args: &[String]) -> Result<(), String> {
         serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
     );
     Ok(())
+}
+
+/// Move the encoder stack to the GPU when `OCELOTL_PARAKEET_ENCODER=gpu`.
+fn place_encoder(model: ParakeetModel) -> Result<ParakeetModel, String> {
+    match std::env::var("OCELOTL_PARAKEET_ENCODER").as_deref() {
+        Err(_) | Ok("cpu") => Ok(model),
+        Ok("gpu") => gpu_encoder(model),
+        Ok(other) => Err(format!(
+            "OCELOTL_PARAKEET_ENCODER must be cpu or gpu, got {other}"
+        )),
+    }
+}
+
+#[cfg(feature = "cubecl-wgpu")]
+fn gpu_encoder(model: ParakeetModel) -> Result<ParakeetModel, String> {
+    let gpu = ocelotl_kernels::CubeClKernelBackend::new_gpu(0);
+    model
+        .with_device_encoder(std::sync::Arc::new(gpu))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "cubecl-wgpu"))]
+fn gpu_encoder(_: ParakeetModel) -> Result<ParakeetModel, String> {
+    Err(
+        "OCELOTL_PARAKEET_ENCODER=gpu needs a build with --features cubecl-wgpu or cubecl-vulkan"
+            .into(),
+    )
 }
 
 fn main() -> ExitCode {

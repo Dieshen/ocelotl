@@ -133,3 +133,25 @@ Q8_0 costs no accuracy and is about 12 ms slower per window on CPU: at 8 rows an
 its weights into f32 sub-blocks on every call. Why that loses 12 ms is not yet measured. Dequantizing once at
 load would trade back the memory Q8_0 saves (linear weights are 128/34 = 3.8x smaller by arithmetic; peak
 working set not measured).
+
+## Encoder stack on the GPU
+
+`ParakeetModel::with_device_encoder` places the 24 blocks' weights on a GPU
+backend once: f16 tensor-core linears on `cubecl-vulkan`, the other operations
+device-resident. Each window then uploads the subsampled frames and the
+position table, runs every block, and reads back once. Mel, subsample and
+decode stay on the CPU. RTX 4080 SUPER, Q8_0 GGUF, the same 23 windows,
+`OCELOTL_PARAKEET_ENCODER=gpu`:
+
+| 15 s window, p50 | CPU encoder | GPU encoder |
+|---|---|---|
+| mel + subsample + encoder (`encode_p50_s`) | 0.617 s | 0.153 s |
+| decode (difference) | 0.045 s | 0.051 s |
+| **end to end** | 0.662 s | **0.204 s** (max 0.237 s) |
+| first window (pipeline compilation) | 0.660 s | 0.291 s |
+| WER / words | 31.59% / 1065 | 31.59% / 1065, transcript identical |
+
+The encoder alone, including the upload and readback, is now about 66 ms. The
+other 138 ms is CPU work: subsample (about 78 ms), decode (about 51 ms) and mel
+(about 9 ms). To reach 0.10 s, the subsampler moves to the GPU and decode loses
+its per-step overhead; the encoder itself is no longer the largest stage.

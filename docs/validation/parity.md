@@ -411,3 +411,21 @@ channel-major conv/BN/SiLU pipeline and to an explicit `rel_shift` + softmax
   or gating with the wrong GLU half each fails its test.
 - **Fallback**: attention with more than 2048 rows or a head wider than 256, or
   any host-resident operand, runs the scalar reference itself (exact).
+
+## Parakeet Encoder Stack, Device-Resident
+
+`parakeet::device_encoder::DeviceEncoder` is a second implementation of the
+Conformer stack, written in the backend's device operations.
+
+- **Logic, default-on**: run through the CPU backend's trait defaults on three
+  random blocks (`d_model` 32, 2 heads) at 1, 7 and 20 rows, it must match
+  `encoder::encode` within `1e-4` of scale. Small BatchNorm variances make the
+  epsilon matter. Swapping k/v, a 1.0 FFN half-step, or a BatchNorm fold
+  without epsilon each fails.
+- **GPU, opt-in local execution** (`parakeet_device_encoder_gpu.rs`): on the
+  Q8_0 GGUF with f16 tensor-core linears, the JFK clip's hidden states must sit
+  within `1e-2` of scale of the CPU encoder's (observed `1.6e-3`), and the
+  decode must equal the reference tokens (observed: exact). A one-tap shift in
+  the GPU depthwise kernel fails both.
+- **Word error rate, measured**: 23 NOTSOFAR windows give a transcript identical
+  to the CPU encoder's (31.59%).
