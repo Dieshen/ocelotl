@@ -59,12 +59,22 @@ const SLANEY_LOG_STEP: f32 = 1.856_298 / 27.0;
 /// Offset of the 400-tap window inside the 512-point frame: `(512 - 400) / 2`.
 const WINDOW_OFFSET: usize = (PARAKEET_N_FFT - PARAKEET_WIN_LENGTH) / 2;
 
-static FOURIER_BASIS: OnceLock<Vec<FourierBin>> = OnceLock::new();
+static FFT_TABLES: OnceLock<FftTables> = OnceLock::new();
 static MEL_FILTERS: OnceLock<Vec<[f32; PARAKEET_FFT_BINS]>> = OnceLock::new();
+static SPARSE_MEL_FILTERS: OnceLock<Vec<SparseFilter>> = OnceLock::new();
 
-struct FourierBin {
-    cos: [f32; PARAKEET_WIN_LENGTH],
-    sin: [f32; PARAKEET_WIN_LENGTH],
+/// Twiddles `exp(-2*pi*i*j/512)` for `j < 256` and the bit-reversal
+/// permutation of a 512-point radix-2 FFT.
+struct FftTables {
+    tw_re: [f64; PARAKEET_N_FFT / 2],
+    tw_im: [f64; PARAKEET_N_FFT / 2],
+    bit_reverse: [u16; PARAKEET_N_FFT],
+}
+
+/// One mel triangle's non-zero span: `weights[i]` applies to bin `start + i`.
+struct SparseFilter {
+    start: usize,
+    weights: Vec<f32>,
 }
 
 /// Normalized log-mel features, **mel-major**: `values[mel * frames + frame]`.
@@ -166,7 +176,7 @@ fn log_mel(audio: &[f32], pool: Option<&rayon::ThreadPool>) -> Result<ParakeetFe
     // 3-6. STFT -> power -> mel -> natural log, accumulated mel-major.
     let frames = frame_count(audio.len());
     let window = hann_window();
-    let filters = mel_filterbank();
+    let filters = sparse_mel_filterbank();
     let value_count = frames
         .checked_mul(PARAKEET_MEL_BINS)
         .ok_or_else(|| invalid("audio.samples", "Parakeet feature length overflows usize"))?;
@@ -177,14 +187,9 @@ fn log_mel(audio: &[f32], pool: Option<&rayon::ThreadPool>) -> Result<ParakeetFe
         let start = frame_idx * PARAKEET_HOP_LENGTH;
         let power = power_spectrum(&centered, start, &window);
         for (mel_idx, filter) in filters.iter().enumerate() {
-            // Same reasoning as the DFT accumulator: 257 terms, and the low
-            // bands land near the log guard where error is amplified.
-            let energy = power
-                .iter()
-                .zip(filter.iter())
-                .map(|(bin, weight)| (*bin as f64) * (*weight as f64))
-                .sum::<f64>() as f32;
-            out[mel_idx] = (energy + LOG_ZERO_GUARD).ln();
+            // f64 for the same reason as the FFT: the low bands land near the
+            // log guard, where error is amplified.
+            out[mel_idx] = (filter.energy(&power) + LOG_ZERO_GUARD).ln();
         }
     };
     match pool {
@@ -284,63 +289,136 @@ fn hann_window() -> [f32; PARAKEET_WIN_LENGTH] {
     window
 }
 
+/// Power spectrum of one frame: the 512-point transform of the windowed,
+/// zero-padded frame, by a radix-2 FFT in f64.
+///
+/// f64 throughout. The terms are f32, but a narrower accumulation leaves ~2e-4
+/// of error in the *lowest* mel bands: pre-emphasis is a high-pass (0.03 gain
+/// at DC), so their energy sits near the 2^-24 log guard, where `ln` amplifies a
+/// small absolute error into a large one. The windowed samples are formed in
+/// f32 exactly as before (`sample * window`), then widened.
+///
+/// This replaced a direct 400-tap DFT with an f32-rounded basis, which cost
+/// about 10 ms per 15 s window; the transform is the same, so
+/// `tests::fft_matches_an_f64_direct_dft` holds the two together.
 fn power_spectrum(
     audio: &[f32],
     frame_start: usize,
     window: &[f32; PARAKEET_WIN_LENGTH],
 ) -> [f32; PARAKEET_FFT_BINS] {
-    let mut power = [0.0; PARAKEET_FFT_BINS];
-    let basis = fourier_basis();
-
-    // Accumulate in f64. The terms are f32, but a 400-term naive sum in f32
-    // leaves ~2e-4 of error in the *lowest* mel bands: pre-emphasis is a
-    // high-pass (0.03 gain at DC), so their energy sits near the 2^-24 log
-    // guard, where `ln` amplifies a small absolute error into a large one.
-    // The reference FFT's butterfly summation is better conditioned than a
-    // flat sum, so matching it needs the wider accumulator, not a looser gate.
-    for (freq_bin, bin_power) in power.iter_mut().enumerate() {
-        let mut real = 0.0_f64;
-        let mut imag = 0.0_f64;
-        let fourier = &basis[freq_bin];
-        for (tap, &window_value) in window.iter().enumerate() {
-            let sample = audio
-                .get(frame_start + WINDOW_OFFSET + tap)
-                .copied()
-                .unwrap_or(0.0)
-                * window_value;
-            real += (sample as f64) * (fourier.cos[tap] as f64);
-            imag += (sample as f64) * (fourier.sin[tap] as f64);
-        }
-        *bin_power = (real * real + imag * imag) as f32;
+    let (re, im) = frame_spectrum(audio, frame_start, window);
+    let mut power = [0.0_f32; PARAKEET_FFT_BINS];
+    for (k, p) in power.iter_mut().enumerate() {
+        *p = (re[k] * re[k] + im[k] * im[k]) as f32;
     }
     power
 }
 
-/// DFT basis folded to the window's non-zero span: the phase still uses the full
-/// `n_fft` period and the absolute sample offset `WINDOW_OFFSET + tap`, so this
-/// is the 512-point transform of the zero-padded frame, just without the zeros.
-///
-/// The phase index is reduced `mod n_fft` in **exact integer arithmetic** before
-/// it ever reaches a trig call, and the trig itself is evaluated in `f64`. Both
-/// matter: `k·n` reaches ~116_000 here, and evaluating `cos` on an argument that
-/// large in `f32` loses most of the mantissa to range reduction. Doing it naively
-/// costs ~3e-2 in the top mel bands — 300x the parity tolerance — while the
-/// filterbank, the obvious suspect, is accurate to 3e-7 either way.
-fn fourier_basis() -> &'static [FourierBin] {
-    FOURIER_BASIS.get_or_init(|| {
-        (0..PARAKEET_FFT_BINS)
-            .map(|freq_bin| {
-                let mut cos = [0.0_f32; PARAKEET_WIN_LENGTH];
-                let mut sin = [0.0_f32; PARAKEET_WIN_LENGTH];
-                for tap in 0..PARAKEET_WIN_LENGTH {
-                    // Exact: (k * n) mod N, integers, no rounding yet.
-                    let phase_index = (freq_bin * (WINDOW_OFFSET + tap)) % PARAKEET_N_FFT;
-                    let angle = -2.0 * std::f64::consts::PI * (phase_index as f64)
-                        / (PARAKEET_N_FFT as f64);
-                    cos[tap] = angle.cos() as f32;
-                    sin[tap] = angle.sin() as f32;
+/// The f64 spectrum of one windowed, zero-padded frame.
+fn frame_spectrum(
+    audio: &[f32],
+    frame_start: usize,
+    window: &[f32; PARAKEET_WIN_LENGTH],
+) -> ([f64; PARAKEET_N_FFT], [f64; PARAKEET_N_FFT]) {
+    let t = fft_tables();
+    let mut re = [0.0_f64; PARAKEET_N_FFT];
+    let mut im = [0.0_f64; PARAKEET_N_FFT];
+    for (tap, &window_value) in window.iter().enumerate() {
+        let n = WINDOW_OFFSET + tap;
+        let sample = audio.get(frame_start + n).copied().unwrap_or(0.0) * window_value;
+        re[t.bit_reverse[n] as usize] = sample as f64;
+    }
+    fft_in_place(&mut re, &mut im, t);
+    (re, im)
+}
+
+/// [`power_spectrum`] before the final rounding to f32, for the FFT's test.
+#[cfg(test)]
+fn power_spectrum_f64(audio: &[f32], frame_start: usize) -> Vec<f64> {
+    let (re, im) = frame_spectrum(audio, frame_start, &hann_window());
+    (0..PARAKEET_FFT_BINS)
+        .map(|k| re[k] * re[k] + im[k] * im[k])
+        .collect()
+}
+
+/// Iterative radix-2 decimation-in-time butterflies over input already in
+/// bit-reversed order.
+fn fft_in_place(re: &mut [f64; PARAKEET_N_FFT], im: &mut [f64; PARAKEET_N_FFT], t: &FftTables) {
+    let mut len = 2;
+    while len <= PARAKEET_N_FFT {
+        let half = len / 2;
+        let step = PARAKEET_N_FFT / len;
+        for base in (0..PARAKEET_N_FFT).step_by(len) {
+            for j in 0..half {
+                let (wr, wi) = (t.tw_re[j * step], t.tw_im[j * step]);
+                let (a, b) = (base + j, base + j + half);
+                let vr = re[b] * wr - im[b] * wi;
+                let vi = re[b] * wi + im[b] * wr;
+                re[b] = re[a] - vr;
+                im[b] = im[a] - vi;
+                re[a] += vr;
+                im[a] += vi;
+            }
+        }
+        len *= 2;
+    }
+}
+
+/// Twiddles evaluated in f64 from exact integer angles `j / 512`, so no
+/// argument range reduction ever loses precision.
+fn fft_tables() -> &'static FftTables {
+    FFT_TABLES.get_or_init(|| {
+        let mut tw_re = [0.0; PARAKEET_N_FFT / 2];
+        let mut tw_im = [0.0; PARAKEET_N_FFT / 2];
+        for j in 0..PARAKEET_N_FFT / 2 {
+            let angle = -2.0 * std::f64::consts::PI * (j as f64) / (PARAKEET_N_FFT as f64);
+            tw_re[j] = angle.cos();
+            tw_im[j] = angle.sin();
+        }
+        let bits = PARAKEET_N_FFT.trailing_zeros();
+        let mut bit_reverse = [0u16; PARAKEET_N_FFT];
+        for (n, r) in bit_reverse.iter_mut().enumerate() {
+            *r = ((n as u32).reverse_bits() >> (32 - bits)) as u16;
+        }
+        FftTables {
+            tw_re,
+            tw_im,
+            bit_reverse,
+        }
+    })
+}
+
+impl SparseFilter {
+    /// `sum_k power[k] * weight[k]` in f64, ascending `k` over the non-zero
+    /// span. The dense sum adds the same terms in the same order plus exact
+    /// zeros, so this is bit-identical to it.
+    fn energy(&self, power: &[f32; PARAKEET_FFT_BINS]) -> f32 {
+        let mut acc = 0.0_f64;
+        for (p, w) in power[self.start..].iter().zip(&self.weights) {
+            acc += (*p as f64) * (*w as f64);
+        }
+        acc as f32
+    }
+}
+
+/// [`mel_filterbank`] with each triangle cut to its non-zero bins.
+fn sparse_mel_filterbank() -> &'static [SparseFilter] {
+    SPARSE_MEL_FILTERS.get_or_init(|| {
+        mel_filterbank()
+            .iter()
+            .map(|dense| {
+                let first = dense.iter().position(|w| *w != 0.0);
+                let last = dense.iter().rposition(|w| *w != 0.0);
+                match (first, last) {
+                    (Some(a), Some(b)) => SparseFilter {
+                        start: a,
+                        weights: dense[a..=b].to_vec(),
+                    },
+                    _ => SparseFilter {
+                        start: 0,
+                        weights: Vec::new(),
+                    },
                 }
-                FourierBin { cos, sin }
             })
             .collect()
     })
@@ -475,6 +553,118 @@ mod tests {
             padded,
             vec![30.0, 20.0, 10.0, 20.0, 30.0, 40.0, 50.0, 40.0, 30.0]
         );
+    }
+
+    /// The 512-point transform by definition, f64 basis from exact integer
+    /// phases: the oracle the FFT is held to.
+    fn direct_dft_power(audio: &[f32], start: usize) -> Vec<f64> {
+        let window = hann_window();
+        (0..PARAKEET_FFT_BINS)
+            .map(|k| {
+                let (mut re, mut im) = (0.0_f64, 0.0_f64);
+                for (tap, w) in window.iter().enumerate() {
+                    let n = WINDOW_OFFSET + tap;
+                    let x = (audio.get(start + n).copied().unwrap_or(0.0) * w) as f64;
+                    let angle = -2.0 * std::f64::consts::PI * (((k * n) % PARAKEET_N_FFT) as f64)
+                        / PARAKEET_N_FFT as f64;
+                    re += x * angle.cos();
+                    im += x * angle.sin();
+                }
+                re * re + im * im
+            })
+            .collect()
+    }
+
+    fn test_signal(len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                (2.0 * PI * (200.0 + 900.0 * t) * t).sin() * 0.5
+                    + ((i * 7919 % 1013) as f32 / 1013.0 - 0.5) * 0.05
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fft_matches_an_f64_direct_dft() {
+        // Bound, derived: a radix-2 FFT's output error is at most about
+        // log2(N) * eps64 * sum|x| per bin, and the f64 direct DFT's about
+        // 400 * eps64 * sum|x|. Power error is then <= 2 |X| * that. With
+        // sum|x| <= sqrt(400) * ||x|| and max|X|^2 >= ||x||^2 (Parseval:
+        // sum_k |X_k|^2 = N ||x||^2 over N bins), the difference is below
+        // 2 * 20 * sqrt(512) * (9 + 400) * eps64 * max|X|^2 ~ 4.1e-11 of the
+        // frame's largest power. The result is then rounded to f32 (2^-24 ~
+        // 6e-8 relative per bin), which dominates: so compare the f64 values
+        // the FFT computed, before that rounding, through `power_f64`.
+        let audio = test_signal(4_000);
+        for start in [0, 160 * 7, 4_000 - 300] {
+            let want = direct_dft_power(&audio, start);
+            let got = power_spectrum_f64(&audio, start);
+            let max = want.iter().copied().fold(0.0_f64, f64::max);
+            assert!(max > 1e-6, "frame at {start} has no energy");
+            let worst = got
+                .iter()
+                .zip(&want)
+                .fold(0.0_f64, |m, (g, w)| m.max((g - w).abs()));
+            eprintln!("FFT_VS_DFT start={start} rel={:.2e}", worst / max);
+            assert!(
+                worst <= 4.1e-11 * max,
+                "frame at {start}: FFT power differs from the DFT by {worst:e} (max {max:e})"
+            );
+        }
+    }
+
+    #[test]
+    fn fft_of_an_impulse_and_a_cosine_by_hand() {
+        // A unit impulse at absolute sample n0 has |X_k| = 1 for every k.
+        let t = fft_tables();
+        let mut re = [0.0_f64; PARAKEET_N_FFT];
+        let mut im = [0.0_f64; PARAKEET_N_FFT];
+        re[t.bit_reverse[100] as usize] = 1.0;
+        fft_in_place(&mut re, &mut im, t);
+        for k in 0..PARAKEET_N_FFT {
+            assert!((re[k].hypot(im[k]) - 1.0).abs() < 1e-12, "impulse bin {k}");
+        }
+        // cos(2*pi*5n/N) has N/2 at bins 5 and N-5 and nothing elsewhere.
+        let mut re = [0.0_f64; PARAKEET_N_FFT];
+        let mut im = [0.0_f64; PARAKEET_N_FFT];
+        for n in 0..PARAKEET_N_FFT {
+            re[t.bit_reverse[n] as usize] =
+                (2.0 * std::f64::consts::PI * 5.0 * n as f64 / PARAKEET_N_FFT as f64).cos();
+        }
+        fft_in_place(&mut re, &mut im, t);
+        for k in 0..PARAKEET_N_FFT {
+            let want = if k == 5 || k == PARAKEET_N_FFT - 5 {
+                256.0
+            } else {
+                0.0
+            };
+            assert!((re[k].hypot(im[k]) - want).abs() < 1e-9, "cosine bin {k}");
+        }
+    }
+
+    #[test]
+    fn sparse_filterbank_is_bit_identical_to_dense() {
+        let dense = mel_filterbank();
+        let sparse = sparse_mel_filterbank();
+        let audio = test_signal(8_000);
+        for start in [0usize, 1_600, 7_000] {
+            let power = power_spectrum(&audio, start, &hann_window());
+            for (d, s) in dense.iter().zip(sparse) {
+                let want = power
+                    .iter()
+                    .zip(d.iter())
+                    .map(|(p, w)| (*p as f64) * (*w as f64))
+                    .sum::<f64>() as f32;
+                assert_eq!(s.energy(&power).to_bits(), want.to_bits());
+            }
+        }
+        // Each sparse span covers exactly the dense filter's non-zero bins.
+        for (d, s) in dense.iter().zip(sparse) {
+            let nonzero: Vec<usize> = (0..PARAKEET_FFT_BINS).filter(|&k| d[k] != 0.0).collect();
+            assert_eq!(s.start, nonzero[0]);
+            assert_eq!(s.start + s.weights.len() - 1, *nonzero.last().unwrap());
+        }
     }
 
     #[test]
