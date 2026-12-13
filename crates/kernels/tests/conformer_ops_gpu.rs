@@ -155,6 +155,15 @@ fn relpos_attention_matches_the_reference_at_parakeet_shapes() {
         };
         assert!(attention_case(&gpu, shape, false) <= 1e-5, "rows={rows}");
     }
+    // A head width that is not a multiple of the 32-wide slices the scores
+    // kernel stages, so its zero padding runs.
+    let shape = RelPosAttentionShape {
+        rows: 40,
+        heads: 3,
+        head_dim: 48,
+        scale: 1.0 / 48f32.sqrt(),
+    };
+    assert!(attention_case(&gpu, shape, false) <= 1e-5, "head_dim=48");
 }
 
 #[test]
@@ -181,4 +190,30 @@ fn relpos_attention_falls_back_to_the_host_when_it_cannot_launch() {
         scale: 0.25,
     };
     assert_eq!(attention_case(&gpu, small, true), 0.0);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn layer_norm_matches_the_reference_at_encoder_shapes() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    // Parakeet's 15 s window, a Whisper encoder width, a width not a multiple
+    // of the cube, and a single short row.
+    for (rows, hidden) in [(188, 1024), (1500, 384), (7, 1000), (1, 3)] {
+        // An offset, so a mean that is wrong (or missing) moves every output.
+        let x: Vec<f32> = data(rows * hidden, 20 + rows as u32, 3.0)
+            .iter()
+            .map(|v| v + 5.0)
+            .collect();
+        let (w, b) = (data(hidden, 21, 1.0), data(hidden, 22, 0.5));
+        let up = |v: &[f32]| gpu.upload(v).unwrap();
+        let out = gpu.alloc(rows * hidden).unwrap();
+        gpu.layer_norm_d(&up(&x), rows, hidden, &up(&w), &up(&b), 1e-5, &out)
+            .unwrap();
+        let mut want = vec![0.0; rows * hidden];
+        ocelotl_kernels::layer_norm_whisper_scalar(&x, rows, hidden, &w, &b, 1e-5, &mut want);
+        // Same two-pass math in another summation order over at most 1024
+        // values: well inside 1e-5 of scale.
+        let name = format!("layer_norm {rows}x{hidden}");
+        assert!(rel_err(&name, &out.to_host_owned().unwrap(), &want) <= 1e-5);
+    }
 }

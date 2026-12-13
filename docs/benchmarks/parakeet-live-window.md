@@ -178,3 +178,30 @@ decode did not change). A window takes 108 joint steps and 77
 prediction-network evaluations. Decode is bound by the Q8_0 GEMV at about 40 GB/s across threads:
 4 threads already reach it, and 16 threads instead of 32 only takes decode to
 39 ms.
+
+## LayerNorm and attention kernels on the GPU
+
+Timing each encoder operation on its own at one 15 s window's shapes
+(`parakeet_encoder_ops_timing_gpu`) showed LayerNorm and rel-pos attention
+costing more than all the encoder's linears together. LayerNorm ran one thread
+per row; attention ran one cube per query row, so every query re-read all of K
+and P. LayerNorm now runs one 256-thread cube per row; attention runs as a
+tiled scores kernel and a softmax-times-V kernel.
+
+| op, per call at 188 rows | before | after | per window before | after |
+|---|---|---|---|---|
+| LayerNorm (120 per window) | 189 us | 27 us | 22.7 ms | 3.3 ms |
+| rel-pos attention (24 per window) | 775 us | 155 us | 18.6 ms | 3.7 ms |
+| all encoder ops, isolated (two idle runs each) | | | 67.8-68.7 ms | 30.5-30.8 ms |
+
+Same 23 windows, the GPU-subsampler build and this one interleaved over four
+rounds:
+
+| 15 s window | before | after |
+|---|---|---|
+| end to end p50, median of 4 (range) | 0.118 s (0.114-0.120) | **0.089 s** (0.089-0.091) |
+| max, median of 4 | 0.134 s | 0.103 s |
+| mel + subsample + encoder (`encode_p50_s`) | 0.067 s | 0.042 s |
+| WER / words | 31.59% / 1065 | 31.59% / 1065, transcript identical |
+
+nemo-speech on CUDA does 0.103 s p50 on these windows (WER 31.80%).

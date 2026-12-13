@@ -411,6 +411,20 @@ channel-major conv/BN/SiLU pipeline and to an explicit `rel_shift` + softmax
   or gating with the wrong GLU half each fails its test.
 - **Fallback**: attention with more than 2048 rows or a head wider than 256, or
   any host-resident operand, runs the scalar reference itself (exact).
+- **Attention as two kernels** (scores in 16x16 tiles with the position band
+  staged in shared memory, then softmax times V for 8 queries per cube): the
+  sum over the head keeps the reference's order, so the bound stays `1e-5`;
+  observed `8.4e-7` at 375 rows, and `3.9e-7` at a 48-wide head, where the
+  kernel's zero padding runs. Both pass on WGSL and SPIR-V. Swapping `bias_u` for `bias_v` in the tile
+  load, or normalizing every query by the first query's sum, fails the test.
+- **LayerNorm, one cube per row** (`layer_norm_matches_the_reference_at_encoder_shapes`):
+  against `layer_norm_whisper_scalar` at 188x1024, 1500x384, 7x1000 and 1x3,
+  inputs offset by 5 so a wrong mean moves every output. Same two-pass math in
+  another summation order over at most 1024 values, within `1e-5` of scale;
+  observed `2.2e-6`. Combining only half the partial sums fails it (`0.73`).
+- **End to end** (`parakeet_device_encoder_gpu`): with both kernels, JFK hidden
+  states sit `1.4e-3` of scale from the CPU encoder's (was `2.4e-3`), and the
+  decode stays token-exact.
 
 ## Parakeet Encoder Stack, Device-Resident
 
