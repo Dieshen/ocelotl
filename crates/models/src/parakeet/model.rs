@@ -29,7 +29,7 @@ use std::path::Path;
 use ocelotl_core::{OcelotlError, Result, RuntimeError};
 use ocelotl_kernels::{KernelBackend, LinearWeight};
 use ocelotl_loader::{
-    GgmlTensorType, inspect_gguf, load_gguf_k_quant_tensors_bytes,
+    GgmlTensorType, GgufManifest, GgufMetadataValue, inspect_gguf, load_gguf_k_quant_tensors_bytes,
     load_gguf_tensors_dequantized_f32, load_safetensors_tensors_f32,
 };
 
@@ -294,6 +294,29 @@ const GGUF_JOINT_TENSORS: [&str; 6] = [
     "joint.joint_net.2.bias",
 ];
 
+/// Refuse a GGUF this loader would misread: another architecture, or a Q8_0
+/// layout other than ggml's standard `block_q8_0`, which the kernels assume.
+fn check_parakeet_gguf(manifest: &GgufManifest) -> Result<()> {
+    let text = |key: &str| match manifest.metadata_value(key) {
+        Some(GgufMetadataValue::String(v)) => Some(v.as_str()),
+        _ => None,
+    };
+    match text("general.architecture") {
+        Some("asr") => {}
+        other => {
+            return Err(rt(format!(
+                "not a Parakeet GGUF: general.architecture is {other:?}, expected \"asr\""
+            )));
+        }
+    }
+    match text("asr.encoder.q8_layout") {
+        None | Some("block_q8_0") => Ok(()),
+        Some(layout) => Err(rt(format!(
+            "Parakeet GGUF uses Q8_0 layout `{layout}`; only `block_q8_0` is supported"
+        ))),
+    }
+}
+
 /// Tensors read from a GGUF, keyed by name: Q8_0 linears stay as raw blocks,
 /// everything else (F16, F32) is f32.
 struct GgufTensors {
@@ -304,6 +327,7 @@ struct GgufTensors {
 impl GgufTensors {
     fn read(path: &Path, names: &[String]) -> Result<Self> {
         let manifest = inspect_gguf(path)?;
+        check_parakeet_gguf(&manifest)?;
         let (mut raw, mut dense) = (Vec::new(), Vec::new());
         for name in names {
             let entry = manifest
@@ -662,5 +686,54 @@ impl ParakeetModel {
             self.config,
             kernels,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocelotl_loader::{GgufManifest, GgufMetadataEntry, GgufMetadataValue};
+
+    fn manifest(pairs: &[(&str, &str)]) -> GgufManifest {
+        GgufManifest {
+            version: 3,
+            metadata: pairs
+                .iter()
+                .map(|(k, v)| GgufMetadataEntry {
+                    key: (*k).to_string(),
+                    value: GgufMetadataValue::String((*v).to_string()),
+                })
+                .collect(),
+            tensors: Vec::new(),
+            alignment: 32,
+            data_start: 0,
+            file_len: 0,
+        }
+    }
+
+    #[test]
+    fn accepts_an_asr_gguf_with_the_standard_q8_0_layout() {
+        let m = manifest(&[
+            ("general.architecture", "asr"),
+            ("asr.encoder.q8_layout", "block_q8_0"),
+        ]);
+        assert!(check_parakeet_gguf(&m).is_ok());
+        assert!(check_parakeet_gguf(&manifest(&[("general.architecture", "asr")])).is_ok());
+    }
+
+    #[test]
+    fn rejects_another_architecture_or_a_missing_one() {
+        assert!(check_parakeet_gguf(&manifest(&[("general.architecture", "llama")])).is_err());
+        assert!(check_parakeet_gguf(&manifest(&[])).is_err());
+    }
+
+    #[test]
+    fn rejects_a_q8_layout_the_kernels_do_not_read() {
+        let m = manifest(&[
+            ("general.architecture", "asr"),
+            ("asr.encoder.q8_layout", "interleaved"),
+        ]);
+        let err = check_parakeet_gguf(&m).unwrap_err().to_string();
+        assert!(err.contains("interleaved"), "{err}");
     }
 }

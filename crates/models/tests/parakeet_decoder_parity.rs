@@ -777,3 +777,42 @@ fn reference_tokens_never_fall_in_the_duration_band() {
         );
     }
 }
+
+/// The Q8_0 GGUF Vulpine ships must transcribe the reference clip within the
+/// quantized-path gate. Q8_0 changes every linear by up to 0.56 of a block
+/// step, so token-exactness is not promised; the approved gate for a
+/// quantized path is word error rate within +0.5 points of the f32 path,
+/// applied here at the token level against the reference decode. The clip is
+/// 38 tokens, so one wrong token (2.6%) fails it: on this clip the gate is exact.
+#[test]
+#[ignore = "requires OCELOTL_PARAKEET_GGUF + OCELOTL_PARAKEET_REF_DIR"]
+fn parakeet_q8_0_gguf_transcribes_within_the_quantized_gate() {
+    let (Some(gguf), Some(ref_dir)) = (
+        env_path("OCELOTL_PARAKEET_GGUF"),
+        env_path("OCELOTL_PARAKEET_REF_DIR"),
+    ) else {
+        eprintln!("skipping: set OCELOTL_PARAKEET_GGUF and OCELOTL_PARAKEET_REF_DIR");
+        return;
+    };
+    let want: Vec<u32> = read_i32(&ref_dir.join("decode").join("tokens.i32"))
+        .into_iter()
+        .map(|v| v as u32)
+        .collect();
+    let audio = read_f32(&ref_dir.join("parity_jfk_audio.f32"));
+    let model = ParakeetModel::from_gguf(&gguf).expect("load gguf");
+    assert!(
+        model.weights().blocks[0].q_proj.is_quantized(),
+        "the GGUF path must run quantized linears, or this test proves nothing about Q8_0"
+    );
+    let got = model.decode_audio(&audio, &backend()).expect("decode");
+    let ter = token_error_rate(&want, &got.tokens);
+    eprintln!(
+        "PARAKEET_Q8_0 token_error_rate={ter:.4} tokens={} want={}",
+        got.tokens.len(),
+        want.len()
+    );
+    assert!(
+        ter <= 0.005,
+        "Q8_0 token error rate {ter:.4} exceeds the 0.5-point gate"
+    );
+}

@@ -14,7 +14,7 @@ long file dominate, and thread count barely matters:
 |---|---|---|
 | `examples/parakeet_transcribe.rs ... 0 32 15` | 1.439 s | 1.587 s |
 
-Reproduce: `cargo run --release -p ocelotl-models --example parakeet_transcribe -- <model.safetensors>
+Reproduce: `cargo run --release -p ocelotl-models --example parakeet_transcribe -- <model.safetensors|model.gguf>
 <tokenizer.json> <16k-mono.wav> 0 32 15`, and for the tables below
 `cargo test --release -p ocelotl-models --test parakeet_profile -- --ignored --nocapture --test-threads=1`
 (`--test-threads=1` matters: parallel tests contaminate every timing).
@@ -116,3 +116,20 @@ its own slice and the output stays bit-identical (thread scaling exact; encoder 
 | same, 24 / 16 threads | 0.758 / 0.793 s | 0.794 / 0.862 s |
 
 Words over the 23 windows: 1056 at every step.
+
+## Q8_0 weights from Vulpine's GGUF
+
+`ParakeetModel::from_gguf` loads the NeMo-named GGUF Vulpine ships, holding linears as `block_q8_0`. Same
+23 windows, 32 threads, f32 and Q8_0 runs interleaved over four rounds; word error rate against the
+1,415-word NOTSOFAR reference:
+
+| 15 s window, 23 windows | p50 (median of 4 rounds) | p50 range | WER | load |
+|---|---|---|---|---|
+| f32 safetensors | 0.665 s | 0.657-0.669 s | 31.59% | 1.54 s |
+| Q8_0 GGUF | 0.677 s | 0.667-0.684 s | 31.59% | 0.25 s |
+| nemo-speech sidecar, CPU (reference) | | | 31.66% | |
+
+Q8_0 costs no accuracy and is about 12 ms slower per window on CPU: at 8 rows and up each linear dequantizes
+its weights into f32 sub-blocks on every call. Why that loses 12 ms is not yet measured. Dequantizing once at
+load would trade back the memory Q8_0 saves (linear weights are 128/34 = 3.8x smaller by arithmetic; peak
+working set not measured).
