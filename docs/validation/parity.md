@@ -550,3 +550,29 @@ accumulation costs about `2e-4`.
   Encoder parity (`3.000e-5`), the subsampler (`2.8e-7`), token- and
   frame-exact decode on the CPU and the GPU, and the Q8_0 GGUF gate are
   unchanged.
+
+## Whisper Frontend On The Shared FFT
+
+Whisper's 400-point STFT now uses the shared `ocelotl_models::audio` FFT
+(mixed radix for 400 = 2^4 * 5^2, f64) instead of a direct DFT with an f32
+basis. The old basis took `cos`/`sin` in f32 of an unreduced phase
+`-2 pi k n / 400`, which loses precision at the high bins.
+
+- **FFT vs the transform by definition** (`audio::fft` tests, default-on): at
+  sizes 2, 3, 5, 8, 12, 45, 64, 400, 480 and 512, within
+  `4 n eps64 sum|x|` per bin. The mixed-radix path is held to the radix-2 path
+  at 512 within the same bound, so the two implementations cannot drift.
+  Indexing the mixed-radix twiddle by `k` instead of `k + q m` fails both tests
+  and Whisper's pinned log-mel fixture.
+- **Feature change**: on three synthetic inputs (150,160 log-mel values, range
+  -0.52 to 1.41), the features moved by at most `3.3e-4` (mean `4.2e-6`). The
+  new values are the exact transform to f64 rounding, so that is the old
+  basis's error, not new error.
+- **Pinned fixture** (`tiny_waveform_fixture_maps_to_pinned_log_mel_values`):
+  still within its `1e-5`.
+- **Whisper local-artifact parity** (opt-in): generated token IDs equal the
+  reference exactly for tiny.en, base.en, small.en, medium.en and large; 6 of 6
+  tests pass, unchanged. (The optional timestamped references are absent
+  locally.)
+- **Parakeet**: its power-of-two path is untouched; frontend parity is still
+  `1.559e-4` / `7.135e-5` / `1.581e-4`.
