@@ -44,6 +44,7 @@ pub mod conv_cl;
 mod cpu_avx2;
 mod cpu_backend;
 pub mod pooling;
+pub mod transducer;
 pub use cpu_backend::CpuKernelBackend;
 #[cfg(feature = "cubecl")]
 pub mod cubecl_backend;
@@ -573,6 +574,18 @@ pub trait KernelBackend: Debug + Send + Sync {
             &mut oh,
         )?;
         out.write_from_host_slice(&oh)
+    }
+
+    /// Place a TDT decoder so its greedy loop runs on this backend's device;
+    /// see [`transducer`]. The default places nothing (`Ok(None)`), and the
+    /// caller runs the loop on the host.
+    fn place_transducer(
+        &self,
+        shape: &transducer::TransducerShape,
+        weights: &transducer::TransducerWeights<'_>,
+    ) -> Result<Option<Box<dyn transducer::DeviceTransducer>>> {
+        weights.validate(shape)?;
+        Ok(None)
     }
 
     /// `x = max(x, 0)`, elementwise. Default bounces through the host.
