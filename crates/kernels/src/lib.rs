@@ -39,6 +39,7 @@ pub mod activation;
 pub mod attention;
 pub mod conformer;
 pub mod conv;
+pub mod conv_cl;
 #[cfg(target_arch = "x86_64")]
 mod cpu_avx2;
 mod cpu_backend;
@@ -518,6 +519,67 @@ pub trait KernelBackend: Debug + Send + Sync {
             &mut oh,
         )?;
         out.write_from_host_slice(&oh)
+    }
+
+    /// Dense strided conv from one input channel to `channels`, channel-last
+    /// output, bias, optional ReLU; see [`conv_cl::conv2d_single_channel_cl`].
+    /// Default bounces through the host.
+    #[allow(clippy::too_many_arguments)]
+    fn conv2d_single_channel_cl_d(
+        &self,
+        x: &DeviceTensor,
+        row_stride: usize,
+        col_stride: usize,
+        geom: conv_cl::Conv2dGeometry,
+        channels: usize,
+        weight: &DeviceTensor,
+        bias: &DeviceTensor,
+        relu: bool,
+        out: &DeviceTensor,
+    ) -> Result<()> {
+        let mut oh = vec![0.0_f32; out.len()];
+        conv_cl::conv2d_single_channel_cl(
+            &x.to_host_owned()?,
+            row_stride,
+            col_stride,
+            geom,
+            channels,
+            &weight.to_host_owned()?,
+            &bias.to_host_owned()?,
+            relu,
+            &mut oh,
+        )?;
+        out.write_from_host_slice(&oh)
+    }
+
+    /// Depthwise strided conv over channel-last `x`, plus bias; see
+    /// [`conv_cl::depthwise_conv2d_cl`]. Default bounces through the host.
+    fn depthwise_conv2d_cl_d(
+        &self,
+        x: &DeviceTensor,
+        geom: conv_cl::Conv2dGeometry,
+        channels: usize,
+        weight: &DeviceTensor,
+        bias: &DeviceTensor,
+        out: &DeviceTensor,
+    ) -> Result<()> {
+        let mut oh = vec![0.0_f32; out.len()];
+        conv_cl::depthwise_conv2d_cl(
+            &x.to_host_owned()?,
+            geom,
+            channels,
+            &weight.to_host_owned()?,
+            &bias.to_host_owned()?,
+            &mut oh,
+        )?;
+        out.write_from_host_slice(&oh)
+    }
+
+    /// `x = max(x, 0)`, elementwise. Default bounces through the host.
+    fn relu_inplace_d(&self, x: &DeviceTensor) -> Result<()> {
+        let mut xh = x.to_host_owned()?;
+        activation::relu_inplace(&mut xh);
+        x.write_from_host_slice(&xh)
     }
 
     /// Device-resident linear projection. `out` is caller-supplied so the
