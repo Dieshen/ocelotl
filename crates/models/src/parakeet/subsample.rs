@@ -28,6 +28,7 @@ use ocelotl_core::{OcelotlError, Result, RuntimeError};
 use ocelotl_kernels::KernelBackend;
 use ocelotl_kernels::activation::relu_inplace;
 use ocelotl_kernels::conv::{conv_out_len, conv2d, depthwise_conv2d};
+use rayon::prelude::*;
 
 use super::audio::ParakeetFeatures;
 
@@ -107,35 +108,40 @@ pub fn subsample(
 
     let (t1, f1) = (stage_len(time), stage_len(freq));
     let mut buf1 = vec![0.0_f32; c * t1 * f1];
-    conv2d(
-        &image,
-        1,
-        time,
-        freq,
-        &weights.conv0_w,
-        Some(&weights.conv0_b),
-        c,
-        (SUBSAMPLE_KERNEL, SUBSAMPLE_KERNEL),
-        (SUBSAMPLE_STRIDE, SUBSAMPLE_STRIDE),
-        (SUBSAMPLE_PADDING, SUBSAMPLE_PADDING),
-        &mut buf1,
-    )?;
+    let patch = SUBSAMPLE_KERNEL * SUBSAMPLE_KERNEL;
+    by_channel(kernels, c, t1 * f1, &mut buf1, |c0, n, out| {
+        conv2d(
+            &image,
+            1,
+            time,
+            freq,
+            &weights.conv0_w[c0 * patch..(c0 + n) * patch],
+            Some(&weights.conv0_b[c0..c0 + n]),
+            n,
+            (SUBSAMPLE_KERNEL, SUBSAMPLE_KERNEL),
+            (SUBSAMPLE_STRIDE, SUBSAMPLE_STRIDE),
+            (SUBSAMPLE_PADDING, SUBSAMPLE_PADDING),
+            out,
+        )
+    })?;
     relu_inplace(&mut buf1);
 
     let (t2, f2) = (stage_len(t1), stage_len(f1));
     let mut dw = vec![0.0_f32; c * t2 * f2];
-    depthwise_conv2d(
-        &buf1,
-        c,
-        t1,
-        f1,
-        &weights.dw1_w,
-        Some(&weights.dw1_b),
-        (SUBSAMPLE_KERNEL, SUBSAMPLE_KERNEL),
-        (SUBSAMPLE_STRIDE, SUBSAMPLE_STRIDE),
-        (SUBSAMPLE_PADDING, SUBSAMPLE_PADDING),
-        &mut dw,
-    )?;
+    by_channel(kernels, c, t2 * f2, &mut dw, |c0, n, out| {
+        depthwise_conv2d(
+            &buf1[c0 * t1 * f1..(c0 + n) * t1 * f1],
+            n,
+            t1,
+            f1,
+            &weights.dw1_w[c0 * patch..(c0 + n) * patch],
+            Some(&weights.dw1_b[c0..c0 + n]),
+            (SUBSAMPLE_KERNEL, SUBSAMPLE_KERNEL),
+            (SUBSAMPLE_STRIDE, SUBSAMPLE_STRIDE),
+            (SUBSAMPLE_PADDING, SUBSAMPLE_PADDING),
+            out,
+        )
+    })?;
     let mut buf2 = vec![0.0_f32; c * t2 * f2];
     pointwise(
         &dw,
@@ -150,18 +156,20 @@ pub fn subsample(
 
     let (t3, f3) = (stage_len(t2), stage_len(f2));
     let mut dw2 = vec![0.0_f32; c * t3 * f3];
-    depthwise_conv2d(
-        &buf2,
-        c,
-        t2,
-        f2,
-        &weights.dw2_w,
-        Some(&weights.dw2_b),
-        (SUBSAMPLE_KERNEL, SUBSAMPLE_KERNEL),
-        (SUBSAMPLE_STRIDE, SUBSAMPLE_STRIDE),
-        (SUBSAMPLE_PADDING, SUBSAMPLE_PADDING),
-        &mut dw2,
-    )?;
+    by_channel(kernels, c, t3 * f3, &mut dw2, |c0, n, out| {
+        depthwise_conv2d(
+            &buf2[c0 * t2 * f2..(c0 + n) * t2 * f2],
+            n,
+            t2,
+            f2,
+            &weights.dw2_w[c0 * patch..(c0 + n) * patch],
+            Some(&weights.dw2_b[c0..c0 + n]),
+            (SUBSAMPLE_KERNEL, SUBSAMPLE_KERNEL),
+            (SUBSAMPLE_STRIDE, SUBSAMPLE_STRIDE),
+            (SUBSAMPLE_PADDING, SUBSAMPLE_PADDING),
+            out,
+        )
+    })?;
     let mut buf3 = vec![0.0_f32; c * t3 * f3];
     pointwise(
         &dw2,
@@ -212,6 +220,39 @@ pub fn subsample(
     })
 }
 
+/// Values below which a per-channel stage stays serial. Source: chosen, not
+/// measured as a crossover: 2^16 values of convolution output is tens of
+/// microseconds of scalar work, the same order as one rayon dispatch.
+const PARALLEL_CHANNELS_MIN_VALUES: usize = 1 << 16;
+
+/// Run a per-output-channel stage over [channels][plane] output, in channel
+/// chunks on the backend's pool when it has one. `f(first_channel, count, out)`
+/// fills `out` for channels `first_channel..first_channel + count`. Every
+/// output channel of these convolutions depends only on its own weights (and,
+/// for depthwise, its own input channel), so chunking is bit-identical.
+fn by_channel<F>(
+    kernels: &dyn KernelBackend,
+    channels: usize,
+    plane: usize,
+    out: &mut [f32],
+    f: F,
+) -> Result<()>
+where
+    F: Fn(usize, usize, &mut [f32]) -> Result<()> + Sync,
+{
+    match kernels.cpu_thread_pool() {
+        Some(pool) if channels * plane >= PARALLEL_CHANNELS_MIN_VALUES && plane > 0 => {
+            let chunk = channels.div_ceil(pool.current_num_threads().max(1)).max(1);
+            pool.install(|| {
+                out.par_chunks_mut(chunk * plane)
+                    .enumerate()
+                    .try_for_each(|(i, o)| f(i * chunk, o.len() / plane, o))
+            })
+        }
+        _ => f(0, channels, out),
+    }
+}
+
 #[inline]
 fn stage_len(n: usize) -> usize {
     conv_out_len(n, SUBSAMPLE_KERNEL, SUBSAMPLE_STRIDE, SUBSAMPLE_PADDING)
@@ -257,6 +298,60 @@ fn pointwise(
 mod tests {
     use super::*;
 
+    fn values(len: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (0..len)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pooled_subsample_is_bit_identical_to_serial() {
+        // Real channel and frequency shapes, synthetic values; 200 mel frames is
+        // enough for every channel chunk to be non-trivial.
+        let c = SUBSAMPLE_CHANNELS;
+        let k = SUBSAMPLE_KERNEL * SUBSAMPLE_KERNEL;
+        let (frames, mel) = (200, 128);
+        let d_model = 64;
+        let flat = c * subsampled_frames(mel);
+        let weights = SubsampleWeights {
+            conv0_w: values(c * k, 1),
+            conv0_b: values(c, 2),
+            dw1_w: values(c * k, 3),
+            dw1_b: values(c, 4),
+            pw1_w: values(c * c, 5),
+            pw1_b: values(c, 6),
+            dw2_w: values(c * k, 7),
+            dw2_b: values(c, 8),
+            pw2_w: values(c * c, 9),
+            pw2_b: values(c, 10),
+            linear_w: values(d_model * flat, 11),
+            linear_b: values(d_model, 12),
+        };
+        let features = ParakeetFeatures {
+            frames,
+            mel_bins: mel,
+            values: values(frames * mel, 13),
+        };
+        let serial = ocelotl_kernels::CpuKernelBackend::scalar();
+        let pooled = ocelotl_kernels::CpuKernelBackend::with_mode_and_threads(
+            ocelotl_kernels::CpuKernelMode::Scalar,
+            4,
+        )
+        .expect("4-thread backend");
+        let a = subsample(&features, &weights, d_model, &serial).expect("serial");
+        let b = subsample(&features, &weights, d_model, &pooled).expect("pooled");
+        assert_eq!(a.frames, b.frames);
+        assert_eq!(
+            a.values, b.values,
+            "channel-chunked subsample drifted from serial"
+        );
+    }
     #[test]
     fn subsampled_frames_matches_the_reference_encoder_length() {
         // The reference encoder reports T_enc = 138 for 1101 mel frames; the

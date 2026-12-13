@@ -30,7 +30,7 @@ use ocelotl_core::{OcelotlError, Result, RuntimeError};
 use ocelotl_kernels::KernelBackend;
 use ocelotl_loader::load_safetensors_tensors_f32;
 
-use super::audio::{PARAKEET_SAMPLE_RATE_HZ, ParakeetFeatures, parakeet_log_mel};
+use super::audio::{PARAKEET_SAMPLE_RATE_HZ, ParakeetFeatures, parakeet_log_mel_on};
 use super::chunk::plan_chunks;
 use super::decoder::{
     JointWeights, LstmLayerWeights, PRED_LAYERS, PredNetWeights, TdtConfig, TdtDecode,
@@ -291,7 +291,7 @@ impl ParakeetModel {
         audio: &[f32],
         kernels: &dyn KernelBackend,
     ) -> Result<(Vec<f32>, usize)> {
-        let features = parakeet_log_mel(audio)?;
+        let features = parakeet_log_mel_on(audio, kernels)?;
         self.encode_features(&features, kernels)
     }
 
@@ -346,7 +346,7 @@ impl ParakeetModel {
         context_frames: usize,
         kernels: &dyn KernelBackend,
     ) -> Result<(Vec<f32>, usize)> {
-        let features = parakeet_log_mel(audio)?;
+        let features = parakeet_log_mel_on(audio, kernels)?;
         let total = subsampled_frames(features.frames);
         let plan = plan_chunks(total, chunk_frames, context_frames)?;
         let d = self.shape.d_model;
