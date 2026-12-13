@@ -29,7 +29,7 @@ use common::{
 };
 use ocelotl_kernels::activation::glu_halves;
 use ocelotl_kernels::mlp::silu_inplace;
-use ocelotl_kernels::{KernelBackend, layer_norm_whisper_scalar, softmax};
+use ocelotl_kernels::{KernelBackend, layer_norm_scalar, softmax};
 use ocelotl_models::parakeet::audio::{
     PARAKEET_SAMPLE_RATE_HZ, parakeet_log_mel, parakeet_log_mel_on,
 };
@@ -236,7 +236,7 @@ fn non_gemm_seconds(rows: usize) -> Vec<(&'static str, f64)> {
     let mut ln_out = vec![0.0_f32; rows * d];
     let (t_ln, _) = best_of(3, || {
         for _ in 0..5 * BLOCKS {
-            layer_norm_whisper_scalar(&x, rows, d, &w, &b, 1e-5, &mut ln_out);
+            layer_norm_scalar(&x, rows, d, &w, &b, 1e-5, &mut ln_out);
         }
     });
     let mut scores = synthetic(heads * rows * rows, 5);

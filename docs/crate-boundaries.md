@@ -42,6 +42,32 @@ where Llama, Qwen, Mistral, Gemma, and other architecture differences belong.
 
 Must not own file format parsing, HTTP APIs, or scheduler policy.
 
+## Shared code and model code
+
+So that adding a model is mostly configuration and wiring, code that more than
+one model uses lives in a shared place, and a model's module keeps only what is
+its own. Adopted 2026-12-13.
+
+- **`ocelotl-kernels` exposes no model-named public items.** A kernel is named
+  by what it computes (`layer_norm_scalar`, `relpos_attention_d`,
+  `place_transducer`), never by the model that first needed it. Enforced by
+  `ci/check-crate-boundaries.ps1`, run by `tools/verify.ps1` (so by CI), which
+  first proves it can fail on a planted violation. Its allow-list holds only
+  deprecated aliases, each until the release that removes it.
+- **Shared frontend and evaluation code live in shared modules of
+  `ocelotl-models`**, for example `ocelotl_models::audio` (reflect padding, Hann
+  windows, the Slaney mel filterbank, the FFT). Kernels stay compute; frontend
+  semantics belong to the models crate.
+- **A model module holds its config, the mapping from its checkpoint to its
+  weights, and its model-specific wiring and pipeline order**: constants,
+  framing, which shared pieces it composes, and anything only it does.
+- **Extract on the second user, not speculatively.** Code used by one model
+  stays in that model's module until a second model needs it; then it moves
+  to a shared module in the same change that adds the second user.
+- **Kernel test files** for a generic op are named by the op. Model-named
+  files under `crates/kernels/tests` are shape probes and benchmarks at a
+  model's sizes.
+
 ## `ocelotl-runtime`
 
 Owns request lifecycle, model/session state, prefill/decode flow, KV cache,

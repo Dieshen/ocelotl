@@ -20,7 +20,7 @@ use ocelotl_kernels::activation::{add_scaled_inplace, glu_halves};
 use ocelotl_kernels::conv::{batch_norm_inference, depthwise_conv1d};
 use ocelotl_kernels::mlp::silu_inplace;
 use ocelotl_kernels::relpos::rel_shift;
-use ocelotl_kernels::{KernelBackend, LinearWeight, layer_norm_whisper_scalar, transpose_2d};
+use ocelotl_kernels::{KernelBackend, LinearWeight, layer_norm_scalar, transpose_2d};
 use rayon::prelude::*;
 
 /// LayerNorm epsilon used throughout the encoder.
@@ -111,7 +111,7 @@ fn row_chunk(
     ))
 }
 
-/// `layer_norm_whisper_scalar` over `[rows][d]`, row chunks on the pool.
+/// `layer_norm_scalar` over `[rows][d]`, row chunks on the pool.
 #[allow(clippy::too_many_arguments)]
 fn layer_norm_rows(
     kernels: &dyn KernelBackend,
@@ -126,11 +126,9 @@ fn layer_norm_rows(
         Some((pool, chunk)) => pool.install(|| {
             out.par_chunks_mut(chunk * d)
                 .zip(x.par_chunks(chunk * d))
-                .for_each(|(o, xi)| {
-                    layer_norm_whisper_scalar(xi, o.len() / d, d, weight, bias, LN_EPS, o)
-                });
+                .for_each(|(o, xi)| layer_norm_scalar(xi, o.len() / d, d, weight, bias, LN_EPS, o));
         }),
-        None => layer_norm_whisper_scalar(x, rows, d, weight, bias, LN_EPS, out),
+        None => layer_norm_scalar(x, rows, d, weight, bias, LN_EPS, out),
     }
 }
 

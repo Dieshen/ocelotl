@@ -706,7 +706,7 @@ pub trait KernelBackend: Debug + Send + Sync {
         let weight_host = weight.to_host_owned()?;
         let bias_host = bias.to_host_owned()?;
         let mut out_buf = vec![0.0_f32; rows * hidden];
-        layer_norm_whisper_scalar(
+        layer_norm_scalar(
             &x_host,
             rows,
             hidden,
@@ -1077,13 +1077,29 @@ pub(crate) fn erf_whisper_scalar(x: f32) -> f32 {
     sign * y
 }
 
-/// Scalar LayerNorm matching `whisper::primitives::layer_norm` op-for-op
-/// (biased variance, `1.0 / sqrt(var + eps)`, then `(x - mean) * inv_std
-/// * weight + bias`).
-///
-/// Public because the Parakeet Conformer block needs it five times per layer;
-/// exposing the single existing implementation rather than adding a second.
+/// Deprecated name of [`layer_norm_scalar`], kept for one release.
+#[deprecated(
+    since = "0.1.0",
+    note = "renamed to `layer_norm_scalar`: LayerNorm is not Whisper-specific"
+)]
+#[allow(clippy::too_many_arguments)]
 pub fn layer_norm_whisper_scalar(
+    x: &[f32],
+    rows: usize,
+    hidden: usize,
+    weight: &[f32],
+    bias: &[f32],
+    eps: f32,
+    out: &mut [f32],
+) {
+    layer_norm_scalar(x, rows, hidden, weight, bias, eps, out)
+}
+
+/// Scalar LayerNorm over `rows` rows of `hidden` values: biased variance,
+/// `1.0 / sqrt(var + eps)`, then `(x - mean) * inv_std * weight + bias`. The
+/// reference for every `layer_norm_d`, and op-for-op the same as
+/// `whisper::primitives::layer_norm`.
+pub fn layer_norm_scalar(
     x: &[f32],
     rows: usize,
     hidden: usize,

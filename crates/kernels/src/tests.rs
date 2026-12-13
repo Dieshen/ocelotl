@@ -1337,7 +1337,7 @@ fn cpu_gelu_inplace_d_matches_whisper_primitive_bit_for_bit() {
 #[test]
 fn cpu_layer_norm_d_matches_whisper_primitive_bit_for_bit() {
     // This test fails iff the kernels-crate scalar layer-norm has
-    // drifted from the Whisper primitive. Both call layer_norm_whisper_scalar,
+    // drifted from the Whisper primitive. Both call layer_norm_scalar,
     // so a failure here is the canary.
     let rows = 17usize;
     let hidden = 23usize;
@@ -1349,7 +1349,7 @@ fn cpu_layer_norm_d_matches_whisper_primitive_bit_for_bit() {
     let bias: Vec<f32> = (0..hidden).map(|i| (i as f32) * -0.005).collect();
 
     let mut expected = vec![0.0_f32; rows * hidden];
-    layer_norm_whisper_scalar(&x_vec, rows, hidden, &weight, &bias, eps, &mut expected);
+    layer_norm_scalar(&x_vec, rows, hidden, &weight, &bias, eps, &mut expected);
 
     let backend = CpuKernelBackend::scalar();
     let x_h = DeviceTensor::from_host(x_vec);

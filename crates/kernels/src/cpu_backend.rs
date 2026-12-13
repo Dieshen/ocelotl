@@ -780,20 +780,12 @@ impl KernelBackend for CpuKernelBackend {
                 let w_host = weight.to_host_owned()?;
                 let b_host = bias.to_host_owned()?;
                 let mut out_buf = vec![0.0_f32; rows * hidden];
-                layer_norm_whisper_scalar(
-                    &x_host,
-                    rows,
-                    hidden,
-                    &w_host,
-                    &b_host,
-                    eps,
-                    &mut out_buf,
-                );
+                layer_norm_scalar(&x_host, rows, hidden, &w_host, &b_host, eps, &mut out_buf);
                 return out.write_from_host_slice(&out_buf);
             }
         };
         let mut out_b = out_b;
-        layer_norm_whisper_scalar(&x_b, rows, hidden, &w_b, &b_b, eps, &mut out_b);
+        layer_norm_scalar(&x_b, rows, hidden, &w_b, &b_b, eps, &mut out_b);
         Ok(())
     }
 
