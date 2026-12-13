@@ -485,3 +485,35 @@ path's channel-major flatten.
   (was `3.2e-7`; bound unchanged). Flattening frequency-major instead of
   channel-major fails the reference test (`1.01`); an off-by-one row offset in
   the pooled chunks fails the pooled-vs-serial test.
+
+## Parakeet TDT Decode, Device-Resident
+
+`parakeet::device_decoder::DeviceDecoder` runs the greedy loop of
+`decoder::greedy_decode` on the GPU (`KernelBackend::place_transducer`), in f32
+with the Q8_0 weights dequantized once. It is a second implementation of the
+loop, so it is held to the first step for step: every `TdtStep` (frame,
+previous token, token, duration index, duration), the tokens, the frames and
+the prediction-network evaluation count must be equal. No tolerance: the
+decode is token- and frame-exact or it fails.
+(`crates/models/tests/parakeet_device_decoder_gpu.rs`, opt-in, needs a GPU.)
+
+- **Reference encoder output in**: on the reference's own encoder output, all
+  46 steps equal `greedy_decode`'s, and the tokens, token frames and every
+  step's frame equal the reference decode's.
+- **Whole GPU pipeline** (subsampler, encoder, decode) on the JFK clip: tokens
+  and frames equal the reference.
+- **Loop rules**, with a prediction network and joint pinned to constant
+  logits: a non-blank at duration 0 (the symbol budget forces time forward), a
+  blank at duration 0, duration jumps with and without a token, and all token
+  logits tied (the first maximum wins, as the host's strict `>` scan picks).
+  The step limit is an error on both loops.
+- **Broken on purpose, each fails**: tie-breaking toward the larger index, the
+  symbol budget off by one, a deeper LSTM layer reading layer 0's state, the
+  prediction not marked stale after a token, and the previous token not
+  updated.
+- **Equivalent by design**: committing the candidate state on a blank as well,
+  or never reusing the cached prediction, changes nothing here. After a blank
+  the candidate is not recomputed and the next non-blank commits that same
+  candidate, so these two mutations pass and are not bugs in this loop.
+- **Word error rate, measured**: 23 NOTSOFAR windows give a transcript identical
+  to the host decode's (31.59%).
