@@ -74,3 +74,24 @@ recomputing the prediction network after a blank:
 
 Decode parity stays token- and frame-exact. `steps * (pred + joint)` now explains only 42% of decode, so about
 0.3 ms per step is outside both networks (per-step allocation, the 8,193-wide argmax): the next decode target.
+
+## After splitting linears by columns and by work
+
+`linear_out_by_in` used to split rows only, and only from 32 rows up. At 188 rows on 32 threads that was 24
+tasks each streaming the full weight matrix (16 MB for an FFN layer), which is why 8 threads beat 32; below 32
+rows the whole call ran on one thread. Now `linear_split` picks by work and shape: serial under 2^19
+multiply-adds, else columns when rows < outputs (each task reads only its weight slice) and rows otherwise.
+Column blocks are tile-aligned multiples of 4, about four per thread so work stealing balances P- and E-cores.
+Output stays bit-identical to serial (exact across 1-12 threads; encoder parity unchanged at `3.000e-5`).
+
+| | before | after |
+|---|---|---|
+| encoder at 8 rows, 32 threads | 0.191 s (same as 1 thread) | 0.079 s |
+| encoder at 188 rows, 32 threads | 0.821 s | 0.685 s |
+| GEMM GFLOP/s at 188 rows, 32 threads | 530-770 (below 8 threads) | 742-957 |
+| linears per 15 s window | 0.352 s | 0.239 s |
+| 15 s window p50 / max, 32 threads | 1.227 / 1.305 s | 1.105 / 1.165 s |
+| 15 s window p50, 8 / 16 threads | | 1.190 / 1.126 s |
+
+Remaining per window: encoder work outside the linears 0.338 s (attention products, depthwise conv,
+transposes, allocation), subsample 0.160 s, mel 0.134 s, element-wise 0.117 s, decode 0.052 s.
