@@ -2,6 +2,8 @@
 
 use std::{f32::consts::PI, sync::OnceLock};
 
+use crate::audio::{HannKind, hann_window, reflect_pad_centered, slaney_mel_filterbank};
+
 use ocelotl_core::{
     InvalidRequestError, OcelotlError, RequestLimits, Result, RuntimeError, UnsupportedError,
 };
@@ -12,7 +14,6 @@ pub const WHISPER_HOP_LENGTH: usize = 160;
 pub const WHISPER_MEL_BINS: usize = 80;
 
 const WHISPER_POWER_FLOOR: f32 = 1e-10;
-const SLANEY_LOG_STEP: f32 = 1.856_298 / 27.0;
 
 static FOURIER_BASIS: OnceLock<Vec<FourierBin>> = OnceLock::new();
 
@@ -79,10 +80,12 @@ pub fn log_mel_spectrogram_with_limits(
         ));
     }
 
-    let centered = reflect_pad_centered(audio)?;
+    let centered = reflect_pad_centered(audio, WHISPER_FFT_SIZE / 2, "audio_samples", "Whisper")?;
     let frames = stft_frame_count(centered.len()).saturating_sub(1);
-    let window = hann_window();
-    let mel_filters = mel_filterbank();
+    // Periodic Hann (denominator N), as `torch.hann_window` defaults to.
+    let window = hann_window(WHISPER_FFT_SIZE, HannKind::Periodic);
+    let mel_filters =
+        slaney_mel_filterbank(WHISPER_SAMPLE_RATE_HZ, WHISPER_FFT_SIZE, WHISPER_MEL_BINS);
     let value_count = frames.checked_mul(WHISPER_MEL_BINS).ok_or_else(|| {
         invalid_request(
             "audio_samples",
@@ -155,48 +158,14 @@ pub fn validate_audio_samples_for_context(
     Ok(())
 }
 
-fn reflect_pad_centered(audio: &[f32]) -> Result<Vec<f32>> {
-    let pad = WHISPER_FFT_SIZE / 2;
-    let centered_len = audio
-        .len()
-        .checked_add(2 * pad)
-        .ok_or_else(|| invalid_request("audio_samples", "reflect padding overflows usize"))?;
-    let mut centered = Vec::new();
-    centered.try_reserve_exact(centered_len).map_err(|source| {
-        OcelotlError::Runtime(RuntimeError {
-            message: format!("failed to reserve Whisper reflect padding: {source}"),
-        })
-    })?;
-
-    centered.extend(audio[1..=pad].iter().rev().copied());
-    centered.extend_from_slice(audio);
-    centered.extend(
-        audio[(audio.len() - pad - 1)..(audio.len() - 1)]
-            .iter()
-            .rev()
-            .copied(),
-    );
-
-    Ok(centered)
-}
-
 fn stft_frame_count(samples: usize) -> usize {
     (samples - WHISPER_FFT_SIZE) / WHISPER_HOP_LENGTH + 1
-}
-
-fn hann_window() -> [f32; WHISPER_FFT_SIZE] {
-    let mut window = [0.0; WHISPER_FFT_SIZE];
-    for (idx, value) in window.iter_mut().enumerate() {
-        let phase = 2.0 * PI * (idx as f32) / (WHISPER_FFT_SIZE as f32);
-        *value = 0.5 - 0.5 * phase.cos();
-    }
-    window
 }
 
 fn power_spectrum(
     audio: &[f32],
     frame_start: usize,
-    window: &[f32; WHISPER_FFT_SIZE],
+    window: &[f32],
 ) -> [f32; WHISPER_FFT_SIZE / 2 + 1] {
     let mut power = [0.0; WHISPER_FFT_SIZE / 2 + 1];
     let basis = fourier_basis();
@@ -236,40 +205,6 @@ fn fourier_basis() -> &'static [FourierBin] {
     })
 }
 
-fn mel_filterbank() -> Vec<[f32; WHISPER_FFT_SIZE / 2 + 1]> {
-    let min_mel = hz_to_slaney_mel(0.0);
-    let max_mel = hz_to_slaney_mel((WHISPER_SAMPLE_RATE_HZ / 2) as f32);
-    let mel_step = (max_mel - min_mel) / ((WHISPER_MEL_BINS + 1) as f32);
-
-    let mel_points = (0..WHISPER_MEL_BINS + 2)
-        .map(|idx| slaney_mel_to_hz(min_mel + mel_step * (idx as f32)))
-        .collect::<Vec<_>>();
-
-    (0..WHISPER_MEL_BINS)
-        .map(|mel_idx| {
-            let left = mel_points[mel_idx];
-            let center = mel_points[mel_idx + 1];
-            let right = mel_points[mel_idx + 2];
-            let mut filter = [0.0; WHISPER_FFT_SIZE / 2 + 1];
-
-            for (bin_idx, weight) in filter.iter_mut().enumerate() {
-                let hz =
-                    (bin_idx as f32) * (WHISPER_SAMPLE_RATE_HZ as f32) / (WHISPER_FFT_SIZE as f32);
-                *weight = if hz <= left || hz >= right {
-                    0.0
-                } else if hz <= center {
-                    (hz - left) / (center - left)
-                } else {
-                    (right - hz) / (right - center)
-                };
-                *weight *= 2.0 / (right - left);
-            }
-
-            filter
-        })
-        .collect()
-}
-
 fn apply_whisper_log_mel_postprocess(values: &mut [f32]) {
     let max_floor = values.iter().copied().fold(f32::NEG_INFINITY, f32::max) - 8.0;
 
@@ -284,32 +219,6 @@ fn invalid_request(field: impl Into<String>, message: impl Into<String>) -> Ocel
         field: field.into(),
         message: message.into(),
     })
-}
-
-fn hz_to_slaney_mel(hz: f32) -> f32 {
-    const F_MIN: f32 = 0.0;
-    const F_SP: f32 = 200.0 / 3.0;
-    const MIN_LOG_HZ: f32 = 1000.0;
-    const MIN_LOG_MEL: f32 = (MIN_LOG_HZ - F_MIN) / F_SP;
-
-    if hz >= MIN_LOG_HZ {
-        MIN_LOG_MEL + (hz / MIN_LOG_HZ).ln() / SLANEY_LOG_STEP
-    } else {
-        (hz - F_MIN) / F_SP
-    }
-}
-
-fn slaney_mel_to_hz(mel: f32) -> f32 {
-    const F_MIN: f32 = 0.0;
-    const F_SP: f32 = 200.0 / 3.0;
-    const MIN_LOG_HZ: f32 = 1000.0;
-    const MIN_LOG_MEL: f32 = (MIN_LOG_HZ - F_MIN) / F_SP;
-
-    if mel >= MIN_LOG_MEL {
-        MIN_LOG_HZ * (SLANEY_LOG_STEP * (mel - MIN_LOG_MEL)).exp()
-    } else {
-        F_MIN + F_SP * mel
-    }
 }
 
 #[cfg(test)]

@@ -2,14 +2,9 @@ use std::{f32::consts::PI, hint::black_box};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 
-// The production Whisper module intentionally keeps preprocessing helpers
-// private. Include the owning source module for this package-local benchmark
-// so measuring log-mel does not widen Ocelotl's public API.
-#[allow(dead_code, unused_imports)]
-#[path = "../src/whisper/audio.rs"]
-mod whisper_audio;
-
-use whisper_audio::{AudioMetadata, WHISPER_SAMPLE_RATE_HZ, log_mel_spectrogram};
+// Everything measured here is public API; the frontend's building blocks live
+// in the shared `ocelotl_models::audio` module.
+use ocelotl_models::whisper::audio::{AudioMetadata, WHISPER_SAMPLE_RATE_HZ, log_mel_spectrogram};
 
 fn benchmark_whisper_log_mel(criterion: &mut Criterion) {
     let metadata = AudioMetadata {
