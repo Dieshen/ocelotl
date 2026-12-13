@@ -8,6 +8,7 @@
 //! - `ocelotl_models::gemma::Gemma4Config`
 //! - `ocelotl_models::whisper::WhisperModel`
 
+pub mod audio;
 pub mod gemma;
 pub mod parakeet;
 pub mod qwen;
