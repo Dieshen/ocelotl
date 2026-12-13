@@ -517,3 +517,36 @@ decode is token- and frame-exact or it fails.
   candidate, so these two mutations pass and are not bugs in this loop.
 - **Word error rate, measured**: 23 NOTSOFAR windows give a transcript identical
   to the host decode's (31.59%).
+
+## Parakeet Mel Frontend, f64 FFT
+
+The frontend's per-frame transform is a 512-point radix-2 FFT in f64 instead of
+a direct 400-tap DFT, and the mel projection sums only each triangle's non-zero
+bins. f64 accumulation is kept throughout, for the reason the frontend
+documents: the low mel bands sit near the `2^-24` log guard, where a narrower
+accumulation costs about `2e-4`.
+
+- **FFT vs an f64 direct DFT** (`fft_matches_an_f64_direct_dft`, default-on):
+  power within `4.1e-11` of the frame's largest power, a bound derived from the
+  error of a radix-2 FFT (`log2 N * eps64 * sum|x|` per bin) and of the direct
+  sum (`400 * eps64 * sum|x|`), Parseval for `max|X|^2 >= ||x||^2`, and
+  `sum|x| <= 20 ||x||`; compared before the final rounding to f32. Observed
+  `1.4e-15`. Also hand-checked: an impulse gives a flat unit spectrum, and a
+  cosine at bin 5 puts `N/2` at bins 5 and `N-5` only.
+- **Sparse vs dense filterbank** (`sparse_filterbank_is_bit_identical_to_dense`):
+  bit-identical, since the skipped terms are exact zeros in an ascending sum;
+  each span covers exactly the dense filter's non-zero bins.
+- **Broken on purpose, each fails**: one twiddle factor off by `1e-6`; a sparse
+  span starting one bin late.
+- **Against the NeMo reference** (`parakeet_frontend_parity`, opt-in), max abs
+  difference, equal or better on every fixture:
+
+| fixture | direct DFT | f64 FFT |
+|---|---|---|
+| parity_jfk | `1.569e-4` | `1.559e-4` |
+| parity_short | `7.215e-5` | `7.135e-5` |
+| parity_long_quiet | `1.581e-4` | `1.581e-4` |
+
+  Encoder parity (`3.000e-5`), the subsampler (`2.8e-7`), token- and
+  frame-exact decode on the CPU and the GPU, and the Q8_0 GGUF gate are
+  unchanged.
