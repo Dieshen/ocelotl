@@ -31,61 +31,17 @@
 //!   `OCELOTL_PARAKEET_REF_DIR`   dir holding the `parity_*_audio.f32` fixtures
 //!   `OCELOTL_PARAKEET_BENCH_REPEATS`  iterations per fixture (default 3)
 
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::time::Instant;
 
+use common::{backend_mode_name, bench_threads, best_of, env_path, read_f32, threaded_backend};
 use ocelotl_kernels::{CpuKernelBackend, CpuKernelMode, KernelBackend};
 use ocelotl_models::parakeet::audio::{PARAKEET_SAMPLE_RATE_HZ, parakeet_log_mel};
 use ocelotl_models::parakeet::decoder::{TdtConfig, greedy_decode};
 use ocelotl_models::parakeet::encoder::{EncoderShape, encode};
 use ocelotl_models::parakeet::model::{MAX_AUDIO_SECONDS, ParakeetModel};
 use ocelotl_models::parakeet::subsample::subsample;
-
-fn env_path(key: &str) -> Option<PathBuf> {
-    std::env::var(key).ok().map(PathBuf::from)
-}
-
-fn read_f32(path: &Path) -> Vec<f32> {
-    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
-fn pick_backend() -> (CpuKernelBackend, &'static str) {
-    match CpuKernelBackend::with_mode(CpuKernelMode::Avx2) {
-        Ok(b) => (b, "avx2"),
-        Err(_) => (
-            CpuKernelBackend::with_mode(CpuKernelMode::Optimized).expect("cpu backend"),
-            "optimized(scalar)",
-        ),
-    }
-}
-
-/// Backend with a rayon pool of `threads` workers.
-///
-/// `linear_out_by_in` dispatches to the pool on its own once one exists (above
-/// 32 rows, which the encoder always clears at 138), so this is the whole of
-/// "turn on multi-threading" for the Parakeet path — the machinery was already
-/// in the kernels crate and simply was not being constructed.
-fn threaded_backend(threads: usize) -> CpuKernelBackend {
-    CpuKernelBackend::with_mode_and_threads(CpuKernelMode::Avx2, threads)
-        .or_else(|_| CpuKernelBackend::with_mode_and_threads(CpuKernelMode::Optimized, threads))
-        .expect("threaded cpu backend")
-}
-
-/// Minimum of `repeats` timings of `f`, in seconds, after one warm-up call.
-fn best_of<T>(repeats: usize, mut f: impl FnMut() -> T) -> (f64, T) {
-    let mut out = f(); // warm-up: page-faults the weights, primes caches
-    let mut best = f64::INFINITY;
-    for _ in 0..repeats {
-        let start = Instant::now();
-        out = f();
-        best = best.min(start.elapsed().as_secs_f64());
-    }
-    (best, out)
-}
 
 #[test]
 #[ignore = "benchmark: run alone on an idle machine, with OCELOTL_PARAKEET_* set"]
@@ -103,12 +59,8 @@ fn parakeet_cpu_benchmark_reports_per_stage_rtf() {
         .unwrap_or(3);
 
     // Threads default to the host's parallelism; set to 1 to measure serial.
-    let threads: usize = std::env::var("OCELOTL_PARAKEET_BENCH_THREADS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    let (probe, backend_name) = pick_backend();
-    drop(probe);
+    let threads = bench_threads();
+    let backend_name = backend_mode_name();
     let backend = threaded_backend(threads);
     let load_start = Instant::now();
     let model = ParakeetModel::from_safetensors(&weights_path).expect("load model");
