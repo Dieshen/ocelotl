@@ -139,7 +139,15 @@ impl DeviceEncoder {
 
     /// [`Self::encode`] for an input already on this encoder's backend, such
     /// as the device subsampler's output, so it is never read back in between.
-    pub fn encode_device(&self, mut x: DeviceTensor, rows: usize) -> Result<Vec<f32>> {
+    pub fn encode_device(&self, x: DeviceTensor, rows: usize) -> Result<Vec<f32>> {
+        let out = self.encode_resident(x, rows)?.to_host_owned()?;
+        debug_assert_eq!(out.len(), rows * self.shape.d_model);
+        Ok(out)
+    }
+
+    /// [`Self::encode_device`] without the readback: the encoder output stays
+    /// on the device for a device decoder.
+    pub fn encode_resident(&self, mut x: DeviceTensor, rows: usize) -> Result<DeviceTensor> {
         let k = self.backend.as_ref();
         let d = self.shape.d_model;
         if x.len() != rows * d {
@@ -156,9 +164,7 @@ impl DeviceEncoder {
         for block in &self.blocks {
             x = self.block(block, x, rows, &pos)?;
         }
-        let out = x.to_host_owned()?;
-        debug_assert_eq!(out.len(), rows * d);
-        Ok(out)
+        Ok(x)
     }
 
     fn layer_norm(&self, x: &DeviceTensor, rows: usize, n: &Norm) -> Result<DeviceTensor> {

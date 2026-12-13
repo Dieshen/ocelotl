@@ -13,8 +13,9 @@
 //!   per-call costs that vanish in a long file dominate.
 //!
 //! `OCELOTL_PARAKEET_ENCODER=gpu` runs the encoder stack device-resident on the GPU
-//! (build with `--features cubecl-vulkan` for tensor cores, or `cubecl-wgpu`); the
-//! frontend, subsampler and decoder stay on the CPU backend. In window mode the
+//! (build with `--features cubecl-vulkan` for tensor cores, or `cubecl-wgpu`),
+//! together with the subsampler and the TDT decode; only the mel frontend stays
+//! on the CPU backend. In window mode the
 //! first window is reported on its own (`first_window_s`): GPU pipeline compilation
 //! lands there, and a live caption shows it.
 //!
