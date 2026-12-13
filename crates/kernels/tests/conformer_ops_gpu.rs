@@ -210,7 +210,7 @@ fn layer_norm_matches_the_reference_at_encoder_shapes() {
         gpu.layer_norm_d(&up(&x), rows, hidden, &up(&w), &up(&b), 1e-5, &out)
             .unwrap();
         let mut want = vec![0.0; rows * hidden];
-        ocelotl_kernels::layer_norm_whisper_scalar(&x, rows, hidden, &w, &b, 1e-5, &mut want);
+        ocelotl_kernels::layer_norm_scalar(&x, rows, hidden, &w, &b, 1e-5, &mut want);
         // Same two-pass math in another summation order over at most 1024
         // values: well inside 1e-5 of scale.
         let name = format!("layer_norm {rows}x{hidden}");

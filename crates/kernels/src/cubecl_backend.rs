@@ -922,15 +922,7 @@ impl KernelBackend for CubeClKernelBackend {
         let w_host = weight.to_host_owned()?;
         let b_host = bias.to_host_owned()?;
         let mut out_buf = vec![0.0_f32; rows * hidden];
-        crate::layer_norm_whisper_scalar(
-            &x_host,
-            rows,
-            hidden,
-            &w_host,
-            &b_host,
-            eps,
-            &mut out_buf,
-        );
+        crate::layer_norm_scalar(&x_host, rows, hidden, &w_host, &b_host, eps, &mut out_buf);
         out.write_from_host_slice(&out_buf)
     }
 
@@ -2303,7 +2295,7 @@ const LAYER_NORM_THREADS: u32 = 256;
 /// LayerNorm, one cube of [`LAYER_NORM_THREADS`] per row. Each thread sums a
 /// strided slice of the row (adjacent threads read adjacent values, so loads
 /// coalesce), and the partials are summed by halving in shared memory. Same
-/// two passes as the CPU `layer_norm_whisper_scalar` (mean, then the biased
+/// two passes as the CPU `layer_norm_scalar` (mean, then the biased
 /// variance of the deltas, then eps and inverse sqrt); only the summation
 /// order differs.
 ///
@@ -5343,7 +5335,7 @@ mod tests {
         let bias: Vec<f32> = (0..hidden).map(|i| (i as f32) * -0.005).collect();
 
         let mut expected = vec![0.0_f32; rows * hidden];
-        crate::layer_norm_whisper_scalar(&x_vec, rows, hidden, &weight, &bias, eps, &mut expected);
+        crate::layer_norm_scalar(&x_vec, rows, hidden, &weight, &bias, eps, &mut expected);
 
         let backend = CubeClKernelBackend::new_gpu(0);
         let x_d = backend.upload(&x_vec).expect("upload x");
