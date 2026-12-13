@@ -28,6 +28,9 @@ use cubecl::wgpu::{WgpuDevice as GpuDevice, WgpuRuntime as GpuRuntime};
 
 const CUBECL_BACKEND: &str = "cubecl";
 
+#[cfg(feature = "_gpu")]
+mod transducer_gpu;
+
 /// Layout contract for the CubeCL RoPE spike.
 ///
 /// M4 intentionally keeps device buffers out of the public model/runtime API,
@@ -685,6 +688,24 @@ impl KernelBackend for CubeClKernelBackend {
             &mut oh,
         )?;
         out.write_from_host_slice(&oh)
+    }
+
+    /// On a GPU, the whole greedy loop runs on the device; see
+    /// `transducer_gpu`.
+    fn place_transducer(
+        &self,
+        shape: &crate::transducer::TransducerShape,
+        weights: &crate::transducer::TransducerWeights<'_>,
+    ) -> Result<Option<Box<dyn crate::transducer::DeviceTransducer>>> {
+        weights.validate(shape)?;
+        #[cfg(feature = "_gpu")]
+        {
+            Ok(Some(transducer_gpu::place(shape, weights)?))
+        }
+        #[cfg(not(feature = "_gpu"))]
+        {
+            Ok(None)
+        }
     }
 
     fn relu_inplace_d(&self, x: &DeviceTensor) -> Result<()> {

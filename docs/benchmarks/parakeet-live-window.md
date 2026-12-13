@@ -205,13 +205,9 @@ rounds:
 | mel + subsample + encoder (`encode_p50_s`) | 0.067 s | 0.042 s |
 | WER / words | 31.59% / 1065 | 31.59% / 1065, transcript identical |
 
-nemo-speech on CUDA does 0.103 s p50 on these windows (WER 31.80%). That
-figure is measured through its sidecar, and the harness's timer includes
-serializing each 4.4 MB request to JSON in Python: 63.9 ms p50, measured on
-its own. nemo's own compute per window is not measured; subtracting the
-serialization suggests about 0.04 s, which would make it about twice as fast
-as this. So the 0.10 s threshold is met in-process, and equal-or-faster than
-nemo on the GPU is not established.
+nemo-speech on CUDA does **0.046 s** p50 on these windows (WER 31.80%),
+measured through its sidecar with the corrected harness described in
+"Measuring nemo" below. This build is about 1.8x slower than that.
 
 ## CPU subsampler, channel-last
 
@@ -236,7 +232,51 @@ every round:
 | mel + subsample + encoder (`encode_p50_s`) | 0.586 s | 0.540 s |
 | WER / words | 31.59% / 1065 | 31.59% / 1065, transcript identical |
 
-nemo-speech's CPU sidecar does 0.688 s p50 on these windows (WER 31.66%).
-That figure is measured through the sidecar, and its timer includes the
-harness serializing each 4.4 MB request to JSON in Python (63.9 ms p50,
-measured on its own). ocelotl's figures are in-process.
+nemo-speech's CPU sidecar does 0.688 s p50 on these windows (WER 31.66%),
+with the corrected harness below.
+
+## Measuring nemo
+
+The nemo figures come from its sidecar, driven by a small harness that sends
+each window as one JSON request. The first version of the harness started its
+timer before serializing the request in Python. That serialization (4.4 MB of
+samples per window) costs 58-73 ms on its own, which nemo's real caller does
+not pay, since it serializes natively. The harness now serializes before the
+timer starts; the timer still covers writing the request, the sidecar's own
+parse of it, inference, and reading the response. Three rounds on these 23
+windows, transcripts byte-identical to the first version's:
+
+| 15 s window, nemo-speech sidecar | first harness | corrected harness |
+|---|---|---|
+| CUDA p50 | 0.103 s | **0.046 s** (0.045-0.048) |
+| CPU p50 | 0.688 s | **0.688 s** (0.678-0.718) |
+
+The CPU figure did not move: the run-to-run spread on the CPU sidecar is as
+wide as the serialization cost.
+
+## Decode on the GPU
+
+The greedy TDT loop now runs on the GPU when the encoder does
+(`KernelBackend::place_transducer`). Each step is five kinds of kernel: LSTM
+gates and cell per layer, the joint's prediction projection, the joint head,
+and one control cube that takes the argmax, records the step, commits the
+state on a non-blank, and advances time. The loop state lives on the device,
+so the host only reads it between chunks of up to 32 steps, and the steps
+once at the end. Weights are f32 (the Q8_0 values, dequantized once), and the
+encoder projection runs on the device in f32, so the encoder output is never
+read back.
+
+A spike first timed one step at the real shapes: about 45-65 us queued, so
+5-9 ms for a window's 108 steps, against 47 ms for decode on the CPU.
+
+Same 23 windows; nemo through its sidecar (corrected harness), the previous
+build and this one, interleaved over three rounds:
+
+| 15 s window, GPU | nemo-speech | previous | this build |
+|---|---|---|---|
+| p50, per round | 0.046 / 0.046 / 0.046 s | 0.086 / 0.080 / 0.088 s | **0.045 / 0.043 / 0.044 s** |
+| max, median of 3 | 0.052 s | 0.100 s | 0.048 s |
+| first window, median of 3 | 0.284 s | 0.200 s | 0.305 s |
+| WER / words | 31.80% / 1070 | 31.59% / 1065 | 31.59% / 1065, transcript identical |
+
+The first window is slower than before: the decode kernels compile there.

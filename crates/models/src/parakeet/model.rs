@@ -42,6 +42,7 @@ use super::decoder::{
     JointWeights, LstmLayerWeights, PRED_LAYERS, PredNetWeights, TdtConfig, TdtDecode,
     greedy_decode,
 };
+use super::device_decoder::DeviceDecoder;
 use super::device_encoder::DeviceEncoder;
 use super::device_subsample::DeviceSubsampler;
 use super::encoder::{BlockWeights, EncoderShape, encode};
@@ -506,6 +507,9 @@ pub struct ParakeetModel {
     /// and decoder keep the caller's backend.
     device_encoder: Option<Arc<DeviceEncoder>>,
     device_subsampler: Option<Arc<DeviceSubsampler>>,
+    /// When set as well, the TDT decode runs on the same device, so a window's
+    /// encoder output is never read back.
+    device_decoder: Option<Arc<DeviceDecoder>>,
 }
 
 impl ParakeetModel {
@@ -516,6 +520,7 @@ impl ParakeetModel {
             config: TdtConfig::default(),
             device_encoder: None,
             device_subsampler: None,
+            device_decoder: None,
         }
     }
 
@@ -533,9 +538,28 @@ impl ParakeetModel {
         self.device_encoder = Some(Arc::new(DeviceEncoder::place(
             &self.weights.blocks,
             self.shape,
-            backend,
+            backend.clone(),
         )?));
+        self.device_decoder = DeviceDecoder::place(
+            &self.weights.prednet,
+            &self.weights.joint,
+            self.config,
+            backend,
+        )?
+        .map(Arc::new);
         Ok(self)
+    }
+
+    /// Keep decoding on the host even when the device could run it, to compare
+    /// the two loops.
+    pub fn without_device_decoder(mut self) -> Self {
+        self.device_decoder = None;
+        self
+    }
+
+    /// The placed decoder, if the device encoder's backend could take one.
+    pub fn device_decoder(&self) -> Option<&DeviceDecoder> {
+        self.device_decoder.as_deref()
     }
 
     /// The placed encoder, if [`Self::with_device_encoder`] was used.
@@ -572,16 +596,7 @@ impl ParakeetModel {
         audio: &[f32],
         kernels: &dyn KernelBackend,
     ) -> Result<(Vec<f32>, usize)> {
-        let max_samples = MAX_AUDIO_SECONDS * PARAKEET_SAMPLE_RATE_HZ as usize;
-        if audio.len() > max_samples {
-            return Err(rt(format!(
-                "audio is {:.1}s, over the {MAX_AUDIO_SECONDS}s single-window \
-                 limit. This encoder uses full self-attention with no KV cache, \
-                 so cost grows quadratically; use encode_audio_chunked or \
-                 decode_audio_chunked instead.",
-                audio.len() as f32 / PARAKEET_SAMPLE_RATE_HZ as f32
-            )));
-        }
+        check_single_window(audio)?;
         self.encode_window(audio, kernels)
     }
 
@@ -688,6 +703,17 @@ impl ParakeetModel {
     ///
     /// Single-window; see [`Self::encode_audio`] for the length limit.
     pub fn decode_audio(&self, audio: &[f32], kernels: &dyn KernelBackend) -> Result<TdtDecode> {
+        if let (Some(sub), Some(enc), Some(dec)) = (
+            &self.device_subsampler,
+            &self.device_encoder,
+            &self.device_decoder,
+        ) {
+            check_single_window(audio)?;
+            let features = parakeet_log_mel_on(audio, kernels)?;
+            let (x, frames) = sub.run(&features)?;
+            let hidden = enc.encode_resident(x, frames)?;
+            return dec.decode(&hidden, frames);
+        }
         let (hidden, frames) = self.encode_audio(audio, kernels)?;
         self.decode_hidden(&hidden, frames, kernels)
     }
@@ -727,6 +753,22 @@ impl ParakeetModel {
             kernels,
         )
     }
+}
+
+/// The single-window paths use full attention with no KV cache, so their cost
+/// grows quadratically; past the limit, callers must chunk.
+fn check_single_window(audio: &[f32]) -> Result<()> {
+    let max_samples = MAX_AUDIO_SECONDS * PARAKEET_SAMPLE_RATE_HZ as usize;
+    if audio.len() > max_samples {
+        return Err(rt(format!(
+            "audio is {:.1}s, over the {MAX_AUDIO_SECONDS}s single-window \
+             limit. This encoder uses full self-attention with no KV cache, \
+             so cost grows quadratically; use encode_audio_chunked or \
+             decode_audio_chunked instead.",
+            audio.len() as f32 / PARAKEET_SAMPLE_RATE_HZ as f32
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
