@@ -56,7 +56,7 @@ pub use k_quant::{GgmlKQuantKind, GgmlKQuantMatrixRef, linear_q8_k_k_quant};
 pub mod q8_0;
 pub mod weight;
 pub use q8_0::{Q8_0_BLOCK_BYTES, Q8_0MatrixRef, QK8_0, linear_q8_0};
-pub use weight::LinearWeight;
+pub use weight::{DeviceLinear, LinearWeight};
 pub mod layout;
 pub mod mlp;
 pub mod rmsnorm;
@@ -382,6 +382,65 @@ pub trait KernelBackend: Debug + Send + Sync {
         let mut dst_host = dst.to_host_owned()?;
         dst_host[dst_offset..dst_offset + src_host.len()].copy_from_slice(&src_host);
         dst.write_from_host_slice(&dst_host)
+    }
+
+    /// Place a linear weight for repeated `linear_placed_d` calls. The default
+    /// keeps it on the host; GPU backends upload it once and keep it resident,
+    /// in whatever precision and layout their fastest kernel reads.
+    fn place_linear(
+        &self,
+        weight: &LinearWeight,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<DeviceLinear> {
+        DeviceLinear::host(weight.clone(), out_features, in_features)
+    }
+
+    /// `out[rows][out_features] = x[rows][in_features] · Wᵀ (+ bias)` with a
+    /// weight from `place_linear`. The default bounces through the host and
+    /// accepts only host-placed weights.
+    fn linear_placed_d(
+        &self,
+        x: &DeviceTensor,
+        rows: usize,
+        weight: &DeviceLinear,
+        bias: Option<&DeviceTensor>,
+        out: &DeviceTensor,
+    ) -> Result<()> {
+        validate_linear_placed_shapes(x, rows, weight, bias, out)?;
+        let host = weight.as_host().ok_or_else(|| {
+            kernel_err(format!(
+                "linear_placed_d: weight placed as `{}` cannot run on this backend",
+                weight.kind()
+            ))
+        })?;
+        let x_host = x.to_host_owned()?;
+        let bias_host = bias.map(DeviceTensor::to_host_owned).transpose()?;
+        let (in_f, out_f) = (weight.in_features(), weight.out_features());
+        let mut out_buf = vec![0.0_f32; rows * out_f];
+        match host {
+            LinearWeight::F32(w) => self.linear_out_by_in(
+                &x_host,
+                rows,
+                in_f,
+                w,
+                out_f,
+                bias_host.as_deref(),
+                &mut out_buf,
+            )?,
+            LinearWeight::Q8_0(data) => self.linear_q8_0(
+                &x_host,
+                rows,
+                Q8_0MatrixRef {
+                    input_features: in_f,
+                    output_features: out_f,
+                    data,
+                },
+                bias_host.as_deref(),
+                &mut out_buf,
+            )?,
+        }
+        out.write_from_host_slice(&out_buf)
     }
 
     /// Device-resident linear projection. `out` is caller-supplied so the
@@ -1558,6 +1617,45 @@ pub(crate) fn attention_decoder_incremental_cache_scalar(
             out[out_base + d] = acc;
         }
     }
+}
+
+/// Lengths for `linear_placed_d`: `x` is `rows * in`, `out` is `rows * out`,
+/// and `bias`, when given, is `out` long.
+pub fn validate_linear_placed_shapes(
+    x: &DeviceTensor,
+    rows: usize,
+    weight: &DeviceLinear,
+    bias: Option<&DeviceTensor>,
+    out: &DeviceTensor,
+) -> Result<()> {
+    let x_len = rows
+        .checked_mul(weight.in_features())
+        .ok_or_else(|| kernel_err("linear_placed_d rows*in_features overflowed usize"))?;
+    let out_len = rows
+        .checked_mul(weight.out_features())
+        .ok_or_else(|| kernel_err("linear_placed_d rows*out_features overflowed usize"))?;
+    if x.len() != x_len {
+        return Err(kernel_err(format!(
+            "linear_placed_d x len {} != rows*in_features {x_len}",
+            x.len()
+        )));
+    }
+    if out.len() != out_len {
+        return Err(kernel_err(format!(
+            "linear_placed_d out len {} != rows*out_features {out_len}",
+            out.len()
+        )));
+    }
+    if let Some(b) = bias {
+        if b.len() != weight.out_features() {
+            return Err(kernel_err(format!(
+                "linear_placed_d bias len {} != out_features {}",
+                b.len(),
+                weight.out_features()
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_copy_into_shapes(

@@ -12,6 +12,7 @@ readme = "../../README.md"
 default = []
 _gpu = []
 cubecl-wgpu = ["ocelotl-kernels/cubecl-wgpu", "_gpu"]
+cubecl-vulkan = ["ocelotl-kernels/cubecl-vulkan", "cubecl-wgpu"]
 cubecl-hip = ["ocelotl-kernels/cubecl-hip", "_gpu"]
 
 [dependencies]

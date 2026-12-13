@@ -15,6 +15,10 @@ cubecl = ["dep:cubecl"]
 # gated on it so a single cfg covers WGPU and HIP. Pick exactly one runtime.
 _gpu = []
 cubecl-wgpu = ["cubecl", "cubecl/wgpu", "_gpu"]
+# WGPU with the SPIR-V compiler on Vulkan adapters: unlocks f16 and tensor-core
+# (CMMA) kernels. Every kernel on a Vulkan adapter then compiles through SPIR-V;
+# DX12 and Metal adapters stay on WGSL.
+cubecl-vulkan = ["cubecl-wgpu", "cubecl/vulkan"]
 # cubecl/std turns on cubecl-runtime's `multi_threading` cfg, which the hip
 # backend's stream imports require (the wgpu path pulls std transitively).
 cubecl-hip = ["cubecl", "cubecl/hip", "cubecl/std", "_gpu"]

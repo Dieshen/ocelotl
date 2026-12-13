@@ -11,6 +11,7 @@ readme = "../../README.md"
 [features]
 default = []
 cubecl-wgpu = ["ocelotl-kernels/cubecl-wgpu", "ocelotl-models/cubecl-wgpu"]
+cubecl-vulkan = ["ocelotl-kernels/cubecl-vulkan", "ocelotl-models/cubecl-vulkan", "cubecl-wgpu"]
 
 [dependencies]
 ocelotl-core.workspace = true

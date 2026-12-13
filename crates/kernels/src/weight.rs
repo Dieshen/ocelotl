@@ -106,6 +106,91 @@ impl LinearWeight {
     }
 }
 
+/// A linear weight placed by a backend for repeated use: on the host for CPU
+/// backends, resident on the device for GPU ones. Opaque to callers; only the
+/// backend that placed it can run it (see `KernelBackend::linear_placed_d`).
+pub struct DeviceLinear {
+    out_features: usize,
+    in_features: usize,
+    kind: &'static str,
+    placed: Placed,
+}
+
+enum Placed {
+    Host(LinearWeight),
+    Backend(Box<dyn std::any::Any + Send + Sync>),
+}
+
+impl std::fmt::Debug for DeviceLinear {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceLinear")
+            .field("out_features", &self.out_features)
+            .field("in_features", &self.in_features)
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl DeviceLinear {
+    /// Kind label for a weight kept on the host.
+    pub const HOST: &'static str = "host";
+
+    /// Keep `weight` on the host, checked to be `[out_features][in_features]`.
+    pub fn host(weight: LinearWeight, out_features: usize, in_features: usize) -> Result<Self> {
+        weight.check_shape("DeviceLinear", out_features, in_features)?;
+        Ok(Self {
+            out_features,
+            in_features,
+            kind: Self::HOST,
+            placed: Placed::Host(weight),
+        })
+    }
+
+    /// Wrap backend-owned storage. `kind` names the placement, for example
+    /// `"gpu-f16-cmma"`, so callers and tests can see which path will run.
+    pub fn backend<T: std::any::Any + Send + Sync>(
+        kind: &'static str,
+        out_features: usize,
+        in_features: usize,
+        data: T,
+    ) -> Self {
+        Self {
+            out_features,
+            in_features,
+            kind,
+            placed: Placed::Backend(Box::new(data)),
+        }
+    }
+
+    pub fn out_features(&self) -> usize {
+        self.out_features
+    }
+
+    pub fn in_features(&self) -> usize {
+        self.in_features
+    }
+
+    /// Where and how the weight was placed: [`DeviceLinear::HOST`] or a backend label.
+    pub fn kind(&self) -> &'static str {
+        self.kind
+    }
+
+    /// The host weight, when this was placed on the host.
+    pub fn as_host(&self) -> Option<&LinearWeight> {
+        match &self.placed {
+            Placed::Host(w) => Some(w),
+            Placed::Backend(_) => None,
+        }
+    }
+
+    /// The backend's storage, when it is of type `T`.
+    pub fn backend_data<T: std::any::Any>(&self) -> Option<&T> {
+        match &self.placed {
+            Placed::Backend(data) => data.downcast_ref(),
+            Placed::Host(_) => None,
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +264,61 @@ mod tests {
         assert!(
             q.check_shape("q", 2, 48).is_err(),
             "not a whole number of blocks"
+        );
+    }
+
+    #[test]
+    fn placed_linear_on_cpu_matches_the_host_linear() {
+        let kernels = CpuKernelBackend::scalar();
+        let q8 = q8_matrix();
+        let placed = kernels.place_linear(&q8, 2, 64).unwrap();
+        assert_eq!(placed.kind(), DeviceLinear::HOST);
+        let x: Vec<f32> = (0..3 * 64).map(|i| (i as f32 * 0.11).cos()).collect();
+        let bias = [0.25, -0.5];
+        let mut want = [0.0_f32; 6];
+        q8.linear(&kernels, &x, 3, 64, 2, Some(&bias), &mut want)
+            .unwrap();
+        let out = kernels.alloc(6).unwrap();
+        let (xd, bd) = (kernels.upload(&x).unwrap(), kernels.upload(&bias).unwrap());
+        kernels
+            .linear_placed_d(&xd, 3, &placed, Some(&bd), &out)
+            .unwrap();
+        assert_eq!(out.to_host_owned().unwrap(), want.to_vec());
+    }
+
+    #[test]
+    fn placed_linear_rejects_wrong_lengths_and_foreign_placements() {
+        let kernels = CpuKernelBackend::scalar();
+        let placed = kernels.place_linear(&q8_matrix(), 2, 64).unwrap();
+        let x = kernels.upload(&[0.0; 64]).unwrap();
+        let out = kernels.alloc(2).unwrap();
+        assert!(
+            kernels.linear_placed_d(&x, 2, &placed, None, &out).is_err(),
+            "x too short"
+        );
+        let x2 = kernels.upload(&[0.0; 128]).unwrap();
+        assert!(
+            kernels
+                .linear_placed_d(&x2, 2, &placed, None, &out)
+                .is_err(),
+            "out too short"
+        );
+        let bias = kernels.upload(&[0.0; 3]).unwrap();
+        assert!(
+            kernels
+                .linear_placed_d(&x, 1, &placed, Some(&bias), &out)
+                .is_err(),
+            "bias"
+        );
+        let foreign = DeviceLinear::backend("gpu-test", 2, 64, 7_u32);
+        assert!(
+            kernels
+                .linear_placed_d(&x, 1, &foreign, None, &out)
+                .is_err()
+        );
+        assert!(
+            kernels.place_linear(&q8_matrix(), 3, 64).is_err(),
+            "shape mismatch"
         );
     }
 }
