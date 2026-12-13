@@ -51,6 +51,16 @@
 //! yet. This file is the cheap check that says so, and it is committed so the
 //! question does not get re-asked from scratch.
 //!
+//! # Superseded (2026-12-13)
+//!
+//! This measured per-call GEMMs (weights and input uploaded every call) on an
+//! RX 6600 at 138 rows. A device-resident encoder pays none of that, and the
+//! live workload is a 15 s window (188 rows) on bigger cards. See
+//! `parakeet_resident_gemm_gpu.rs` (f32, resident: 3.6x faster than the threaded
+//! CPU on an RTX 4080 SUPER) and `parakeet_cmma_gemm_gpu.rs` (tensor cores via
+//! CMMA on the SPIR-V compiler: 24 blocks of linears in 18.7 ms). The verdict
+//! below stands for the question it asked, not for the port.
+//!
 //! Requires a GPU feature: `--features cubecl-wgpu` or `--features cubecl-hip`.
 
 #![cfg(feature = "_gpu")]
