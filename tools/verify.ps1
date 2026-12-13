@@ -46,6 +46,27 @@ try {
         -Executable 'pwsh' `
         -Arguments @('-NoProfile', '-File', (Join-Path $RepoRoot 'ci/check-offline.ps1'))
 
+    # The boundary check must be able to fail: run it on a planted violation
+    # first, and refuse to trust a pass from a check that cannot see one.
+    Write-Host '==> Crate-boundary check self-test' -ForegroundColor Cyan
+    $plant = Join-Path ([System.IO.Path]::GetTempPath()) ("ocelotl-boundary-" + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $plant | Out-Null
+    try {
+        Set-Content -LiteralPath (Join-Path $plant 'planted.rs') -Value 'pub fn parakeet_planted_violation() {}'
+        & pwsh -NoProfile -File (Join-Path $RepoRoot 'ci/check-crate-boundaries.ps1') -Path $plant | Out-Null
+        if ($LASTEXITCODE -ne 1) {
+            throw "Crate-boundary check did not flag a planted violation (exit $LASTEXITCODE)."
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $plant -Recurse -Force
+    }
+
+    Invoke-CheckedCommand `
+        -Label 'Crate boundaries (no model-named public items in kernels)' `
+        -Executable 'pwsh' `
+        -Arguments @('-NoProfile', '-File', (Join-Path $RepoRoot 'ci/check-crate-boundaries.ps1'))
+
     if ($Mode -eq 'Full') {
         Invoke-CheckedCommand `
             -Label 'Default workspace tests' `
