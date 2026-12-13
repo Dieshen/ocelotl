@@ -280,3 +280,24 @@ build and this one, interleaved over three rounds:
 | WER / words | 31.80% / 1070 | 31.59% / 1065 | 31.59% / 1065, transcript identical |
 
 The first window is slower than before: the decode kernels compile there.
+
+## Mel by f64 FFT
+
+The frontend spent about 10.5 ms of a 15 s window (timed by stage) in a direct
+400-tap DFT per frame and a dense 128 x 257 mel projection; pre-emphasis,
+padding and normalization together took 0.9 ms. It now uses a 512-point f64
+radix-2 FFT and sums only each mel triangle's non-zero bins, staying in f64
+(see the parity doc). Moving mel to the GPU would have saved about the same and
+needed f32 accumulation there, since WGSL has no f64.
+
+nemo through its sidecar (corrected harness), the previous build and this one,
+interleaved over three rounds. Round 1 was disturbed by other load (nemo's CPU
+p50 0.94 s, GPU 0.062 s); nemo's CPU figure has ranged 0.58-0.94 s across this
+session's runs.
+
+| 15 s window | nemo-speech | previous | this build |
+|---|---|---|---|
+| GPU p50, per round | 0.062 / 0.046 / 0.045 s | 0.048 / 0.044 / 0.043 s | **0.041 / 0.036 / 0.035 s** |
+| GPU max, median of 3 | 0.049 s | 0.051 s | 0.039 s |
+| CPU p50, per round | 0.943 / 0.880 / 0.581 s | 0.673 / 0.592 / 0.570 s | **0.558 / 0.562 / 0.541 s** |
+| WER | 31.80% (GPU) / 31.66% (CPU) | 31.59% | 31.59%, transcripts identical |
