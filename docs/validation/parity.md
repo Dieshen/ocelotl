@@ -393,3 +393,21 @@ as f16 and run on tensor cores. Otherwise they stay f32 and run through
   place as `gpu-f32` within `1e-5` of the CPU. Under plain `cubecl-wgpu` (WGSL,
   no CMMA) the same test runs entirely on that path. Set `OCELOTL_EXPECT_CMMA=1`
   to make the test fail if CMMA was expected but not used.
+
+## Conformer Encoder Primitives On The GPU
+
+`add_scaled_inplace_d`, `glu_d`, `depthwise_affine_silu_d` and
+`relpos_attention_d` run device-resident on the CubeCL backend. The scalar
+references in `ocelotl_kernels::conformer` serve as both the trait defaults and
+the test oracles. `conformer::tests` pins those references to the existing
+channel-major conv/BN/SiLU pipeline and to an explicit `rel_shift` + softmax
+(both within `1e-6`/`1e-5`), so the GPU kernels are held to the CPU encoder's math.
+
+- **GPU vs reference, opt-in local execution** (`crates/kernels/tests/conformer_ops_gpu.rs`):
+  the max abs difference relative to the reference's max abs value must be within `1e-6` (add, GLU)
+  or `1e-5` (depthwise, attention). Observed at 1/25/188/375 rows with
+  `d_model = 1024`, 8 heads x 128: at most `1.6e-7` (depthwise) and `9.4e-7`
+  (attention). Using `bias_u` for `bias_v`, shifting the depthwise taps by one,
+  or gating with the wrong GLU half each fails its test.
+- **Fallback**: attention with more than 2048 rows or a head wider than 256, or
+  any host-resident operand, runs the scalar reference itself (exact).

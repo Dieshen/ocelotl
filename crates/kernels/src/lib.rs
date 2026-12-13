@@ -37,6 +37,7 @@ use ocelotl_core::{Device, KernelError, OcelotlError, Result, UnsupportedError};
 
 pub mod activation;
 pub mod attention;
+pub mod conformer;
 pub mod conv;
 #[cfg(target_arch = "x86_64")]
 mod cpu_avx2;
@@ -441,6 +442,82 @@ pub trait KernelBackend: Debug + Send + Sync {
             )?,
         }
         out.write_from_host_slice(&out_buf)
+    }
+
+    /// `x += alpha * y`, elementwise. Lengths must match. The default bounces
+    /// through the host.
+    fn add_scaled_inplace_d(&self, x: &DeviceTensor, y: &DeviceTensor, alpha: f32) -> Result<()> {
+        let mut xh = x.to_host_owned()?;
+        let yh = y.to_host_owned()?;
+        activation::add_scaled_inplace(&mut xh, &yh, alpha)?;
+        x.write_from_host_slice(&xh)
+    }
+
+    /// Gated linear unit over `x[rows][2*half]`:
+    /// `out[r][c] = x[r][c] * sigmoid(x[r][half + c])`. Default bounces through the host.
+    fn glu_d(&self, x: &DeviceTensor, rows: usize, half: usize, out: &DeviceTensor) -> Result<()> {
+        let xh = x.to_host_owned()?;
+        let mut oh = vec![0.0_f32; out.len()];
+        activation::glu_halves(&xh, rows, half, &mut oh)?;
+        out.write_from_host_slice(&oh)
+    }
+
+    /// Depthwise conv + per-channel affine + SiLU over time-major
+    /// `x[time][channels]`; see [`conformer::depthwise_affine_silu`].
+    /// Default bounces through the host.
+    #[allow(clippy::too_many_arguments)]
+    fn depthwise_affine_silu_d(
+        &self,
+        x: &DeviceTensor,
+        time: usize,
+        channels: usize,
+        weight: &DeviceTensor,
+        kernel: usize,
+        scale: &DeviceTensor,
+        shift: &DeviceTensor,
+        out: &DeviceTensor,
+    ) -> Result<()> {
+        let mut oh = vec![0.0_f32; out.len()];
+        conformer::depthwise_affine_silu(
+            &x.to_host_owned()?,
+            time,
+            channels,
+            &weight.to_host_owned()?,
+            kernel,
+            &scale.to_host_owned()?,
+            &shift.to_host_owned()?,
+            &mut oh,
+        )?;
+        out.write_from_host_slice(&oh)
+    }
+
+    /// Relative-position self-attention over `[rows][heads*head_dim]`
+    /// projections; see [`conformer::relpos_attention`]. Default bounces
+    /// through the host.
+    #[allow(clippy::too_many_arguments)]
+    fn relpos_attention_d(
+        &self,
+        q: &DeviceTensor,
+        k: &DeviceTensor,
+        v: &DeviceTensor,
+        p: &DeviceTensor,
+        bias_u: &DeviceTensor,
+        bias_v: &DeviceTensor,
+        shape: conformer::RelPosAttentionShape,
+        out: &DeviceTensor,
+    ) -> Result<()> {
+        let mut oh = vec![0.0_f32; out.len()];
+        conformer::relpos_attention(
+            &q.to_host_owned()?,
+            &k.to_host_owned()?,
+            &v.to_host_owned()?,
+            &p.to_host_owned()?,
+            &bias_u.to_host_owned()?,
+            &bias_v.to_host_owned()?,
+            shape,
+            &mut oh,
+        )?;
+        out.write_from_host_slice(&oh)
     }
 
     /// Device-resident linear projection. `out` is caller-supplied so the

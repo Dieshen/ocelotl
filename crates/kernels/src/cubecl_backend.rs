@@ -471,6 +471,135 @@ impl KernelBackend for CubeClKernelBackend {
         out.write_from_host_slice(&out_buf)
     }
 
+    fn add_scaled_inplace_d(&self, x: &DeviceTensor, y: &DeviceTensor, alpha: f32) -> Result<()> {
+        if x.len() != y.len() {
+            return Err(cubecl_err(format!(
+                "add_scaled_inplace_d length mismatch: x={} y={}",
+                x.len(),
+                y.len()
+            )));
+        }
+        #[cfg(feature = "_gpu")]
+        if let (Some(xb), Some(yb)) = (extract_wgpu_buf(x), extract_wgpu_buf(y)) {
+            return run_add_scaled_d(xb, yb, alpha);
+        }
+        let mut xh = x.to_host_owned()?;
+        crate::activation::add_scaled_inplace(&mut xh, &y.to_host_owned()?, alpha)?;
+        x.write_from_host_slice(&xh)
+    }
+
+    fn glu_d(&self, x: &DeviceTensor, rows: usize, half: usize, out: &DeviceTensor) -> Result<()> {
+        if half == 0 || x.len() != rows * 2 * half || out.len() != rows * half {
+            return Err(cubecl_err(format!(
+                "glu_d: x len {} / out len {} do not fit rows={rows} half={half}",
+                x.len(),
+                out.len()
+            )));
+        }
+        #[cfg(feature = "_gpu")]
+        if let (Some(xb), Some(ob)) = (extract_wgpu_buf(x), extract_wgpu_buf(out)) {
+            return run_glu_d(xb, rows, half, ob);
+        }
+        let mut oh = vec![0.0_f32; out.len()];
+        crate::activation::glu_halves(&x.to_host_owned()?, rows, half, &mut oh)?;
+        out.write_from_host_slice(&oh)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn depthwise_affine_silu_d(
+        &self,
+        x: &DeviceTensor,
+        time: usize,
+        channels: usize,
+        weight: &DeviceTensor,
+        kernel: usize,
+        scale: &DeviceTensor,
+        shift: &DeviceTensor,
+        out: &DeviceTensor,
+    ) -> Result<()> {
+        crate::conformer::validate_depthwise(
+            x.len(),
+            time,
+            channels,
+            weight.len(),
+            kernel,
+            scale.len(),
+            shift.len(),
+            out.len(),
+        )?;
+        #[cfg(feature = "_gpu")]
+        if let (Some(xb), Some(wb), Some(sb), Some(tb), Some(ob)) = (
+            extract_wgpu_buf(x),
+            extract_wgpu_buf(weight),
+            extract_wgpu_buf(scale),
+            extract_wgpu_buf(shift),
+            extract_wgpu_buf(out),
+        ) {
+            return run_depthwise_affine_silu_d(xb, time, channels, wb, kernel, sb, tb, ob);
+        }
+        let mut oh = vec![0.0_f32; out.len()];
+        crate::conformer::depthwise_affine_silu(
+            &x.to_host_owned()?,
+            time,
+            channels,
+            &weight.to_host_owned()?,
+            kernel,
+            &scale.to_host_owned()?,
+            &shift.to_host_owned()?,
+            &mut oh,
+        )?;
+        out.write_from_host_slice(&oh)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn relpos_attention_d(
+        &self,
+        q: &DeviceTensor,
+        k: &DeviceTensor,
+        v: &DeviceTensor,
+        p: &DeviceTensor,
+        bias_u: &DeviceTensor,
+        bias_v: &DeviceTensor,
+        shape: crate::conformer::RelPosAttentionShape,
+        out: &DeviceTensor,
+    ) -> Result<()> {
+        shape.validate([
+            ("q", q.len()),
+            ("k", k.len()),
+            ("v", v.len()),
+            ("p", p.len()),
+            ("bias_u", bias_u.len()),
+            ("bias_v", bias_v.len()),
+            ("out", out.len()),
+        ])?;
+        #[cfg(feature = "_gpu")]
+        if shape.rows <= RELPOS_MAX_ROWS && shape.head_dim <= RELPOS_MAX_HEAD_DIM {
+            if let (Some(qb), Some(kb), Some(vb), Some(pb), Some(ub), Some(wb), Some(ob)) = (
+                extract_wgpu_buf(q),
+                extract_wgpu_buf(k),
+                extract_wgpu_buf(v),
+                extract_wgpu_buf(p),
+                extract_wgpu_buf(bias_u),
+                extract_wgpu_buf(bias_v),
+                extract_wgpu_buf(out),
+            ) {
+                return run_relpos_attention_d([qb, kb, vb, pb, ub, wb], shape, ob);
+            }
+        }
+        let mut oh = vec![0.0_f32; out.len()];
+        crate::conformer::relpos_attention(
+            &q.to_host_owned()?,
+            &k.to_host_owned()?,
+            &v.to_host_owned()?,
+            &p.to_host_owned()?,
+            &bias_u.to_host_owned()?,
+            &bias_v.to_host_owned()?,
+            shape,
+            &mut oh,
+        )?;
+        out.write_from_host_slice(&oh)
+    }
+
     fn upload(&self, host: &[f32]) -> Result<DeviceTensor> {
         #[cfg(feature = "_gpu")]
         {
@@ -1429,6 +1558,271 @@ fn run_linear_cmma_f16(
     }
     *out_buf
         .handle
+        .lock()
+        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Conformer encoder primitives: scaled residual add, GLU, time-major depthwise
+// conv + affine + SiLU, and relative-position attention. Each writes a fresh
+// output handle and swaps it in, like the primitives below. Scalar references
+// live in `crate::conformer`.
+// ---------------------------------------------------------------------------
+
+/// Largest `rows` the attention kernel holds in shared memory (8 KiB of scores).
+/// A 30 s Parakeet window is 375 rows. Larger calls fall back to the host.
+#[cfg(feature = "_gpu")]
+const RELPOS_MAX_ROWS: usize = 2048;
+/// Largest `head_dim` the attention kernel holds in shared memory.
+#[cfg(feature = "_gpu")]
+const RELPOS_MAX_HEAD_DIM: usize = 256;
+/// Threads per attention cube; also the reduction width.
+#[cfg(feature = "_gpu")]
+const RELPOS_THREADS: u32 = 128;
+
+#[cfg(feature = "_gpu")]
+fn elementwise_count(n: usize) -> CubeCount {
+    CubeCount::Static((n as u32).div_ceil(256), 1, 1)
+}
+
+#[cfg(feature = "_gpu")]
+#[cube(launch_unchecked)]
+fn add_scaled_kernel(x: &Array<f32>, y: &Array<f32>, out: &mut Array<f32>, alpha: f32) {
+    if ABSOLUTE_POS < out.len() {
+        out[ABSOLUTE_POS] = x[ABSOLUTE_POS] + alpha * y[ABSOLUTE_POS];
+    }
+}
+
+#[cfg(feature = "_gpu")]
+#[cube(launch_unchecked)]
+fn glu_kernel(x: &Array<f32>, out: &mut Array<f32>, half: usize) {
+    if ABSOLUTE_POS < out.len() {
+        let r = ABSOLUTE_POS / half;
+        let c = ABSOLUTE_POS % half;
+        let a = x[r * 2 * half + c];
+        let g = x[r * 2 * half + half + c];
+        out[ABSOLUTE_POS] = a / (1.0 + f32::exp(-g));
+    }
+}
+
+#[cfg(feature = "_gpu")]
+#[cube(launch_unchecked)]
+fn depthwise_affine_silu_kernel(
+    x: &Array<f32>,
+    w: &Array<f32>,
+    scale: &Array<f32>,
+    shift: &Array<f32>,
+    out: &mut Array<f32>,
+    time: usize,
+    channels: usize,
+    kernel: usize,
+) {
+    if ABSOLUTE_POS < out.len() {
+        let t = ABSOLUTE_POS / channels;
+        let c = ABSOLUTE_POS % channels;
+        let pad = kernel / 2;
+        let mut acc = 0.0f32;
+        for m in 0..kernel {
+            // i = t + m - pad, kept unsigned: skip taps before the start.
+            if t + m >= pad && t + m - pad < time {
+                acc += x[(t + m - pad) * channels + c] * w[c * kernel + m];
+            }
+        }
+        let y = acc * scale[c] + shift[c];
+        out[ABSOLUTE_POS] = y / (1.0 + f32::exp(-y));
+    }
+}
+
+/// One cube per (query row `i` = CUBE_POS_X, head `h` = CUBE_POS_Y).
+#[cfg(feature = "_gpu")]
+#[cube(launch_unchecked)]
+fn relpos_attention_kernel(
+    q: &Array<f32>,
+    k: &Array<f32>,
+    v: &Array<f32>,
+    p: &Array<f32>,
+    bias_u: &Array<f32>,
+    bias_v: &Array<f32>,
+    out: &mut Array<f32>,
+    rows: usize,
+    head_dim: usize,
+    d_model: usize,
+    scale: f32,
+) {
+    let i = CUBE_POS_X as usize;
+    let off = CUBE_POS_Y as usize * head_dim;
+    let tid = UNIT_POS as usize;
+    let threads = CUBE_DIM as usize;
+    let mut qu = SharedMemory::<f32>::new(256usize);
+    let mut qv = SharedMemory::<f32>::new(256usize);
+    let mut scores = SharedMemory::<f32>::new(2048usize);
+    let mut red = SharedMemory::<f32>::new(128usize);
+
+    for t in range_stepped(tid, head_dim, threads) {
+        let qi = q[i * d_model + off + t];
+        qu[t] = qi + bias_u[off + t];
+        qv[t] = qi + bias_v[off + t];
+    }
+    sync_cube();
+
+    // Scores, with the rel-shift folded into the position row index.
+    let mut local_max = f32::new(-3.0e38);
+    for j in range_stepped(tid, rows, threads) {
+        let pj = rows - 1 - i + j;
+        let mut ac = f32::new(0.0);
+        let mut bd = f32::new(0.0);
+        for t in 0..head_dim {
+            ac += qu[t] * k[j * d_model + off + t];
+            bd += qv[t] * p[pj * d_model + off + t];
+        }
+        let s = (ac + bd) * scale;
+        scores[j] = s;
+        if s > local_max {
+            local_max = s;
+        }
+    }
+    red[tid] = local_max;
+    sync_cube();
+    let mut row_max = red[0];
+    for u in 1..threads {
+        if red[u] > row_max {
+            row_max = red[u];
+        }
+    }
+    sync_cube();
+
+    let mut local_sum = f32::new(0.0);
+    for j in range_stepped(tid, rows, threads) {
+        let e = f32::exp(scores[j] - row_max);
+        scores[j] = e;
+        local_sum += e;
+    }
+    red[tid] = local_sum;
+    sync_cube();
+    let mut total = f32::new(0.0);
+    for u in 0..threads {
+        total += red[u];
+    }
+    let inv = f32::new(1.0) / total;
+
+    for t in range_stepped(tid, head_dim, threads) {
+        let mut acc = f32::new(0.0);
+        for j in 0..rows {
+            acc += scores[j] * v[j * d_model + off + t];
+        }
+        out[i * d_model + off + t] = acc * inv;
+    }
+}
+
+#[cfg(feature = "_gpu")]
+fn run_add_scaled_d(x: &WgpuDeviceBuffer, y: &WgpuDeviceBuffer, alpha: f32) -> Result<()> {
+    let client = x.client();
+    let n = x.len_f32();
+    let output = client.empty(n * size_of::<f32>());
+    unsafe {
+        add_scaled_kernel::launch_unchecked::<GpuRuntime>(
+            client,
+            elementwise_count(n),
+            CubeDim::new_1d(256),
+            ArrayArg::from_raw_parts(x.clone_handle(), n),
+            ArrayArg::from_raw_parts(y.clone_handle(), n),
+            ArrayArg::from_raw_parts(output.clone(), n),
+            alpha,
+        );
+    }
+    *x.handle
+        .lock()
+        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    Ok(())
+}
+
+#[cfg(feature = "_gpu")]
+fn run_glu_d(x: &WgpuDeviceBuffer, rows: usize, half: usize, out: &WgpuDeviceBuffer) -> Result<()> {
+    let client = x.client();
+    let n = rows * half;
+    let output = client.empty(n * size_of::<f32>());
+    unsafe {
+        glu_kernel::launch_unchecked::<GpuRuntime>(
+            client,
+            elementwise_count(n),
+            CubeDim::new_1d(256),
+            ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32()),
+            ArrayArg::from_raw_parts(output.clone(), n),
+            half,
+        );
+    }
+    *out.handle
+        .lock()
+        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    Ok(())
+}
+
+#[cfg(feature = "_gpu")]
+#[allow(clippy::too_many_arguments)]
+fn run_depthwise_affine_silu_d(
+    x: &WgpuDeviceBuffer,
+    time: usize,
+    channels: usize,
+    w: &WgpuDeviceBuffer,
+    kernel: usize,
+    scale: &WgpuDeviceBuffer,
+    shift: &WgpuDeviceBuffer,
+    out: &WgpuDeviceBuffer,
+) -> Result<()> {
+    let client = x.client();
+    let n = time * channels;
+    let output = client.empty(n * size_of::<f32>());
+    unsafe {
+        depthwise_affine_silu_kernel::launch_unchecked::<GpuRuntime>(
+            client,
+            elementwise_count(n),
+            CubeDim::new_1d(256),
+            ArrayArg::from_raw_parts(x.clone_handle(), n),
+            ArrayArg::from_raw_parts(w.clone_handle(), w.len_f32()),
+            ArrayArg::from_raw_parts(scale.clone_handle(), channels),
+            ArrayArg::from_raw_parts(shift.clone_handle(), channels),
+            ArrayArg::from_raw_parts(output.clone(), n),
+            time,
+            channels,
+            kernel,
+        );
+    }
+    *out.handle
+        .lock()
+        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    Ok(())
+}
+
+#[cfg(feature = "_gpu")]
+fn run_relpos_attention_d(
+    inputs: [&WgpuDeviceBuffer; 6],
+    shape: crate::conformer::RelPosAttentionShape,
+    out: &WgpuDeviceBuffer,
+) -> Result<()> {
+    let [q, k, v, p, bu, bv] = inputs;
+    let client = q.client();
+    let n = out.len_f32();
+    let output = client.empty(n * size_of::<f32>());
+    unsafe {
+        relpos_attention_kernel::launch_unchecked::<GpuRuntime>(
+            client,
+            CubeCount::Static(shape.rows as u32, shape.heads as u32, 1),
+            CubeDim::new_1d(RELPOS_THREADS),
+            ArrayArg::from_raw_parts(q.clone_handle(), q.len_f32()),
+            ArrayArg::from_raw_parts(k.clone_handle(), k.len_f32()),
+            ArrayArg::from_raw_parts(v.clone_handle(), v.len_f32()),
+            ArrayArg::from_raw_parts(p.clone_handle(), p.len_f32()),
+            ArrayArg::from_raw_parts(bu.clone_handle(), bu.len_f32()),
+            ArrayArg::from_raw_parts(bv.clone_handle(), bv.len_f32()),
+            ArrayArg::from_raw_parts(output.clone(), n),
+            shape.rows,
+            shape.head_dim,
+            shape.d_model(),
+            shape.scale,
+        );
+    }
+    *out.handle
         .lock()
         .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
     Ok(())
