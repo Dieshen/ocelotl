@@ -128,30 +128,34 @@ impl CpuKernelBackend {
         out: &mut [f32],
     ) -> Result<()> {
         if let Some(pool) = &self.pool {
-            if rows == 1 && out_features >= PARALLEL_LINEAR_MIN_OUTPUTS {
-                return linear_out_by_in_output_parallel(
-                    pool,
-                    self.mode,
-                    x,
-                    in_features,
-                    weight_out_by_in,
-                    out_features,
-                    bias,
-                    out,
-                );
-            }
-            if rows >= PARALLEL_LINEAR_MIN_ROWS {
-                return linear_out_by_in_parallel(
-                    pool,
-                    self.mode,
-                    x,
-                    rows,
-                    in_features,
-                    weight_out_by_in,
-                    out_features,
-                    bias,
-                    out,
-                );
+            match linear_split(rows, in_features, out_features) {
+                LinearSplit::Columns => {
+                    return linear_out_by_in_column_parallel(
+                        pool,
+                        self.mode,
+                        x,
+                        rows,
+                        in_features,
+                        weight_out_by_in,
+                        out_features,
+                        bias,
+                        out,
+                    );
+                }
+                LinearSplit::Rows => {
+                    return linear_out_by_in_parallel(
+                        pool,
+                        self.mode,
+                        x,
+                        rows,
+                        in_features,
+                        weight_out_by_in,
+                        out_features,
+                        bias,
+                        out,
+                    );
+                }
+                LinearSplit::Serial => {}
             }
         }
         match self.mode {

@@ -2570,18 +2570,49 @@ fn linear_out_by_in_optimized_compute(
     }
 }
 
-/// Below this row count, single-threaded execution beats the rayon dispatch
-/// overhead. Tuned for the Whisper encoder where M = audio_ctx (>=1500 for
-/// all classic sizes). Single-token decoder projections use the output-axis
-/// threshold below instead.
-const PARALLEL_LINEAR_MIN_ROWS: usize = 32;
+/// How one `linear_out_by_in` call is spread over the backend's thread pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinearSplit {
+    /// Too little work to repay a pool dispatch.
+    Serial,
+    /// Each task takes a block of rows and reads the **whole** weight matrix.
+    Rows,
+    /// Each task takes a block of output columns, reads only that slice of
+    /// the weights, and computes it for every row.
+    Columns,
+}
 
-/// Below this output-feature count, single-row linear projections stay serial.
-/// The high-value Whisper decoder case is the tied-embedding logits projection
-/// (vocab-sized output); smaller 384-wide projections avoid rayon overhead.
-const PARALLEL_LINEAR_MIN_OUTPUTS: usize = 1024;
+/// Multiply-adds below which a linear stays on the calling thread.
+///
+/// Source: chosen, not measured as a crossover. 2^19 multiply-adds is ~10 µs
+/// of single-thread AVX2 at the ~100 GFLOP/s that
+/// `crates/models/tests/parakeet_profile.rs::gemm_shapes_scaling` measured,
+/// the same order as one rayon `install`. `encoder_row_sweep` in that file is
+/// the check that small shapes gain from the pool rather than lose.
+const PARALLEL_LINEAR_MIN_MACS: usize = 1 << 19;
 
-/// Same rationale as `PARALLEL_LINEAR_MIN_ROWS` but for the generic `matmul`
+/// Pick the split for a `[rows, in] x [out, in]^T` linear.
+///
+/// The axis is chosen by what each task must re-read. Splitting rows makes
+/// every task stream the full `[out, in]` weight matrix; splitting columns
+/// makes every task re-read the `[rows, in]` input. Whichever is smaller is
+/// the one to duplicate. Before this, the split was rows-only above a fixed
+/// 32-row threshold: at 188 rows on 32 threads that meant 24 tasks each
+/// streaming a 16 MB weight matrix, which is why 8 threads beat 32 there, and
+/// below 32 rows a 24-block encoder ran on one thread.
+pub(crate) fn linear_split(rows: usize, in_features: usize, out_features: usize) -> LinearSplit {
+    let macs = rows
+        .saturating_mul(in_features)
+        .saturating_mul(out_features);
+    if macs < PARALLEL_LINEAR_MIN_MACS {
+        LinearSplit::Serial
+    } else if rows < out_features {
+        LinearSplit::Columns
+    } else {
+        LinearSplit::Rows
+    }
+}
+/// Same rationale as the old row threshold but for the generic `matmul`
 /// kernel. Qwen prefill uses M = seq_len which can run into the hundreds for
 /// realistic prompts; decode is M = 1 and stays serial.
 const PARALLEL_MATMUL_MIN_ROWS: usize = 32;
@@ -2591,17 +2622,92 @@ const PARALLEL_MATMUL_MIN_ROWS: usize = 32;
 /// token decode (seq_len = 1) stays serial.
 const PARALLEL_SDPA_MIN_SEQ: usize = 32;
 
-/// Parallel dispatcher for single-row `linear_out_by_in`. Partitions the
-/// output-feature axis across the rayon pool. This is the hot Whisper decoder
-/// append shape, especially the tied-embedding logits projection
-/// (`rows == 1`, `out_features ~= vocab`). Each output cell keeps the same
-/// K-loop accumulation order as the serial helper; only independent output
-/// columns run on different threads.
+/// Compute one contiguous `[rows, out_features]` block on the calling thread,
+/// in the backend's mode. The one place the parallel dispatchers pick a
+/// compute body, so both splits run exactly the serial path on their slice.
 #[allow(clippy::too_many_arguments)]
-fn linear_out_by_in_output_parallel(
+fn linear_out_by_in_chunk(
+    mode: CpuKernelMode,
+    x: &[f32],
+    rows: usize,
+    in_features: usize,
+    weight_out_by_in: &[f32],
+    out_features: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    match mode {
+        CpuKernelMode::Scalar => linear_out_by_in_compute(
+            x,
+            rows,
+            in_features,
+            weight_out_by_in,
+            out_features,
+            bias,
+            out,
+        ),
+        CpuKernelMode::Optimized => linear_out_by_in_optimized_compute(
+            x,
+            rows,
+            in_features,
+            weight_out_by_in,
+            out_features,
+            bias,
+            out,
+        ),
+        CpuKernelMode::Avx2 => {
+            // SAFETY: the backend was constructed via `with_mode_and_threads`
+            // or `with_mode_checked`, which call `validate_mode_supported(Avx2)`
+            // and only succeed when the host advertises avx2 + fma. The caller
+            // validated the full shape; the slices it passes preserve the
+            // contiguous `linear_out_by_in` contract.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                cpu_avx2::linear_out_by_in_compute_avx2(
+                    x,
+                    rows,
+                    in_features,
+                    weight_out_by_in,
+                    out_features,
+                    bias,
+                    out,
+                );
+            }
+            // On non-x86_64 hosts `validate_mode_supported` already rejected
+            // this mode at construction.
+            #[cfg(not(target_arch = "x86_64"))]
+            unreachable!("Avx2 mode rejected at construction on non-x86_64");
+        }
+    }
+}
+
+/// Output columns per task in a column split: about four tasks per thread, so
+/// rayon's work stealing can rebalance fast and slow cores (on a hybrid CPU a
+/// static one-chunk-per-thread split runs at the pace of the slowest core),
+/// and a multiple of the 4-wide output tile.
+///
+/// Alignment to the tile is what keeps the result bit-identical: blocks start
+/// at multiples of 4, so every output cell lands in the same 4x4 tile, or the
+/// same tail column, as it does in a serial call.
+fn linear_column_block(out_features: usize, threads: usize) -> usize {
+    const TILE: usize = 4;
+    let target = out_features.div_ceil(threads.max(1) * 4);
+    (target.div_ceil(TILE) * TILE).max(TILE)
+}
+
+/// Column-split parallel `linear_out_by_in` (see [`LinearSplit::Columns`]).
+///
+/// Each task computes its `[rows, block]` slice into a scratch buffer with the
+/// serial compute body, then copies it into the row slices of `out` it owns.
+/// Those slices are carved out of `out` up front with `split_at_mut`, so the
+/// tasks write disjoint memory without `unsafe`. Each output cell keeps the
+/// serial K-loop accumulation order, so the result is bit-identical to serial.
+#[allow(clippy::too_many_arguments)]
+fn linear_out_by_in_column_parallel(
     pool: &rayon::ThreadPool,
     mode: CpuKernelMode,
     x: &[f32],
+    rows: usize,
     in_features: usize,
     weight_out_by_in: &[f32],
     out_features: usize,
@@ -2610,64 +2716,55 @@ fn linear_out_by_in_output_parallel(
 ) -> Result<()> {
     use rayon::prelude::*;
 
-    validate_linear_out_by_in(x, 1, in_features, weight_out_by_in, out_features, bias, out)?;
+    validate_linear_out_by_in(
+        x,
+        rows,
+        in_features,
+        weight_out_by_in,
+        out_features,
+        bias,
+        out,
+    )?;
+    if rows == 0 || out_features == 0 {
+        return Ok(());
+    }
 
-    let threads = pool.current_num_threads().max(1);
-    let tile = 4usize;
-    let tiles_total = out_features.div_ceil(tile);
-    let tiles_per_chunk = tiles_total.div_ceil(threads).max(1);
-    let outputs_per_chunk = tiles_per_chunk * tile;
+    let block = linear_column_block(out_features, pool.current_num_threads());
+    let blocks = out_features.div_ceil(block);
+    let mut owned: Vec<Vec<&mut [f32]>> = (0..blocks).map(|_| Vec::with_capacity(rows)).collect();
+    for row in out.chunks_mut(out_features) {
+        let mut rest: &mut [f32] = row;
+        for slices in &mut owned {
+            let take = block.min(rest.len());
+            let (head, tail) = std::mem::take(&mut rest).split_at_mut(take);
+            slices.push(head);
+            rest = tail;
+        }
+    }
 
     pool.install(|| {
-        out.par_chunks_mut(outputs_per_chunk)
+        owned
+            .into_par_iter()
             .enumerate()
-            .for_each(|(idx, out_chunk)| {
-                let out_start = idx * outputs_per_chunk;
-                let chunk_out = out_chunk.len();
-                let w_start = out_start * in_features;
-                let w_end = w_start + chunk_out * in_features;
-                let weight_chunk = &weight_out_by_in[w_start..w_end];
-                let bias_chunk = bias.map(|b| &b[out_start..out_start + chunk_out]);
-
-                match mode {
-                    CpuKernelMode::Scalar => linear_out_by_in_compute(
-                        x,
-                        1,
-                        in_features,
-                        weight_chunk,
-                        chunk_out,
-                        bias_chunk,
-                        out_chunk,
-                    ),
-                    CpuKernelMode::Optimized => linear_out_by_in_optimized_compute(
-                        x,
-                        1,
-                        in_features,
-                        weight_chunk,
-                        chunk_out,
-                        bias_chunk,
-                        out_chunk,
-                    ),
-                    CpuKernelMode::Avx2 => {
-                        // SAFETY: `with_mode_and_threads` validates AVX2+FMA
-                        // support before constructing this backend. The full
-                        // shape was validated above; chunk slices preserve the
-                        // single-row `linear_out_by_in` contract.
-                        #[cfg(target_arch = "x86_64")]
-                        unsafe {
-                            cpu_avx2::linear_out_by_in_compute_avx2(
-                                x,
-                                1,
-                                in_features,
-                                weight_chunk,
-                                chunk_out,
-                                bias_chunk,
-                                out_chunk,
-                            );
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        unreachable!("Avx2 mode rejected at construction on non-x86_64");
-                    }
+            .for_each(|(index, row_slices)| {
+                let col_start = index * block;
+                let cols = block.min(out_features - col_start);
+                let weight =
+                    &weight_out_by_in[col_start * in_features..(col_start + cols) * in_features];
+                let bias_cols = bias.map(|b| &b[col_start..col_start + cols]);
+                let mut scratch = vec![0.0_f32; rows * cols];
+                linear_out_by_in_chunk(
+                    mode,
+                    x,
+                    rows,
+                    in_features,
+                    weight,
+                    cols,
+                    bias_cols,
+                    &mut scratch,
+                );
+                for (dst, src) in row_slices.into_iter().zip(scratch.chunks_exact(cols)) {
+                    dst.copy_from_slice(src);
                 }
             });
     });
@@ -2675,6 +2772,68 @@ fn linear_out_by_in_output_parallel(
     Ok(())
 }
 
+/// Row-split parallel `linear_out_by_in` (see [`LinearSplit::Rows`]).
+/// Partitions the row range across the rayon pool, validates once, and runs
+/// the serial compute body on each chunk. Each chunk writes a disjoint slice
+/// of `out` and reads a disjoint slice of `x`, so the result is bit-identical
+/// to the serial path (no cross-thread accumulation reorder).
+#[allow(clippy::too_many_arguments)]
+fn linear_out_by_in_parallel(
+    pool: &rayon::ThreadPool,
+    mode: CpuKernelMode,
+    x: &[f32],
+    rows: usize,
+    in_features: usize,
+    weight_out_by_in: &[f32],
+    out_features: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) -> Result<()> {
+    use rayon::prelude::*;
+
+    validate_linear_out_by_in(
+        x,
+        rows,
+        in_features,
+        weight_out_by_in,
+        out_features,
+        bias,
+        out,
+    )?;
+
+    let threads = pool.current_num_threads().max(1);
+    // Align chunk size to a 4-row boundary so each chunk's tile loop hits its
+    // tiled fast path before falling back to the 1-row tail. The last chunk may
+    // be shorter; the compute helpers accept any row count.
+    let tile = 4usize;
+    let tiles_total = rows.div_ceil(tile);
+    let tiles_per_chunk = tiles_total.div_ceil(threads).max(1);
+    let rows_per_chunk = tiles_per_chunk * tile;
+    let chunk_out_len = rows_per_chunk * out_features;
+
+    pool.install(|| {
+        out.par_chunks_mut(chunk_out_len)
+            .enumerate()
+            .for_each(|(idx, out_chunk)| {
+                let row_start = idx * rows_per_chunk;
+                let chunk_rows = out_chunk.len() / out_features;
+                let x_start = row_start * in_features;
+                let x_chunk = &x[x_start..x_start + chunk_rows * in_features];
+                linear_out_by_in_chunk(
+                    mode,
+                    x_chunk,
+                    chunk_rows,
+                    in_features,
+                    weight_out_by_in,
+                    out_features,
+                    bias,
+                    out_chunk,
+                );
+            });
+    });
+
+    Ok(())
+}
 /// Validate that the host CPU supports the requested mode. AVX2 needs both
 /// the `avx2` and `fma` x86_64 features at runtime; the scalar/optimized
 /// modes have no host requirements.
@@ -2704,111 +2863,6 @@ fn validate_mode_supported(mode: CpuKernelMode) -> Result<()> {
             }
         }
     }
-}
-
-/// Parallel dispatcher for `linear_out_by_in`. Partitions the input/output
-/// row range across the rayon pool, validates once, and calls the chosen
-/// compute helper on each chunk. Each chunk writes a disjoint slice of `out`
-/// and reads a disjoint slice of `x`, so the result is bit-identical to the
-/// serial path (no cross-thread accumulation reorder).
-#[allow(clippy::too_many_arguments)]
-fn linear_out_by_in_parallel(
-    pool: &rayon::ThreadPool,
-    mode: CpuKernelMode,
-    x: &[f32],
-    rows: usize,
-    in_features: usize,
-    weight_out_by_in: &[f32],
-    out_features: usize,
-    bias: Option<&[f32]>,
-    out: &mut [f32],
-) -> Result<()> {
-    use rayon::prelude::*;
-
-    validate_linear_out_by_in(
-        x,
-        rows,
-        in_features,
-        weight_out_by_in,
-        out_features,
-        bias,
-        out,
-    )?;
-
-    let threads = pool.current_num_threads().max(1);
-    // Align chunk size to a 4-row boundary so each chunk's scalar tile loop
-    // hits its tiled fast path before falling back to the 1-row tail. The
-    // last chunk may be shorter; that is fine because the compute helpers
-    // accept any row count.
-    let tile = 4usize;
-    let tiles_total = rows.div_ceil(tile);
-    let tiles_per_chunk = tiles_total.div_ceil(threads).max(1);
-    let rows_per_chunk = tiles_per_chunk * tile;
-
-    let chunk_out_len = rows_per_chunk * out_features;
-    let chunk_x_len = rows_per_chunk * in_features;
-
-    pool.install(|| {
-        out.par_chunks_mut(chunk_out_len)
-            .enumerate()
-            .for_each(|(idx, out_chunk)| {
-                let row_start = idx * rows_per_chunk;
-                let chunk_rows = out_chunk.len() / out_features;
-                let x_start = row_start * in_features;
-                let x_chunk = &x[x_start..x_start + chunk_rows * in_features];
-                debug_assert_eq!(out_chunk.len(), chunk_rows * out_features);
-                debug_assert!(chunk_x_len >= chunk_rows * in_features);
-                match mode {
-                    CpuKernelMode::Scalar => linear_out_by_in_compute(
-                        x_chunk,
-                        chunk_rows,
-                        in_features,
-                        weight_out_by_in,
-                        out_features,
-                        bias,
-                        out_chunk,
-                    ),
-                    CpuKernelMode::Optimized => linear_out_by_in_optimized_compute(
-                        x_chunk,
-                        chunk_rows,
-                        in_features,
-                        weight_out_by_in,
-                        out_features,
-                        bias,
-                        out_chunk,
-                    ),
-                    CpuKernelMode::Avx2 => {
-                        // SAFETY: the backend was constructed via
-                        // `with_mode_and_threads` which calls
-                        // `validate_mode_supported(Avx2)` and only succeeds
-                        // when the host advertises avx2 + fma. Shape
-                        // contract is upheld by the earlier
-                        // `validate_linear_out_by_in` call on the full
-                        // buffer; chunk slices preserve it.
-                        #[cfg(target_arch = "x86_64")]
-                        unsafe {
-                            cpu_avx2::linear_out_by_in_compute_avx2(
-                                x_chunk,
-                                chunk_rows,
-                                in_features,
-                                weight_out_by_in,
-                                out_features,
-                                bias,
-                                out_chunk,
-                            );
-                        }
-                        // On non-x86_64 hosts `validate_mode_supported`
-                        // already rejected this mode at construction, so
-                        // this arm is unreachable. Keep an explicit panic
-                        // to avoid pulling in a no-op fallback.
-                        #[cfg(not(target_arch = "x86_64"))]
-                        unreachable!("Avx2 mode rejected at construction on non-x86_64");
-                    }
-                }
-            });
-    });
-
-    Ok(())
 }
 
 /// Parallel dispatcher for `matmul`. Partitions the M (output-row) axis across

@@ -445,9 +445,14 @@ fn threaded_linear_out_by_in_matches_serial_bit_for_bit() {
     // bit-identical to the serial output. A run that drifts here would
     // indicate either a chunk boundary bug or that the compute helper
     // does not match the legacy path.
-    let rows = 64usize; // > PARALLEL_LINEAR_MIN_ROWS so the pool dispatches
-    let in_features = 17;
+    // Tall enough that splitting rows is the cheaper duplication.
+    let rows = 640usize;
+    let in_features = 64;
     let out_features = 13;
+    assert_eq!(
+        linear_split(rows, in_features, out_features),
+        LinearSplit::Rows
+    );
     let x: Vec<f32> = (0..(rows * in_features))
         .map(|i| ((i as f32) * 0.013).sin())
         .collect();
@@ -494,8 +499,12 @@ fn threaded_linear_out_by_in_matches_serial_bit_for_bit() {
 #[test]
 fn threaded_linear_out_by_in_single_row_splits_output_axis_bit_for_bit() {
     let rows = 1usize;
-    let in_features = 17;
-    let out_features = PARALLEL_LINEAR_MIN_OUTPUTS + 7;
+    let in_features = 512;
+    let out_features = 1031;
+    assert_eq!(
+        linear_split(rows, in_features, out_features),
+        LinearSplit::Columns
+    );
     let x: Vec<f32> = (0..(rows * in_features))
         .map(|i| ((i as f32) * 0.013).sin())
         .collect();
@@ -715,8 +724,12 @@ fn threaded_avx2_linear_out_by_in_single_row_matches_serial_avx2_bit_for_bit() {
         return;
     }
     let rows = 1usize;
-    let in_features = 384;
-    let out_features = PARALLEL_LINEAR_MIN_OUTPUTS + 7;
+    let in_features = 768;
+    let out_features = 1031;
+    assert_eq!(
+        linear_split(rows, in_features, out_features),
+        LinearSplit::Columns
+    );
     let x: Vec<f32> = (0..(rows * in_features))
         .map(|i| ((i as f32) * 0.009).sin())
         .collect();
@@ -781,13 +794,118 @@ fn avx2_linear_out_by_in_threaded_matches_serial_avx2_within_tolerance() {
 }
 
 #[test]
+fn linear_split_follows_work_and_shape_not_a_row_count() {
+    // A short live window: 8 rows still has 33M multiply-adds and must use the
+    // pool. Splitting columns means each thread reads only its weight slice.
+    assert_eq!(linear_split(8, 1024, 4096), LinearSplit::Columns);
+    assert_eq!(linear_split(188, 1024, 4096), LinearSplit::Columns);
+    assert_eq!(linear_split(1, 384, 51865), LinearSplit::Columns);
+    // Tall inputs: rows outnumber outputs, so splitting rows re-reads less.
+    assert_eq!(linear_split(1513, 1024, 1024), LinearSplit::Rows);
+    // Too little work to repay a pool dispatch.
+    assert_eq!(linear_split(3, 5, 4), LinearSplit::Serial);
+    assert_eq!(linear_split(64, 17, 13), LinearSplit::Serial);
+}
+
+/// Serial vs 4-thread output for one shape on one mode, after checking the
+/// shape really takes `expect` — a parallel test that silently ran serial
+/// would pass while proving nothing.
+fn assert_threaded_linear_is_bit_identical(
+    mode: CpuKernelMode,
+    rows: usize,
+    in_features: usize,
+    out_features: usize,
+    expect: LinearSplit,
+) {
+    assert_eq!(
+        linear_split(rows, in_features, out_features),
+        expect,
+        "shape {rows}x{in_features}->{out_features} does not exercise {expect:?}"
+    );
+    let x: Vec<f32> = (0..rows * in_features)
+        .map(|i| ((i as f32) * 0.011).sin())
+        .collect();
+    let w: Vec<f32> = (0..out_features * in_features)
+        .map(|i| ((i as f32) * 0.017).cos())
+        .collect();
+    let b: Vec<f32> = (0..out_features).map(|i| (i as f32) * 0.003).collect();
+
+    let mut serial = vec![0.0_f32; rows * out_features];
+    CpuKernelBackend::with_mode_checked(mode)
+        .expect("serial backend")
+        .linear_out_by_in(
+            &x,
+            rows,
+            in_features,
+            &w,
+            out_features,
+            Some(&b),
+            &mut serial,
+        )
+        .expect("serial linear");
+    let mut threaded = vec![0.0_f32; rows * out_features];
+    CpuKernelBackend::with_mode_and_threads(mode, 4)
+        .expect("threaded backend")
+        .linear_out_by_in(
+            &x,
+            rows,
+            in_features,
+            &w,
+            out_features,
+            Some(&b),
+            &mut threaded,
+        )
+        .expect("threaded linear");
+    assert_eq!(
+        serial, threaded,
+        "{mode:?} {rows}x{in_features}->{out_features} via {expect:?} drifted from serial"
+    );
+}
+
+#[test]
+fn column_split_linear_is_bit_identical_to_serial_scalar() {
+    // Rows below and above the old 32-row threshold; widths not a multiple of
+    // the 4-wide tile, so the tail columns are exercised.
+    for rows in [1usize, 3, 8, 31, 33] {
+        assert_threaded_linear_is_bit_identical(
+            CpuKernelMode::Scalar,
+            rows,
+            768,
+            1031,
+            LinearSplit::Columns,
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn column_split_linear_is_bit_identical_to_serial_avx2() {
+    if !std::is_x86_feature_detected!("avx2") || !std::is_x86_feature_detected!("fma") {
+        return;
+    }
+    for rows in [1usize, 3, 8, 31, 33, 188] {
+        assert_threaded_linear_is_bit_identical(
+            CpuKernelMode::Avx2,
+            rows,
+            768,
+            1031,
+            LinearSplit::Columns,
+        );
+    }
+    assert_threaded_linear_is_bit_identical(CpuKernelMode::Avx2, 96, 512, 64, LinearSplit::Rows);
+}
+
+#[test]
 fn threaded_linear_out_by_in_falls_back_to_serial_for_small_inputs() {
-    // Rows below PARALLEL_LINEAR_MIN_ROWS must skip the pool dispatch.
-    // We can't observe that directly, but we can confirm the small path
-    // still produces the same result as the serial backend.
+    // Too little work for the pool: linear_split says Serial, and the
+    // threaded backend must still give the serial result.
     let rows = 3usize;
     let in_features = 5;
     let out_features = 4;
+    assert_eq!(
+        linear_split(rows, in_features, out_features),
+        LinearSplit::Serial
+    );
     let x: Vec<f32> = (0..(rows * in_features))
         .map(|i| (i as f32) * 0.1)
         .collect();
