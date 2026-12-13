@@ -36,6 +36,8 @@ use std::f32::consts::PI;
 use std::sync::OnceLock;
 
 use ocelotl_core::{InvalidRequestError, OcelotlError, Result, RuntimeError};
+use ocelotl_kernels::KernelBackend;
+use rayon::prelude::*;
 
 pub const PARAKEET_SAMPLE_RATE_HZ: u32 = 16_000;
 /// DFT length. Note this is **not** the window length — see [`PARAKEET_WIN_LENGTH`].
@@ -127,8 +129,19 @@ pub fn frame_count(samples: usize) -> usize {
     samples / PARAKEET_HOP_LENGTH + 1
 }
 
-/// Compute Parakeet log-mel features from 16 kHz mono f32 PCM.
+/// Compute Parakeet log-mel features from 16 kHz mono f32 PCM, on one thread.
 pub fn parakeet_log_mel(audio: &[f32]) -> Result<ParakeetFeatures> {
+    log_mel(audio, None)
+}
+
+/// [`parakeet_log_mel`] with the per-frame spectra computed on the backend's
+/// thread pool when it has one. Frames are independent and each value is
+/// computed exactly as in the serial path, so the output is bit-identical.
+pub fn parakeet_log_mel_on(audio: &[f32], kernels: &dyn KernelBackend) -> Result<ParakeetFeatures> {
+    log_mel(audio, kernels.cpu_thread_pool())
+}
+
+fn log_mel(audio: &[f32], pool: Option<&rayon::ThreadPool>) -> Result<ParakeetFeatures> {
     let pad = PARAKEET_N_FFT / 2;
     if audio.len() <= pad {
         return Err(invalid(
@@ -157,9 +170,10 @@ pub fn parakeet_log_mel(audio: &[f32]) -> Result<ParakeetFeatures> {
     let value_count = frames
         .checked_mul(PARAKEET_MEL_BINS)
         .ok_or_else(|| invalid("audio.samples", "Parakeet feature length overflows usize"))?;
-    let mut values = vec![0.0_f32; value_count];
-
-    for frame_idx in 0..frames {
+    // Each frame's mel energies, frame-major so frames can be filled
+    // independently; laid out mel-major below.
+    let mut frame_major = vec![0.0_f32; value_count];
+    let fill = |(frame_idx, out): (usize, &mut [f32])| {
         let start = frame_idx * PARAKEET_HOP_LENGTH;
         let power = power_spectrum(&centered, start, &window);
         for (mel_idx, filter) in filters.iter().enumerate() {
@@ -170,7 +184,25 @@ pub fn parakeet_log_mel(audio: &[f32]) -> Result<ParakeetFeatures> {
                 .zip(filter.iter())
                 .map(|(bin, weight)| (*bin as f64) * (*weight as f64))
                 .sum::<f64>() as f32;
-            values[mel_idx * frames + frame_idx] = (energy + LOG_ZERO_GUARD).ln();
+            out[mel_idx] = (energy + LOG_ZERO_GUARD).ln();
+        }
+    };
+    match pool {
+        Some(pool) => pool.install(|| {
+            frame_major
+                .par_chunks_mut(PARAKEET_MEL_BINS)
+                .enumerate()
+                .for_each(fill)
+        }),
+        None => frame_major
+            .chunks_mut(PARAKEET_MEL_BINS)
+            .enumerate()
+            .for_each(fill),
+    }
+    let mut values = vec![0.0_f32; value_count];
+    for (frame_idx, frame) in frame_major.chunks_exact(PARAKEET_MEL_BINS).enumerate() {
+        for (mel_idx, value) in frame.iter().enumerate() {
+            values[mel_idx * frames + frame_idx] = *value;
         }
     }
 
@@ -448,5 +480,30 @@ mod tests {
     #[test]
     fn rejects_audio_shorter_than_the_pad() {
         assert!(parakeet_log_mel(&vec![0.0_f32; 256]).is_err());
+    }
+
+    #[test]
+    fn pooled_log_mel_is_bit_identical_to_serial() {
+        // 3 s of a chirp-plus-noise signal: enough frames for every pool thread
+        // to get several, and content in every mel band.
+        let audio: Vec<f32> = (0..48_000)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                (2.0 * PI * (200.0 + 900.0 * t) * t).sin() * 0.5
+                    + ((i * 7919 % 1013) as f32 / 1013.0 - 0.5) * 0.05
+            })
+            .collect();
+        let serial = parakeet_log_mel(&audio).expect("serial mel");
+        let pool = ocelotl_kernels::CpuKernelBackend::with_mode_and_threads(
+            ocelotl_kernels::CpuKernelMode::Scalar,
+            4,
+        )
+        .expect("4-thread backend");
+        let pooled = parakeet_log_mel_on(&audio, &pool).expect("pooled mel");
+        assert_eq!(serial.frames, pooled.frames);
+        assert_eq!(
+            serial.values, pooled.values,
+            "frame-parallel mel drifted from serial"
+        );
     }
 }

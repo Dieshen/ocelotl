@@ -95,3 +95,24 @@ Output stays bit-identical to serial (exact across 1-12 threads; encoder parity 
 
 Remaining per window: encoder work outside the linears 0.338 s (attention products, depthwise conv,
 transposes, allocation), subsample 0.160 s, mel 0.134 s, element-wise 0.117 s, decode 0.052 s.
+
+## After running independent encoder, mel and subsample work on the pool
+
+Everything here is independent per head, row, channel or frame, so each piece runs the unchanged serial code on
+its own slice and the output stays bit-identical (thread scaling exact; encoder parity `3.000e-5`, subsample
+`3.165e-7`, frontend `1.569e-4`, all unchanged; decode token- and frame-exact):
+
+- attention heads run in parallel (each head's gather, three GEMMs, rel-shift and softmax);
+- LayerNorm, SiLU and GLU in row chunks; the conv module's depthwise conv, BatchNorm and SiLU in channel chunks;
+- the mel frontend computes frames in parallel (`parakeet_log_mel_on`);
+- the subsampler's dense and depthwise convolutions run in output-channel chunks.
+
+| 15 s window, 23 windows | p50 | max |
+|---|---|---|
+| before (column split) | 1.105 s | 1.165 s |
+| heads in parallel | 1.022 s | 1.088 s |
+| + row/channel element-wise | 0.860 s | 0.933 s |
+| + mel frames and subsample channels, 32 threads | **0.693 s** | **0.740 s** |
+| same, 24 / 16 threads | 0.758 / 0.793 s | 0.794 / 0.862 s |
+
+Words over the 23 windows: 1056 at every step.

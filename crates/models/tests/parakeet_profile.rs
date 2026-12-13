@@ -30,7 +30,9 @@ use common::{
 use ocelotl_kernels::activation::glu_halves;
 use ocelotl_kernels::mlp::silu_inplace;
 use ocelotl_kernels::{KernelBackend, layer_norm_whisper_scalar, softmax};
-use ocelotl_models::parakeet::audio::{PARAKEET_SAMPLE_RATE_HZ, parakeet_log_mel};
+use ocelotl_models::parakeet::audio::{
+    PARAKEET_SAMPLE_RATE_HZ, parakeet_log_mel, parakeet_log_mel_on,
+};
 use ocelotl_models::parakeet::decoder::{
     BLANK, JOINT_HIDDEN, JOINT_WIDTH, PRED_HIDDEN, PRED_LAYERS, PredNetState, TdtConfig,
     greedy_decode, joint_step, prednet_step, project_encoder,
@@ -390,7 +392,7 @@ fn window_attribution() {
     });
 
     let shape = EncoderShape::default();
-    let (t_mel, features) = best_of(3, || parakeet_log_mel(window).expect("mel"));
+    let (t_mel, features) = best_of(3, || parakeet_log_mel_on(window, &kernels).expect("mel"));
     let (t_sub, sub) = best_of(3, || {
         subsample(
             &features,

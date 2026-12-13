@@ -21,6 +21,7 @@ use ocelotl_kernels::conv::{batch_norm_inference, depthwise_conv1d};
 use ocelotl_kernels::mlp::silu_inplace;
 use ocelotl_kernels::relpos::rel_shift;
 use ocelotl_kernels::{KernelBackend, layer_norm_whisper_scalar, transpose_2d};
+use rayon::prelude::*;
 
 /// LayerNorm epsilon used throughout the encoder.
 pub const LN_EPS: f32 = 1e-5;
@@ -87,6 +88,128 @@ impl Default for EncoderShape {
     }
 }
 
+/// Elements below which row- or channel-wise element work stays serial.
+/// Source: chosen, not measured as a crossover: 2^16 f32 values is tens of
+/// microseconds of scalar work, the same order as one rayon dispatch.
+const PARALLEL_ELEMENTWISE_MIN: usize = 1 << 16;
+
+/// Split `rows` into one chunk per pool thread (or `None` to run serially).
+/// The element-wise kernels below are independent per row or per channel, so
+/// running them on chunks gives bit-identical results.
+fn row_chunk(
+    kernels: &dyn KernelBackend,
+    rows: usize,
+    row_len: usize,
+) -> Option<(&rayon::ThreadPool, usize)> {
+    let pool = kernels.cpu_thread_pool()?;
+    if rows * row_len < PARALLEL_ELEMENTWISE_MIN {
+        return None;
+    }
+    Some((
+        pool,
+        rows.div_ceil(pool.current_num_threads().max(1)).max(1),
+    ))
+}
+
+/// `layer_norm_whisper_scalar` over `[rows][d]`, row chunks on the pool.
+#[allow(clippy::too_many_arguments)]
+fn layer_norm_rows(
+    kernels: &dyn KernelBackend,
+    x: &[f32],
+    rows: usize,
+    d: usize,
+    weight: &[f32],
+    bias: &[f32],
+    out: &mut [f32],
+) {
+    match row_chunk(kernels, rows, d) {
+        Some((pool, chunk)) => pool.install(|| {
+            out.par_chunks_mut(chunk * d)
+                .zip(x.par_chunks(chunk * d))
+                .for_each(|(o, xi)| {
+                    layer_norm_whisper_scalar(xi, o.len() / d, d, weight, bias, LN_EPS, o)
+                });
+        }),
+        None => layer_norm_whisper_scalar(x, rows, d, weight, bias, LN_EPS, out),
+    }
+}
+
+/// `silu_inplace` over `[rows][row_len]`, row chunks on the pool.
+fn silu_rows(kernels: &dyn KernelBackend, x: &mut [f32], rows: usize, row_len: usize) {
+    match row_chunk(kernels, rows, row_len) {
+        Some((pool, chunk)) => {
+            pool.install(|| x.par_chunks_mut(chunk * row_len).for_each(silu_inplace))
+        }
+        None => silu_inplace(x),
+    }
+}
+
+/// `glu_halves` from `[rows][2*half]` to `[rows][half]`, row chunks on the pool.
+fn glu_rows(
+    kernels: &dyn KernelBackend,
+    x: &[f32],
+    rows: usize,
+    half: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    match row_chunk(kernels, rows, 2 * half) {
+        Some((pool, chunk)) => pool.install(|| {
+            out.par_chunks_mut(chunk * half)
+                .zip(x.par_chunks(chunk * 2 * half))
+                .try_for_each(|(o, xi)| glu_halves(xi, o.len() / half, half, o))
+        }),
+        None => glu_halves(x, rows, half, out),
+    }
+}
+
+/// Depthwise conv1d (k = `CONV_KERNEL`, same padding) then inference BatchNorm
+/// then SiLU over channel-major `[channels][time]`, channel chunks on the pool.
+/// Each channel uses only its own input row, weights and statistics.
+fn depthwise_bn_silu(
+    kernels: &dyn KernelBackend,
+    chan: &[f32],
+    channels: usize,
+    time: usize,
+    w: &BlockWeights,
+    out: &mut [f32],
+) -> Result<()> {
+    let run = |c0: usize, input: &[f32], out: &mut [f32]| -> Result<()> {
+        let n = out.len() / time;
+        depthwise_conv1d(
+            input,
+            n,
+            time,
+            &w.dw[c0 * CONV_KERNEL..(c0 + n) * CONV_KERNEL],
+            None,
+            CONV_KERNEL,
+            1,
+            CONV_KERNEL / 2,
+            out,
+        )?;
+        batch_norm_inference(
+            out,
+            n,
+            time,
+            &w.bn_mean[c0..c0 + n],
+            &w.bn_var[c0..c0 + n],
+            &w.bn_w[c0..c0 + n],
+            &w.bn_b[c0..c0 + n],
+            BN_EPS,
+        )?;
+        silu_inplace(out);
+        Ok(())
+    };
+    match row_chunk(kernels, channels, time) {
+        Some((pool, chunk)) => pool.install(|| {
+            out.par_chunks_mut(chunk * time)
+                .zip(chan.par_chunks(chunk * time))
+                .enumerate()
+                .try_for_each(|(i, (o, input))| run(i * chunk, input, o))
+        }),
+        None => run(0, chan, out),
+    }
+}
+
 /// Macaron half-step FFN: `linear1 -> SiLU -> linear2`, no biases.
 fn feed_forward(
     x: &[f32],
@@ -98,7 +221,7 @@ fn feed_forward(
 ) -> Result<Vec<f32>> {
     let mut hidden = vec![0.0_f32; rows * shape.ffn];
     kernels.linear_out_by_in(x, rows, shape.d_model, l1, shape.ffn, None, &mut hidden)?;
-    silu_inplace(&mut hidden);
+    silu_rows(kernels, &mut hidden, rows, shape.ffn);
     let mut out = vec![0.0_f32; rows * shape.d_model];
     kernels.linear_out_by_in(&hidden, rows, shape.ffn, l2, shape.d_model, None, &mut out)?;
     Ok(out)
@@ -159,81 +282,130 @@ fn self_attention(
     kernels.linear_out_by_in(pos, pos_rows, d, &w.pos_proj, d, None, &mut p)?;
 
     let scale = 1.0_f32 / (hd as f32).sqrt();
+    let heads = AttentionInputs {
+        q: &q,
+        k: &k,
+        v: &v,
+        p: &p,
+        rows,
+        d,
+        hd,
+        scale,
+        w,
+    };
+
+    // Heads are independent: each reads its own `head_dim` slice of q/k/v/p
+    // and produces its own slice of the context. Run them on the backend's
+    // pool when it has one; each head's arithmetic is unchanged, so the output
+    // does not depend on whether or how they run in parallel.
+    let per_head: Vec<Result<Vec<f32>>> = match kernels.cpu_thread_pool() {
+        Some(pool) => pool.install(|| {
+            (0..h)
+                .into_par_iter()
+                .map(|head| attention_head(&heads, head, kernels))
+                .collect()
+        }),
+        None => (0..h)
+            .map(|head| attention_head(&heads, head, kernels))
+            .collect(),
+    };
     let mut context = vec![0.0_f32; rows * d];
-    let mut ac = vec![0.0_f32; rows * rows];
-    let mut bd_wide = vec![0.0_f32; rows * pos_rows];
-    let mut bd = vec![0.0_f32; rows * rows];
-
-    // Per-head contiguous scratch, allocated once for the whole stack of heads.
-    let mut qu = vec![0.0_f32; rows * hd]; // q_h + bias_u
-    let mut qv = vec![0.0_f32; rows * hd]; // q_h + bias_v
-    let mut kh = vec![0.0_f32; rows * hd];
-    let mut ph = vec![0.0_f32; pos_rows * hd];
-    let mut vt = vec![0.0_f32; hd * rows]; // v_h TRANSPOSED, [hd][rows]
-    let mut ctx_h = vec![0.0_f32; rows * hd];
-
-    for head in 0..h {
+    for (head, ctx_h) in per_head.into_iter().enumerate() {
+        let ctx_h = ctx_h?;
         let off = head * hd;
-
-        // Gather this head's slice out of the [rows][d_model] projections into
-        // contiguous [rows][head_dim] buffers, folding the two biases in as we
-        // go. Both bias variants are materialized because AC and BD need
-        // different ones and each is consumed by a separate GEMM.
-        for i in 0..rows {
-            let qi = &q[i * d + off..i * d + off + hd];
-            let ki = &k[i * d + off..i * d + off + hd];
-            let vi = &v[i * d + off..i * d + off + hd];
-            for t in 0..hd {
-                qu[i * hd + t] = qi[t] + w.bias_u[off + t];
-                qv[i * hd + t] = qi[t] + w.bias_v[off + t];
-                kh[i * hd + t] = ki[t];
-                // Transposed on the way in: the context GEMM needs V as an
-                // [out][in] = [head_dim][rows] weight.
-                vt[t * rows + i] = vi[t];
-            }
-        }
-        for j in 0..pos_rows {
-            let pj = &p[j * d + off..j * d + off + hd];
-            ph[j * hd..(j + 1) * hd].copy_from_slice(pj);
-        }
-
-        // AC[i][j] = sum_t qu[i][t] * kh[j][t]
-        kernels.linear_out_by_in(&qu, rows, hd, &kh, rows, None, &mut ac)?;
-        // BD_wide[i][j] = sum_t qv[i][t] * ph[j][t]
-        kernels.linear_out_by_in(&qv, rows, hd, &ph, pos_rows, None, &mut bd_wide)?;
-        rel_shift(&bd_wide, rows, &mut bd)?;
-
-        // Softmax stays scalar: O(rows^2) with no reuse, nothing to hand to a
-        // matrix kernel.
-        for i in 0..rows {
-            let row = &mut ac[i * rows..(i + 1) * rows];
-            for (j, s) in row.iter_mut().enumerate() {
-                *s = (*s + bd[i * rows + j]) * scale;
-            }
-            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0.0_f32;
-            for s in row.iter_mut() {
-                *s = (*s - max).exp();
-                sum += *s;
-            }
-            let inv = 1.0 / sum;
-            for s in row.iter_mut() {
-                *s *= inv;
-            }
-        }
-
-        // ctx[i][t] = sum_j probs[i][j] * vt[t][j] = sum_j probs[i][j] * v_h[j][t]
-        kernels.linear_out_by_in(&ac, rows, rows, &vt, hd, None, &mut ctx_h)?;
         for i in 0..rows {
             context[i * d + off..i * d + off + hd].copy_from_slice(&ctx_h[i * hd..(i + 1) * hd]);
         }
     }
-
     let mut out = vec![0.0_f32; rows * d];
     kernels.linear_out_by_in(&context, rows, d, &w.o_proj, d, None, &mut out)?;
     Ok(out)
 }
 
+/// What every head of one attention call reads: the full projections and the
+/// block's biases. Shared by reference across the heads.
+struct AttentionInputs<'a> {
+    q: &'a [f32],
+    k: &'a [f32],
+    v: &'a [f32],
+    p: &'a [f32],
+    rows: usize,
+    d: usize,
+    hd: usize,
+    scale: f32,
+    w: &'a BlockWeights,
+}
+
+/// One head of relative-position self-attention, returning its
+/// `[rows][head_dim]` context. See [`self_attention`] for the products.
+fn attention_head(
+    a: &AttentionInputs<'_>,
+    head: usize,
+    kernels: &dyn KernelBackend,
+) -> Result<Vec<f32>> {
+    let (rows, d, hd) = (a.rows, a.d, a.hd);
+    let pos_rows = 2 * rows - 1;
+    let off = head * hd;
+
+    // Gather this head's slice out of the [rows][d_model] projections into
+    // contiguous [rows][head_dim] buffers, folding the two biases in as we go.
+    // Both bias variants are materialized because AC and BD need different
+    // ones and each is consumed by a separate GEMM.
+    let mut qu = vec![0.0_f32; rows * hd]; // q_h + bias_u
+    let mut qv = vec![0.0_f32; rows * hd]; // q_h + bias_v
+    let mut kh = vec![0.0_f32; rows * hd];
+    let mut vt = vec![0.0_f32; hd * rows]; // v_h TRANSPOSED, [hd][rows]
+    for i in 0..rows {
+        let qi = &a.q[i * d + off..i * d + off + hd];
+        let ki = &a.k[i * d + off..i * d + off + hd];
+        let vi = &a.v[i * d + off..i * d + off + hd];
+        for t in 0..hd {
+            qu[i * hd + t] = qi[t] + a.w.bias_u[off + t];
+            qv[i * hd + t] = qi[t] + a.w.bias_v[off + t];
+            kh[i * hd + t] = ki[t];
+            // Transposed on the way in: the context GEMM needs V as an
+            // [out][in] = [head_dim][rows] weight.
+            vt[t * rows + i] = vi[t];
+        }
+    }
+    let mut ph = vec![0.0_f32; pos_rows * hd];
+    for j in 0..pos_rows {
+        ph[j * hd..(j + 1) * hd].copy_from_slice(&a.p[j * d + off..j * d + off + hd]);
+    }
+
+    // AC[i][j] = sum_t qu[i][t] * kh[j][t]
+    let mut ac = vec![0.0_f32; rows * rows];
+    kernels.linear_out_by_in(&qu, rows, hd, &kh, rows, None, &mut ac)?;
+    // BD_wide[i][j] = sum_t qv[i][t] * ph[j][t]
+    let mut bd_wide = vec![0.0_f32; rows * pos_rows];
+    kernels.linear_out_by_in(&qv, rows, hd, &ph, pos_rows, None, &mut bd_wide)?;
+    let mut bd = vec![0.0_f32; rows * rows];
+    rel_shift(&bd_wide, rows, &mut bd)?;
+
+    // Softmax stays scalar: O(rows^2) with no reuse, nothing to hand to a
+    // matrix kernel. Heads run in parallel, so this no longer runs serially.
+    for i in 0..rows {
+        let row = &mut ac[i * rows..(i + 1) * rows];
+        for (j, s) in row.iter_mut().enumerate() {
+            *s = (*s + bd[i * rows + j]) * a.scale;
+        }
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0_f32;
+        for s in row.iter_mut() {
+            *s = (*s - max).exp();
+            sum += *s;
+        }
+        let inv = 1.0 / sum;
+        for s in row.iter_mut() {
+            *s *= inv;
+        }
+    }
+
+    // ctx[i][t] = sum_j probs[i][j] * vt[t][j] = sum_j probs[i][j] * v_h[j][t]
+    let mut ctx_h = vec![0.0_f32; rows * hd];
+    kernels.linear_out_by_in(&ac, rows, rows, &vt, hd, None, &mut ctx_h)?;
+    Ok(ctx_h)
+}
 /// Conformer convolution module:
 /// `pointwise(2d) -> GLU -> depthwise(k9) -> BatchNorm -> SiLU -> pointwise`.
 ///
@@ -253,33 +425,12 @@ fn conv_module(
     let mut wide = vec![0.0_f32; rows * 2 * d];
     kernels.linear_out_by_in(x, rows, d, &w.pw1, 2 * d, None, &mut wide)?;
     let mut gated = vec![0.0_f32; rows * d];
-    glu_halves(&wide, rows, d, &mut gated)?;
+    glu_rows(kernels, &wide, rows, d, &mut gated)?;
 
     // depthwise + BatchNorm want [channels][time].
     let mut chan = transpose_2d(&gated, rows, d);
     let mut dw_out = vec![0.0_f32; d * rows];
-    depthwise_conv1d(
-        &chan,
-        d,
-        rows,
-        &w.dw,
-        None,
-        CONV_KERNEL,
-        1,
-        CONV_KERNEL / 2,
-        &mut dw_out,
-    )?;
-    batch_norm_inference(
-        &mut dw_out,
-        d,
-        rows,
-        &w.bn_mean,
-        &w.bn_var,
-        &w.bn_w,
-        &w.bn_b,
-        BN_EPS,
-    )?;
-    silu_inplace(&mut dw_out);
+    depthwise_bn_silu(kernels, &chan, d, rows, w, &mut dw_out)?;
     chan = transpose_2d(&dw_out, d, rows);
 
     let mut out = vec![0.0_f32; rows * d];
@@ -343,39 +494,39 @@ pub fn block_forward(
     }
     let mut norm = vec![0.0_f32; rows * d];
 
-    layer_norm_whisper_scalar(x, rows, d, &w.norm_ff1_w, &w.norm_ff1_b, LN_EPS, &mut norm);
+    layer_norm_rows(kernels, x, rows, d, &w.norm_ff1_w, &w.norm_ff1_b, &mut norm);
     let ff1 = feed_forward(&norm, rows, shape, &w.ff1_l1, &w.ff1_l2, kernels)?;
     add_scaled_inplace(x, &ff1, 0.5)?;
 
-    layer_norm_whisper_scalar(
+    layer_norm_rows(
+        kernels,
         x,
         rows,
         d,
         &w.norm_attn_w,
         &w.norm_attn_b,
-        LN_EPS,
         &mut norm,
     );
     let attn = self_attention(&norm, rows, pos, shape, w, kernels)?;
     add_scaled_inplace(x, &attn, 1.0)?;
 
-    layer_norm_whisper_scalar(
+    layer_norm_rows(
+        kernels,
         x,
         rows,
         d,
         &w.norm_conv_w,
         &w.norm_conv_b,
-        LN_EPS,
         &mut norm,
     );
     let cv = conv_module(&norm, rows, shape, w, kernels)?;
     add_scaled_inplace(x, &cv, 1.0)?;
 
-    layer_norm_whisper_scalar(x, rows, d, &w.norm_ff2_w, &w.norm_ff2_b, LN_EPS, &mut norm);
+    layer_norm_rows(kernels, x, rows, d, &w.norm_ff2_w, &w.norm_ff2_b, &mut norm);
     let ff2 = feed_forward(&norm, rows, shape, &w.ff2_l1, &w.ff2_l2, kernels)?;
     add_scaled_inplace(x, &ff2, 0.5)?;
 
-    layer_norm_whisper_scalar(x, rows, d, &w.norm_out_w, &w.norm_out_b, LN_EPS, &mut norm);
+    layer_norm_rows(kernels, x, rows, d, &w.norm_out_w, &w.norm_out_b, &mut norm);
     x.copy_from_slice(&norm);
     Ok(())
 }
