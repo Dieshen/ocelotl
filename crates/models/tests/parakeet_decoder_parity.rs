@@ -214,7 +214,8 @@ fn parakeet_prednet_and_joint_match_reference_step_by_step() {
     let mut prev = ocelotl_models::parakeet::decoder::BLANK;
 
     for s in 0..steps {
-        let (pred_out, next_state) = prednet_step(prev, &prednet, &state).expect("prednet");
+        let (pred_out, next_state) =
+            prednet_step(prev, &prednet, &state, &backend).expect("prednet");
         let t = step_frames[s] as usize;
         joint_step(
             &enc_projected[t * JOINT_HIDDEN..(t + 1) * JOINT_HIDDEN],

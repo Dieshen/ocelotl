@@ -330,7 +330,7 @@ fn decode_step_split() {
 
     let state = PredNetState::zeros(PRED_LAYERS, PRED_HIDDEN);
     let (t_pred, (pred_out, _)) = best_of(50, || {
-        prednet_step(BLANK, &w.prednet, &state).expect("prednet")
+        prednet_step(BLANK, &w.prednet, &state, &kernels).expect("prednet")
     });
     let (t_proj, projected) = best_of(3, || {
         project_encoder(&hidden, frames, &w.joint, &kernels).expect("project")

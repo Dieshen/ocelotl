@@ -133,6 +133,7 @@ pub fn prednet_step(
     token: u32,
     weights: &PredNetWeights,
     state: &PredNetState,
+    kernels: &dyn KernelBackend,
 ) -> Result<(Vec<f32>, PredNetState)> {
     let hidden = PRED_HIDDEN;
     let layers = weights.layers.len();
@@ -174,6 +175,7 @@ pub fn prednet_step(
             c: next_c,
         } = &mut next;
         lstm_step(
+            kernels,
             &x,
             &state.h[lo..hi],
             &state.c[lo..hi],
@@ -301,6 +303,10 @@ pub struct TdtDecode {
     pub frames: Vec<usize>,
     /// Every loop iteration, including the blank ones.
     pub steps: Vec<TdtStep>,
+    /// Prediction-network evaluations. At most one per emitted token plus the
+    /// start: a blank leaves the fed token and the state unchanged, so its
+    /// output is reused rather than recomputed.
+    pub prednet_evals: usize,
 }
 
 /// Knobs that change what the decode does. Defaults mirror the checkpoint.
@@ -358,6 +364,7 @@ pub fn greedy_decode(
     let enc_projected = project_encoder(encoder, frames, joint, kernels)?;
 
     let mut state = PredNetState::zeros(prednet.layers.len(), PRED_HIDDEN);
+    let mut cached: Option<(Vec<f32>, PredNetState)> = None;
     let mut out = TdtDecode::default();
     let mut logits = vec![0.0_f32; JOINT_WIDTH];
 
@@ -372,10 +379,16 @@ pub fn greedy_decode(
             )));
         }
         let prev = out.tokens.last().copied().unwrap_or(config.blank);
-        let (pred_out, next_state) = prednet_step(prev, prednet, &state)?;
+        // Valid until the next commit: after a blank, prev and state are the
+        // values that produced it, so recomputing would return the same thing.
+        if cached.is_none() {
+            out.prednet_evals += 1;
+            cached = Some(prednet_step(prev, prednet, &state, kernels)?);
+        }
+        let (pred_out, _) = cached.as_ref().expect("filled just above");
         joint_step(
             &enc_projected[t * JOINT_HIDDEN..(t + 1) * JOINT_HIDDEN],
-            &pred_out,
+            pred_out,
             joint,
             kernels,
             &mut logits,
@@ -396,7 +409,8 @@ pub fn greedy_decode(
         if token != config.blank {
             // Commit the recurrent state ONLY here. A blank must leave the
             // prediction network exactly as it was.
-            state = next_state;
+            // Take the candidate out of the cache: it is spent either way.
+            state = cached.take().expect("evaluated this step").1;
             out.tokens.push(token);
             out.frames.push(t);
             emitted += 1;
@@ -463,6 +477,46 @@ mod tests {
         v[token as usize] = 1.0;
         v[VOCAB_SIZE + duration_index] = 1.0;
         v
+    }
+
+    #[test]
+    fn blank_steps_reuse_the_prediction_network_output() {
+        // After a blank neither the fed token nor the committed state changes,
+        // so the prediction network's output is the same value; recomputing it
+        // was ~1.5 ms of scalar LSTM per blank step. Four blank steps: one eval.
+        let joint = scripted_joint(logits_with(BLANK, 2));
+        let got = greedy_decode(
+            &vec![0.0; 8 * ENC_HIDDEN],
+            8,
+            &inert_prednet(),
+            &joint,
+            TdtConfig::default(),
+            &backend(),
+        )
+        .expect("decode");
+        assert_eq!(got.steps.len(), 4);
+        assert_eq!(
+            got.prednet_evals, 1,
+            "blank steps must reuse the cached output"
+        );
+    }
+
+    #[test]
+    fn every_emission_re_evaluates_the_prediction_network() {
+        // The other side of the cache: a non-blank commits a new state and a new
+        // token, so the next step must not reuse anything.
+        let joint = scripted_joint(logits_with(7, 1));
+        let got = greedy_decode(
+            &vec![0.0; 3 * ENC_HIDDEN],
+            3,
+            &inert_prednet(),
+            &joint,
+            TdtConfig::default(),
+            &backend(),
+        )
+        .expect("decode");
+        assert_eq!(got.tokens, vec![7, 7, 7]);
+        assert_eq!(got.prednet_evals, got.steps.len());
     }
 
     #[test]
@@ -564,7 +618,7 @@ mod tests {
         let mut prednet = inert_prednet();
         prednet.embedding[BLANK as usize * PRED_HIDDEN] = 0.0;
         let state = PredNetState::zeros(PRED_LAYERS, PRED_HIDDEN);
-        let (out, _) = prednet_step(BLANK, &prednet, &state).expect("step");
+        let (out, _) = prednet_step(BLANK, &prednet, &state, &backend()).expect("step");
         assert!(out.iter().all(|v| *v == 0.0));
     }
 
@@ -572,6 +626,6 @@ mod tests {
     fn a_token_outside_the_vocabulary_is_rejected() {
         let prednet = inert_prednet();
         let state = PredNetState::zeros(PRED_LAYERS, PRED_HIDDEN);
-        assert!(prednet_step(VOCAB_SIZE as u32, &prednet, &state).is_err());
+        assert!(prednet_step(VOCAB_SIZE as u32, &prednet, &state, &backend()).is_err());
     }
 }
