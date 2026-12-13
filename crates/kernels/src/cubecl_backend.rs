@@ -15,7 +15,7 @@ use ocelotl_core::{DType, Device, KernelError, OcelotlError, Result};
 use crate::rope::{rope_trig_tables, validate_rope_shape};
 #[cfg(feature = "_gpu")]
 use crate::tensor::{DeviceBuffer, DeviceTensor};
-use crate::{KernelBackend, KernelContext};
+use crate::{DeviceLinear, KernelBackend, KernelContext, LinearWeight};
 
 // The GPU runtime is selected at compile time. All device launchers and the
 // device buffer are written against `GpuRuntime`/`GpuDevice`, so the exact same
@@ -54,6 +54,9 @@ impl CubeClRopeLayout {
 #[derive(Debug, Clone)]
 pub struct CubeClKernelBackend {
     context: KernelContext,
+    /// Use f16 tensor-core (CMMA) linears where the device supports them.
+    /// Off only to test the f32 fallback on hardware that has CMMA.
+    allow_cmma: bool,
 }
 
 impl CubeClKernelBackend {
@@ -62,7 +65,15 @@ impl CubeClKernelBackend {
             context: KernelContext {
                 device: Device::Gpu { ordinal },
             },
+            allow_cmma: true,
         }
+    }
+
+    /// Never place linears for the f16 tensor-core path, even where the
+    /// device supports it, so the f32 fallback can be tested anywhere.
+    pub fn without_cmma(mut self) -> Self {
+        self.allow_cmma = false;
+        self
     }
 
     /// Device-resident batched NEOX RoPE over `x = [seq * n_heads, head_dim]`.
@@ -352,6 +363,112 @@ impl KernelBackend for CubeClKernelBackend {
 
     fn vec_add(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
         crate::vec_add(a, b, out)
+    }
+
+    /// On a GPU, keep the weight resident: as f16 for the tensor-core kernel
+    /// when the device has f16 CMMA and both dimensions are multiples of 16,
+    /// otherwise as f32 for `linear_d`.
+    fn place_linear(
+        &self,
+        weight: &LinearWeight,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<DeviceLinear> {
+        weight.check_shape("place_linear", out_features, in_features)?;
+        #[cfg(feature = "_gpu")]
+        {
+            let values = weight.to_f32();
+            let client = GpuRuntime::client(&GpuDevice::default());
+            if self.allow_cmma && cmma_f16_fits(&client, out_features, in_features) {
+                let bytes: Vec<u8> = values
+                    .iter()
+                    .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+                    .collect();
+                let handle = client.create_from_slice(&bytes);
+                return Ok(DeviceLinear::backend(
+                    CMMA_F16_KIND,
+                    out_features,
+                    in_features,
+                    CmmaF16Weight { client, handle },
+                ));
+            }
+            Ok(DeviceLinear::backend(
+                GPU_F32_KIND,
+                out_features,
+                in_features,
+                self.upload_wgpu(&values)?,
+            ))
+        }
+        #[cfg(not(feature = "_gpu"))]
+        {
+            DeviceLinear::host(weight.clone(), out_features, in_features)
+        }
+    }
+
+    fn linear_placed_d(
+        &self,
+        x: &DeviceTensor,
+        rows: usize,
+        weight: &DeviceLinear,
+        bias: Option<&DeviceTensor>,
+        out: &DeviceTensor,
+    ) -> Result<()> {
+        crate::validate_linear_placed_shapes(x, rows, weight, bias, out)?;
+        #[cfg(feature = "_gpu")]
+        {
+            if let Some(w) = weight.backend_data::<CmmaF16Weight>() {
+                let x_buf = extract_wgpu_buf(x)
+                    .ok_or_else(|| cubecl_wgpu_err("linear_placed_d: x is not device-resident"))?;
+                let out_buf = extract_wgpu_buf(out).ok_or_else(|| {
+                    cubecl_wgpu_err("linear_placed_d: out is not device-resident")
+                })?;
+                let bias_buf = match bias {
+                    Some(b) => Some(extract_wgpu_buf(b).ok_or_else(|| {
+                        cubecl_wgpu_err("linear_placed_d: bias is not device-resident")
+                    })?),
+                    None => None,
+                };
+                return run_linear_cmma_f16(
+                    x_buf,
+                    rows,
+                    w,
+                    weight.in_features(),
+                    weight.out_features(),
+                    bias_buf,
+                    out_buf,
+                );
+            }
+            if let Some(w) = weight.backend_data::<DeviceTensor>() {
+                return self.linear_d(
+                    x,
+                    rows,
+                    weight.in_features(),
+                    w,
+                    weight.out_features(),
+                    bias,
+                    out,
+                );
+            }
+        }
+        let host = weight.as_host().ok_or_else(|| {
+            cubecl_err(format!(
+                "linear_placed_d: weight placed as `{}` by another backend",
+                weight.kind()
+            ))
+        })?;
+        let x_host = x.to_host_owned()?;
+        let bias_host = bias.map(DeviceTensor::to_host_owned).transpose()?;
+        let mut out_buf = vec![0.0_f32; rows * weight.out_features()];
+        host.linear(
+            self,
+            &x_host,
+            rows,
+            weight.in_features(),
+            weight.out_features(),
+            bias_host.as_deref(),
+            &mut out_buf,
+        )?;
+        out.write_from_host_slice(&out_buf)
     }
 
     fn upload(&self, host: &[f32]) -> Result<DeviceTensor> {
@@ -1126,6 +1243,194 @@ fn run_linear_d_wgpu(
         .handle
         .lock()
         .expect("WgpuDeviceBuffer handle mutex poisoned") = output_handle;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// f16 tensor-core (CMMA) linear for placed weights.
+//
+// Weights are uploaded once as f16 in the `[out][in]` layout and read as a
+// column-major B operand. Each call casts the f32 activations to f16 into a
+// buffer padded to a multiple of 16 rows (padding zeroed), then one plane per
+// 16x16 output tile accumulates in f32, stages the tile through shared memory
+// and writes only the real rows, adding the bias on the way out.
+// ---------------------------------------------------------------------------
+
+/// `DeviceLinear::kind` for an f16 weight run on tensor cores.
+pub const CMMA_F16_KIND: &str = "gpu-f16-cmma";
+/// `DeviceLinear::kind` for an f32 weight run by `linear_d`.
+pub const GPU_F32_KIND: &str = "gpu-f32";
+
+#[cfg(feature = "_gpu")]
+const CMMA_TILE: usize = 16;
+
+/// An f16 `[out][in]` weight resident on the device.
+#[cfg(feature = "_gpu")]
+struct CmmaF16Weight {
+    client: ComputeClient<GpuRuntime>,
+    handle: cubecl::server::Handle,
+}
+
+/// True when the device runs f16 x f16 -> f32 16x16x16 CMMA and the matrix
+/// tiles exactly into it.
+#[cfg(feature = "_gpu")]
+fn cmma_f16_fits(
+    client: &ComputeClient<GpuRuntime>,
+    out_features: usize,
+    in_features: usize,
+) -> bool {
+    use cubecl::ir::features::MmaConfig;
+    use cubecl::ir::{ElemType, FloatKind};
+    out_features % CMMA_TILE == 0
+        && in_features % CMMA_TILE == 0
+        && client.features().matmul.cmma.contains(&MmaConfig {
+            a_type: ElemType::Float(FloatKind::F16).into(),
+            b_type: ElemType::Float(FloatKind::F16).into(),
+            cd_type: ElemType::Float(FloatKind::F32).into(),
+            m: 16,
+            k: 16,
+            n: 16,
+        })
+}
+
+/// `out[i] = f16(x[i])` for `i < valid`, zero for the padding after it.
+#[cfg(feature = "_gpu")]
+#[cube(launch_unchecked)]
+fn cast_pad_f16(x: &Array<f32>, out: &mut Array<half::f16>, valid: usize) {
+    if ABSOLUTE_POS < out.len() {
+        if ABSOLUTE_POS < valid {
+            out[ABSOLUTE_POS] = half::f16::cast_from(x[ABSOLUTE_POS]);
+        } else {
+            out[ABSOLUTE_POS] = half::f16::cast_from(0.0f32);
+        }
+    }
+}
+
+/// `out[rows][n] = x[rows_p][k] · w[n][k]ᵀ (+ bias)`. One plane per 16x16
+/// output tile; `x` is padded to `rows_p`, `out` holds only `rows`.
+#[cfg(feature = "_gpu")]
+#[cube(launch_unchecked)]
+fn gemm_f16_cmma(
+    x: &Array<half::f16>,
+    w: &Array<half::f16>,
+    bias: &Array<f32>,
+    out: &mut Array<f32>,
+    rows: usize,
+    k: usize,
+    n: usize,
+    #[comptime] has_bias: bool,
+) {
+    let col0 = CUBE_POS_X as usize * 16;
+    let row0 = CUBE_POS_Y as usize * 16;
+    let acc = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        cmma::MatrixLayout::Undefined,
+        0.0,
+    );
+    for step in 0..k / 16 {
+        let kk = step * 16;
+        let a = cmma::Matrix::<half::f16>::from_slice(
+            cmma::MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            cmma::MatrixLayout::RowMajor,
+            &x.slice(row0 * k + kk, x.len()),
+            k as u32,
+        );
+        let b = cmma::Matrix::<half::f16>::from_slice(
+            cmma::MatrixIdent::B,
+            16usize,
+            16usize,
+            16usize,
+            cmma::MatrixLayout::ColMajor,
+            &w.slice(col0 * k + kk, w.len()),
+            k as u32,
+        );
+        cmma::execute::<half::f16, half::f16, f32, f32>(&a, &b, &acc, &acc);
+    }
+    let mut tile = SharedMemory::<f32>::new(256usize);
+    cmma::store(
+        &mut tile.to_slice_mut(),
+        &acc,
+        16u32,
+        cmma::MatrixLayout::RowMajor,
+    );
+    sync_cube();
+    for i in range_stepped(UNIT_POS as usize, 256usize, CUBE_DIM as usize) {
+        let r = i / 16;
+        let c = i % 16;
+        if row0 + r < rows {
+            let mut v = tile[i];
+            if has_bias {
+                v += bias[col0 + c];
+            }
+            out[(row0 + r) * n + col0 + c] = v;
+        }
+    }
+}
+
+#[cfg(feature = "_gpu")]
+fn run_linear_cmma_f16(
+    x_buf: &WgpuDeviceBuffer,
+    rows: usize,
+    weight: &CmmaF16Weight,
+    in_features: usize,
+    out_features: usize,
+    bias_buf: Option<&WgpuDeviceBuffer>,
+    out_buf: &WgpuDeviceBuffer,
+) -> Result<()> {
+    let client = &weight.client;
+    let rows_p = rows.div_ceil(CMMA_TILE) * CMMA_TILE;
+    let padded = rows_p
+        .checked_mul(in_features)
+        .ok_or_else(|| cubecl_wgpu_err("linear_placed_d padded rows*in overflowed usize"))?;
+    let x16 = client.empty(padded * 2);
+    let valid = rows * in_features;
+    let plane = client.properties().hardware.plane_size_max;
+    let (bias_handle, bias_len, has_bias) = match bias_buf {
+        Some(b) => (b.clone_handle(), b.len_f32(), true),
+        None => (
+            client.create_from_slice(f32::as_bytes(&[0.0_f32])),
+            1,
+            false,
+        ),
+    };
+    let output = client.empty(rows * out_features * size_of::<f32>());
+    unsafe {
+        cast_pad_f16::launch_unchecked::<GpuRuntime>(
+            client,
+            CubeCount::Static((padded as u32).div_ceil(256), 1, 1),
+            CubeDim::new_1d(256),
+            ArrayArg::from_raw_parts(x_buf.clone_handle(), valid),
+            ArrayArg::from_raw_parts(x16.clone(), padded),
+            valid,
+        );
+        gemm_f16_cmma::launch_unchecked::<GpuRuntime>(
+            client,
+            CubeCount::Static(
+                (out_features / CMMA_TILE) as u32,
+                (rows_p / CMMA_TILE) as u32,
+                1,
+            ),
+            CubeDim::new_1d(plane),
+            ArrayArg::from_raw_parts(x16, padded),
+            ArrayArg::from_raw_parts(weight.handle.clone(), out_features * in_features),
+            ArrayArg::from_raw_parts(bias_handle, bias_len),
+            ArrayArg::from_raw_parts(output.clone(), rows * out_features),
+            rows,
+            in_features,
+            out_features,
+            has_bias,
+        );
+    }
+    *out_buf
+        .handle
+        .lock()
+        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
     Ok(())
 }
 

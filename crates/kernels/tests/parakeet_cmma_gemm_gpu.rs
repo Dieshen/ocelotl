@@ -12,10 +12,10 @@
 //! question: is tensor-core throughput reachable from CubeCL on this card, and
 //! by how much does it beat the f32 kernel?
 //!
-//! Run: `cargo test --release -p ocelotl-kernels --features "cubecl-wgpu,cubecl/vulkan"
+//! Run: `cargo test --release -p ocelotl-kernels --features cubecl-vulkan`
 //! --test parakeet_cmma_gemm_gpu -- --ignored --nocapture`
 
-#![cfg(feature = "cubecl-wgpu")]
+#![cfg(feature = "cubecl-vulkan")]
 
 use std::time::Instant;
 

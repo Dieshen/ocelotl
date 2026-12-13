@@ -368,3 +368,28 @@ the f32 safetensors path under a quantized gate, not bit- or token-exactness.
 - **Word error rate, measured, not a CI gate**: 23 consecutive 15 s windows of a
   NOTSOFAR meeting score 31.59% for both f32 and Q8_0 (nemo-speech: 31.66%).
   See `docs/benchmarks/parakeet-live-window.md`.
+
+## f16 Tensor-Core Linear For Placed Weights
+
+`KernelBackend::place_linear` keeps a weight where the backend runs it fastest;
+`linear_placed_d` runs it. On `cubecl-vulkan`, on a device that reports f16 x
+f16 -> f32 16x16x16 CMMA, weights whose dimensions are multiples of 16 are held
+as f16 and run on tensor cores. Otherwise they stay f32 and run through
+`linear_d`. CI has no GPU, so these are opt-in local runs
+(`crates/kernels/tests/linear_placed_gpu.rs`, `--ignored`).
+
+- **Kernel vs CPU on the same f16 inputs**: the max abs difference must be at
+  most `1e-4` of the output's max abs value. Only the summation order differs.
+  Observed at 1, 25, 188 and 375 rows over `1024->4096`, `4096->1024` and
+  `1024->1024` with bias: at most `8.3e-6`. Dropping the bias, skipping the last
+  k-step, or transposing the B operand fails it.
+- **Kernel vs unrounded f32**: at most `2e-3` of scale. This is the error f16
+  rounding itself adds; observed `2.8e-4` at `188 x 4096 -> 1024`.
+- **Model-level**: rounding every Parakeet linear's input and weight to f16 on
+  the CPU leaves the 23-window transcript word-for-word unchanged (31.59% WER).
+  The largest linear input over those windows is `|x| = 367`, far inside f16's
+  range of 65504.
+- **Fallback**: `CubeClKernelBackend::without_cmma()`, and any off-tile shape,
+  place as `gpu-f32` within `1e-5` of the CPU. Under plain `cubecl-wgpu` (WGSL,
+  no CMMA) the same test runs entirely on that path. Set `OCELOTL_EXPECT_CMMA=1`
+  to make the test fail if CMMA was expected but not used.
