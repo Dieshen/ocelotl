@@ -58,3 +58,19 @@ subsample together are 22% of the window and are the next cheapest targets.
 3. **Parallel threshold by work, not rows**, so short windows do not fall back to one thread.
 4. **Attribute the encoder's remaining 27%** with feature-gated timers, checked against the uninstrumented total.
 5. Then mel (FFT) and subsample (backend GEMM for `conv2d`).
+
+## After moving the LSTM to the backend and reusing blank steps
+
+Same machine and method, measured after `lstm_step` took the `KernelBackend` and `greedy_decode` stopped
+recomputing the prediction network after a blank:
+
+| | before | after | |
+|---|---|---|---|
+| `prednet_step` per call | 1.52 ms | 0.133 ms | 11.4x |
+| decode, 11 s fixture | 0.113 s (2.45 ms/step) | 0.025 s (0.55 ms/step) | 4.4x |
+| decode, 15 s window | 0.171 s | 0.056 s | |
+| 15 s window end to end, 23 windows | 1.439 s p50, 1.587 s max | 1.227 s p50, 1.305 s max | -15% |
+| words over the 23 windows | 1056 | 1056 | identical |
+
+Decode parity stays token- and frame-exact. `steps * (pred + joint)` now explains only 42% of decode, so about
+0.3 ms per step is outside both networks (per-step allocation, the 8,193-wide argmax): the next decode target.

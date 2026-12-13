@@ -4,7 +4,7 @@
 //! no gated recurrence anywhere. Parakeet's TDT prediction network is a 2-layer
 //! LSTM (hidden 640), so it is the first.
 
-use crate::{Result, activation::sigmoid, kernel_err, linear_out_by_in};
+use crate::{KernelBackend, Result, activation::sigmoid, kernel_err};
 
 /// One LSTM timestep, PyTorch gate convention.
 ///
@@ -30,8 +30,13 @@ use crate::{Result, activation::sigmoid, kernel_err, linear_out_by_in};
 /// both and their sum is what enters the gates, but keeping them apart lets a
 /// loader map the checkpoint tensors one-for-one without a fold step that would
 /// have to be undone to compare against the reference.
+///
+/// The two gate GEMVs go through `kernels`, so they get the backend's AVX2
+/// microkernel and thread pool. With the crate-level scalar linear they were
+/// ~1.5 ms of a Parakeet decode step (`tests/parakeet_profile.rs`).
 #[allow(clippy::too_many_arguments)]
 pub fn lstm_step(
+    kernels: &dyn KernelBackend,
     x: &[f32],
     h: &[f32],
     c: &[f32],
@@ -88,9 +93,9 @@ pub fn lstm_step(
     }
 
     let mut gates = vec![0.0_f32; gates_len];
-    linear_out_by_in(x, 1, input_size, weight_ih, gates_len, bias_ih, &mut gates)?;
+    kernels.linear_out_by_in(x, 1, input_size, weight_ih, gates_len, bias_ih, &mut gates)?;
     let mut from_h = vec![0.0_f32; gates_len];
-    linear_out_by_in(h, 1, hidden, weight_hh, gates_len, bias_hh, &mut from_h)?;
+    kernels.linear_out_by_in(h, 1, hidden, weight_hh, gates_len, bias_hh, &mut from_h)?;
     for (g, add) in gates.iter_mut().zip(from_h.iter()) {
         *g += *add;
     }
@@ -110,6 +115,82 @@ pub fn lstm_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CpuKernelBackend, CpuKernelMode};
+
+    /// The parity oracle: hand-computed expectations below are checked against it.
+    fn scalar() -> CpuKernelBackend {
+        CpuKernelBackend::with_mode(CpuKernelMode::Scalar).expect("scalar backend")
+    }
+
+    /// Deterministic values in [-scale, scale): bug-amplifying, not hand-checkable.
+    fn values(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (0..len)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lstm_step_through_avx2_matches_the_scalar_oracle_at_parakeet_size() {
+        // Parakeet's prediction network: hidden = input = 640. The AVX2 linear
+        // is pinned within 1e-5 relative of Scalar (see cpu_avx2.rs); sigmoid and
+        // tanh have derivative <= 1, so h and c must stay inside the same bound.
+        let Ok(avx2) = CpuKernelBackend::with_mode_and_threads(CpuKernelMode::Avx2, 4) else {
+            eprintln!("skipping: host has no AVX2");
+            return;
+        };
+        let hidden = 640;
+        let w_scale = 1.0 / (hidden as f32).sqrt();
+        let x = values(hidden, 1, 1.0);
+        let h = values(hidden, 2, 1.0);
+        let c = values(hidden, 3, 1.0);
+        let w_ih = values(4 * hidden * hidden, 4, w_scale);
+        let w_hh = values(4 * hidden * hidden, 5, w_scale);
+        let b_ih = values(4 * hidden, 6, 0.1);
+        let b_hh = values(4 * hidden, 7, 0.1);
+
+        let run = |k: &dyn KernelBackend| {
+            let (mut h_out, mut c_out) = (vec![0.0_f32; hidden], vec![0.0_f32; hidden]);
+            lstm_step(
+                k,
+                &x,
+                &h,
+                &c,
+                &w_ih,
+                &w_hh,
+                Some(&b_ih),
+                Some(&b_hh),
+                hidden,
+                &mut h_out,
+                &mut c_out,
+            )
+            .expect("lstm_step");
+            (h_out, c_out)
+        };
+        let (h_ref, c_ref) = run(&scalar());
+        let (h_fast, c_fast) = run(&avx2);
+        for (name, r, f) in [("h", &h_ref, &h_fast), ("c", &c_ref, &c_fast)] {
+            let worst = r
+                .iter()
+                .zip(f.iter())
+                .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                .fold(0.0_f32, f32::max);
+            assert!(
+                worst <= 1e-5,
+                "{name}: AVX2 LSTM deviates {worst:.3e} from Scalar"
+            );
+        }
+        assert_ne!(
+            h_ref,
+            vec![0.0; hidden],
+            "degenerate fixture: h is all zero"
+        );
+    }
 
     /// hidden=1, input=1, all weights zero so only the biases drive the gates.
     /// Lets every gate be set independently and checked by hand.
@@ -118,6 +199,7 @@ mod tests {
         let mut h_out = [0.0_f32; 1];
         let mut c_out = [0.0_f32; 1];
         lstm_step(
+            &scalar(),
             &[0.0],
             &[h0],
             &[c0],
@@ -182,6 +264,7 @@ mod tests {
         let mut h_out = [0.0_f32; 1];
         let mut c_out = [0.0_f32; 1];
         lstm_step(
+            &scalar(),
             &[1.0],
             &[0.0],
             &[0.0],
@@ -205,6 +288,7 @@ mod tests {
         let mut h_out = [0.0_f32; 1];
         let mut c_out = [0.0_f32; 1];
         lstm_step(
+            &scalar(),
             &[0.0],
             &[1.0],
             &[0.0],
@@ -227,6 +311,7 @@ mod tests {
         // weight_hh sized for hidden=2 while hidden=1.
         assert!(
             lstm_step(
+                &scalar(),
                 &[0.0],
                 &[0.0],
                 &[0.0],
