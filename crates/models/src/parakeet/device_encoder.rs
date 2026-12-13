@@ -134,10 +134,25 @@ impl DeviceEncoder {
 
     /// Run the stack over `x = [rows][d_model]` and return the encoder output.
     pub fn encode(&self, x: &[f32], rows: usize) -> Result<Vec<f32>> {
+        self.encode_device(self.backend.upload(x)?, rows)
+    }
+
+    /// [`Self::encode`] for an input already on this encoder's backend, such
+    /// as the device subsampler's output, so it is never read back in between.
+    pub fn encode_device(&self, mut x: DeviceTensor, rows: usize) -> Result<Vec<f32>> {
         let k = self.backend.as_ref();
         let d = self.shape.d_model;
+        if x.len() != rows * d {
+            return Err(ocelotl_core::OcelotlError::Runtime(
+                ocelotl_core::RuntimeError {
+                    message: format!(
+                        "device encoder input has {} values, expected {rows}x{d}",
+                        x.len()
+                    ),
+                },
+            ));
+        }
         let pos = k.upload(&rel_pos_table(rows, self.shape)?)?;
-        let mut x = k.upload(x)?;
         for block in &self.blocks {
             x = self.block(block, x, rows, &pos)?;
         }

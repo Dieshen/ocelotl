@@ -34,13 +34,16 @@ use ocelotl_loader::{
     load_gguf_tensors_dequantized_f32, load_safetensors_tensors_f32,
 };
 
-use super::audio::{PARAKEET_SAMPLE_RATE_HZ, ParakeetFeatures, parakeet_log_mel_on};
+use super::audio::{
+    PARAKEET_MEL_BINS, PARAKEET_SAMPLE_RATE_HZ, ParakeetFeatures, parakeet_log_mel_on,
+};
 use super::chunk::plan_chunks;
 use super::decoder::{
     JointWeights, LstmLayerWeights, PRED_LAYERS, PredNetWeights, TdtConfig, TdtDecode,
     greedy_decode,
 };
 use super::device_encoder::DeviceEncoder;
+use super::device_subsample::DeviceSubsampler;
 use super::encoder::{BlockWeights, EncoderShape, encode};
 use super::subsample::{SubsampleWeights, subsample, subsampled_frames};
 
@@ -498,9 +501,11 @@ pub struct ParakeetModel {
     weights: ParakeetWeights,
     shape: EncoderShape,
     config: TdtConfig,
-    /// When set, the Conformer stack runs here (for example on a GPU) while
-    /// the frontend, subsampler and decoder keep the caller's backend.
+    /// When set, the subsampler and the Conformer stack run here (for example
+    /// on a GPU), handing activations over on the device, while the frontend
+    /// and decoder keep the caller's backend.
     device_encoder: Option<Arc<DeviceEncoder>>,
+    device_subsampler: Option<Arc<DeviceSubsampler>>,
 }
 
 impl ParakeetModel {
@@ -510,12 +515,21 @@ impl ParakeetModel {
             shape: EncoderShape::default(),
             config: TdtConfig::default(),
             device_encoder: None,
+            device_subsampler: None,
         }
     }
 
-    /// Run the encoder stack on `backend`, with its weights placed there once.
-    /// Everything else still runs on the backend passed to each call.
+    /// Run the subsampler and the encoder stack on `backend`, with their
+    /// weights placed there once; the subsampler's output goes to the encoder
+    /// without leaving the device. The frontend and decoder still run on the
+    /// backend passed to each call.
     pub fn with_device_encoder(mut self, backend: Arc<dyn KernelBackend>) -> Result<Self> {
+        self.device_subsampler = Some(Arc::new(DeviceSubsampler::place(
+            &self.weights.subsample,
+            PARAKEET_MEL_BINS,
+            self.shape.d_model,
+            backend.clone(),
+        )?));
         self.device_encoder = Some(Arc::new(DeviceEncoder::place(
             &self.weights.blocks,
             self.shape,
@@ -590,6 +604,10 @@ impl ParakeetModel {
         features: &ParakeetFeatures,
         kernels: &dyn KernelBackend,
     ) -> Result<(Vec<f32>, usize)> {
+        if let (Some(sub), Some(enc)) = (&self.device_subsampler, &self.device_encoder) {
+            let (x, frames) = sub.run(features)?;
+            return Ok((enc.encode_device(x, frames)?, frames));
+        }
         let subsampled = subsample(
             features,
             &self.weights.subsample,
@@ -598,9 +616,6 @@ impl ParakeetModel {
         )?;
         let mut hidden = subsampled.values;
         let frames = subsampled.frames;
-        if let Some(device) = &self.device_encoder {
-            return Ok((device.encode(&hidden, frames)?, frames));
-        }
         encode(
             &mut hidden,
             frames,

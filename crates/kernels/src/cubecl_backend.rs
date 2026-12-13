@@ -600,6 +600,103 @@ impl KernelBackend for CubeClKernelBackend {
         out.write_from_host_slice(&oh)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn conv2d_single_channel_cl_d(
+        &self,
+        x: &DeviceTensor,
+        row_stride: usize,
+        col_stride: usize,
+        geom: crate::conv_cl::Conv2dGeometry,
+        channels: usize,
+        weight: &DeviceTensor,
+        bias: &DeviceTensor,
+        relu: bool,
+        out: &DeviceTensor,
+    ) -> Result<()> {
+        crate::conv_cl::validate_conv2d_single_channel_cl(
+            x.len(),
+            row_stride,
+            col_stride,
+            geom,
+            channels,
+            weight.len(),
+            bias.len(),
+            out.len(),
+        )?;
+        #[cfg(feature = "_gpu")]
+        if let (Some(xb), Some(wb), Some(bb), Some(ob)) = (
+            extract_wgpu_buf(x),
+            extract_wgpu_buf(weight),
+            extract_wgpu_buf(bias),
+            extract_wgpu_buf(out),
+        ) {
+            return run_conv2d_single_channel_cl_d(
+                xb, row_stride, col_stride, geom, channels, wb, bb, relu, ob,
+            );
+        }
+        let mut oh = vec![0.0_f32; out.len()];
+        crate::conv_cl::conv2d_single_channel_cl(
+            &x.to_host_owned()?,
+            row_stride,
+            col_stride,
+            geom,
+            channels,
+            &weight.to_host_owned()?,
+            &bias.to_host_owned()?,
+            relu,
+            &mut oh,
+        )?;
+        out.write_from_host_slice(&oh)
+    }
+
+    fn depthwise_conv2d_cl_d(
+        &self,
+        x: &DeviceTensor,
+        geom: crate::conv_cl::Conv2dGeometry,
+        channels: usize,
+        weight: &DeviceTensor,
+        bias: &DeviceTensor,
+        out: &DeviceTensor,
+    ) -> Result<()> {
+        crate::conv_cl::validate_depthwise_conv2d_cl(
+            x.len(),
+            geom,
+            channels,
+            weight.len(),
+            bias.len(),
+            out.len(),
+        )?;
+        #[cfg(feature = "_gpu")]
+        if let (Some(xb), Some(wb), Some(bb), Some(ob)) = (
+            extract_wgpu_buf(x),
+            extract_wgpu_buf(weight),
+            extract_wgpu_buf(bias),
+            extract_wgpu_buf(out),
+        ) {
+            return run_depthwise_conv2d_cl_d(xb, geom, channels, wb, bb, ob);
+        }
+        let mut oh = vec![0.0_f32; out.len()];
+        crate::conv_cl::depthwise_conv2d_cl(
+            &x.to_host_owned()?,
+            geom,
+            channels,
+            &weight.to_host_owned()?,
+            &bias.to_host_owned()?,
+            &mut oh,
+        )?;
+        out.write_from_host_slice(&oh)
+    }
+
+    fn relu_inplace_d(&self, x: &DeviceTensor) -> Result<()> {
+        #[cfg(feature = "_gpu")]
+        if let Some(xb) = extract_wgpu_buf(x) {
+            return run_relu_d(xb);
+        }
+        let mut xh = x.to_host_owned()?;
+        crate::activation::relu_inplace(&mut xh);
+        x.write_from_host_slice(&xh)
+    }
+
     fn upload(&self, host: &[f32]) -> Result<DeviceTensor> {
         #[cfg(feature = "_gpu")]
         {
@@ -1632,6 +1729,203 @@ fn depthwise_affine_silu_kernel(
         let y = acc * scale[c] + shift[c];
         out[ABSOLUTE_POS] = y / (1.0 + f32::exp(-y));
     }
+}
+
+/// Channel-last strided conv from one input channel; one thread per output
+/// value `out[i][j][c]`, neighbouring threads on neighbouring channels. Same
+/// tap order as `conv_cl::conv2d_single_channel_cl`. Unsigned taps before the
+/// padding wrap to huge values and fail the `< in_h` / `< in_w` test.
+#[cfg(feature = "_gpu")]
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn conv2d_single_channel_cl_kernel(
+    x: &Array<f32>,
+    w: &Array<f32>,
+    b: &Array<f32>,
+    out: &mut Array<f32>,
+    row_stride: usize,
+    col_stride: usize,
+    in_h: usize,
+    in_w: usize,
+    out_w: usize,
+    channels: usize,
+    kernel: usize,
+    stride: usize,
+    pad: usize,
+    #[comptime] relu: bool,
+) {
+    if ABSOLUTE_POS < out.len() {
+        let c = ABSOLUTE_POS % channels;
+        let pixel = ABSOLUTE_POS / channels;
+        let i = pixel / out_w;
+        let j = pixel % out_w;
+        let mut acc = f32::new(0.0);
+        for a in 0..kernel {
+            let r = i * stride + a - pad;
+            if i * stride + a >= pad && r < in_h {
+                for bb in 0..kernel {
+                    let col = j * stride + bb - pad;
+                    if j * stride + bb >= pad && col < in_w {
+                        acc += x[r * row_stride + col * col_stride]
+                            * w[(c * kernel + a) * kernel + bb];
+                    }
+                }
+            }
+        }
+        let y = acc + b[c];
+        if relu {
+            out[ABSOLUTE_POS] = f32::max(y, f32::new(0.0));
+        } else {
+            out[ABSOLUTE_POS] = y;
+        }
+    }
+}
+
+/// Channel-last depthwise strided conv plus bias; one thread per output value.
+/// Same tap order as `conv_cl::depthwise_conv2d_cl`.
+#[cfg(feature = "_gpu")]
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn depthwise_conv2d_cl_kernel(
+    x: &Array<f32>,
+    w: &Array<f32>,
+    b: &Array<f32>,
+    out: &mut Array<f32>,
+    in_h: usize,
+    in_w: usize,
+    out_w: usize,
+    channels: usize,
+    kernel: usize,
+    stride: usize,
+    pad: usize,
+) {
+    if ABSOLUTE_POS < out.len() {
+        let c = ABSOLUTE_POS % channels;
+        let pixel = ABSOLUTE_POS / channels;
+        let i = pixel / out_w;
+        let j = pixel % out_w;
+        let mut acc = f32::new(0.0);
+        for a in 0..kernel {
+            let r = i * stride + a - pad;
+            if i * stride + a >= pad && r < in_h {
+                for bb in 0..kernel {
+                    let col = j * stride + bb - pad;
+                    if j * stride + bb >= pad && col < in_w {
+                        acc +=
+                            x[(r * in_w + col) * channels + c] * w[(c * kernel + a) * kernel + bb];
+                    }
+                }
+            }
+        }
+        out[ABSOLUTE_POS] = acc + b[c];
+    }
+}
+
+#[cfg(feature = "_gpu")]
+#[cube(launch_unchecked)]
+fn relu_kernel(x: &Array<f32>, out: &mut Array<f32>) {
+    if ABSOLUTE_POS < out.len() {
+        out[ABSOLUTE_POS] = f32::max(x[ABSOLUTE_POS], f32::new(0.0));
+    }
+}
+
+#[cfg(feature = "_gpu")]
+#[allow(clippy::too_many_arguments)]
+fn run_conv2d_single_channel_cl_d(
+    x: &WgpuDeviceBuffer,
+    row_stride: usize,
+    col_stride: usize,
+    geom: crate::conv_cl::Conv2dGeometry,
+    channels: usize,
+    w: &WgpuDeviceBuffer,
+    b: &WgpuDeviceBuffer,
+    relu: bool,
+    out: &WgpuDeviceBuffer,
+) -> Result<()> {
+    let client = x.client();
+    let n = out.len_f32();
+    let output = client.empty(n * size_of::<f32>());
+    unsafe {
+        conv2d_single_channel_cl_kernel::launch_unchecked::<GpuRuntime>(
+            client,
+            elementwise_count(n),
+            CubeDim::new_1d(256),
+            ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32()),
+            ArrayArg::from_raw_parts(w.clone_handle(), w.len_f32()),
+            ArrayArg::from_raw_parts(b.clone_handle(), b.len_f32()),
+            ArrayArg::from_raw_parts(output.clone(), n),
+            row_stride,
+            col_stride,
+            geom.in_h,
+            geom.in_w,
+            geom.out_w(),
+            channels,
+            geom.kernel,
+            geom.stride,
+            geom.pad,
+            relu,
+        );
+    }
+    *out.handle
+        .lock()
+        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    Ok(())
+}
+
+#[cfg(feature = "_gpu")]
+fn run_depthwise_conv2d_cl_d(
+    x: &WgpuDeviceBuffer,
+    geom: crate::conv_cl::Conv2dGeometry,
+    channels: usize,
+    w: &WgpuDeviceBuffer,
+    b: &WgpuDeviceBuffer,
+    out: &WgpuDeviceBuffer,
+) -> Result<()> {
+    let client = x.client();
+    let n = out.len_f32();
+    let output = client.empty(n * size_of::<f32>());
+    unsafe {
+        depthwise_conv2d_cl_kernel::launch_unchecked::<GpuRuntime>(
+            client,
+            elementwise_count(n),
+            CubeDim::new_1d(256),
+            ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32()),
+            ArrayArg::from_raw_parts(w.clone_handle(), w.len_f32()),
+            ArrayArg::from_raw_parts(b.clone_handle(), b.len_f32()),
+            ArrayArg::from_raw_parts(output.clone(), n),
+            geom.in_h,
+            geom.in_w,
+            geom.out_w(),
+            channels,
+            geom.kernel,
+            geom.stride,
+            geom.pad,
+        );
+    }
+    *out.handle
+        .lock()
+        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    Ok(())
+}
+
+#[cfg(feature = "_gpu")]
+fn run_relu_d(x: &WgpuDeviceBuffer) -> Result<()> {
+    let client = x.client();
+    let n = x.len_f32();
+    let output = client.empty(n * size_of::<f32>());
+    unsafe {
+        relu_kernel::launch_unchecked::<GpuRuntime>(
+            client,
+            elementwise_count(n),
+            CubeDim::new_1d(256),
+            ArrayArg::from_raw_parts(x.clone_handle(), n),
+            ArrayArg::from_raw_parts(output.clone(), n),
+        );
+    }
+    *x.handle
+        .lock()
+        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    Ok(())
 }
 
 /// One cube per (query row `i` = CUBE_POS_X, head `h` = CUBE_POS_Y).
