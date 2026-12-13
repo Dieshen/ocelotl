@@ -19,7 +19,9 @@
 pub mod audio;
 pub mod config;
 pub mod tensors;
-pub mod wer;
+/// Word error rate now lives in [`crate::eval::wer`]; re-exported here so
+/// `ocelotl_models::whisper::wer::*` keeps working.
+pub use crate::eval::wer;
 
 mod decode;
 mod encode;

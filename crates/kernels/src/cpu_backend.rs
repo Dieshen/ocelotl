@@ -734,19 +734,19 @@ impl KernelBackend for CpuKernelBackend {
 
     /// CPU override: borrow the host slice and apply the Whisper-exact
     /// GELU in place. Bit-identical to `gelu_inplace` in the models crate
-    /// because both call the same `gelu_whisper_scalar` math.
+    /// because both call the same `gelu_scalar` math.
     fn gelu_inplace_d(&self, x: &DeviceTensor) -> Result<()> {
         match x.borrow_host_slice_mut() {
             Ok(mut borrow) => {
                 for v in borrow.iter_mut() {
-                    *v = gelu_whisper_scalar(*v);
+                    *v = gelu_scalar(*v);
                 }
                 Ok(())
             }
             Err(_) => {
                 let mut host = x.to_host_owned()?;
                 for v in host.iter_mut() {
-                    *v = gelu_whisper_scalar(*v);
+                    *v = gelu_scalar(*v);
                 }
                 x.write_from_host_slice(&host)
             }

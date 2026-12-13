@@ -1320,12 +1320,12 @@ fn cpu_add_inplace_d_rejects_mismatched_lengths() {
 fn cpu_gelu_inplace_d_matches_whisper_primitive_bit_for_bit() {
     // Bit-exactness gate: this is the math both the kernels crate and
     // the Whisper primitive call. They share the same scalar function
-    // (gelu_whisper_scalar), so the only way this can drift is if one
+    // (gelu_scalar), so the only way this can drift is if one
     // side changes the formula.
     let host: Vec<f32> = (-32..32).map(|i| (i as f32) * 0.25).collect();
     let mut expected = host.clone();
     for v in expected.iter_mut() {
-        *v = gelu_whisper_scalar(*v);
+        *v = gelu_scalar(*v);
     }
 
     let backend = CpuKernelBackend::scalar();

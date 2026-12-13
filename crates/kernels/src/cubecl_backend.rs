@@ -859,7 +859,7 @@ impl KernelBackend for CubeClKernelBackend {
         }
         let mut host = x.to_host_owned()?;
         for v in host.iter_mut() {
-            *v = crate::gelu_whisper_scalar(*v);
+            *v = crate::gelu_scalar(*v);
         }
         x.write_from_host_slice(&host)
     }
@@ -5297,7 +5297,7 @@ mod tests {
         let host: Vec<f32> = (0..513_usize).map(|i| ((i as f32) * 0.025) - 6.4).collect();
         let mut expected = host.clone();
         for v in expected.iter_mut() {
-            *v = crate::gelu_whisper_scalar(*v);
+            *v = crate::gelu_scalar(*v);
         }
 
         let backend = CubeClKernelBackend::new_gpu(0);

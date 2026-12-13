@@ -56,7 +56,8 @@ its own. Adopted 2026-12-13.
   deprecated aliases, each until the release that removes it.
 - **Shared frontend and evaluation code live in shared modules of
   `ocelotl-models`**, for example `ocelotl_models::audio` (reflect padding, Hann
-  windows, the Slaney mel filterbank, the FFT). Kernels stay compute; frontend
+  windows, the Slaney mel filterbank, the FFT) and `ocelotl_models::eval` (word
+  error rate). Kernels stay compute; frontend
   semantics belong to the models crate.
 - **A model module holds its config, the mapping from its checkpoint to its
   weights, and its model-specific wiring and pipeline order**: constants,
