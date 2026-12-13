@@ -478,3 +478,10 @@ path's channel-major flatten.
     permutation fails both tests.
 - **Word error rate, measured**: 23 NOTSOFAR windows give a transcript identical
   to the CPU subsampler's (31.59%).
+- **CPU subsampler, channel-last**: `subsample()` runs the `conv_cl` row-range
+  bodies on the pool. Row chunks are bit-identical to one call
+  (`row_chunks_are_bit_identical_to_one_call`, and the existing pooled-vs-serial
+  test), and the reference `pre_encode` output is matched at `2.8e-7` of scale
+  (was `3.2e-7`; bound unchanged). Flattening frequency-major instead of
+  channel-major fails the reference test (`1.01`); an off-by-one row offset in
+  the pooled chunks fails the pooled-vs-serial test.
