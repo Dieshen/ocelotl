@@ -24,9 +24,14 @@
 //! major within each timestep** (`c0f0..c0f15, c1f0..`), which is the other half
 //! of the same trap.
 
+use std::ops::Range;
+
 use ocelotl_core::Result;
 use ocelotl_kernels::activation::relu_inplace;
-use ocelotl_kernels::conv::{conv_out_len, conv2d, depthwise_conv2d};
+use ocelotl_kernels::conv::conv_out_len;
+use ocelotl_kernels::conv_cl::{
+    Conv2dGeometry, conv2d_single_channel_cl_rows, depthwise_conv2d_cl_rows,
+};
 use ocelotl_kernels::{KernelBackend, LinearWeight};
 use rayon::prelude::*;
 
@@ -80,6 +85,12 @@ pub fn subsampled_frames(frames: usize) -> usize {
 }
 
 /// Run the subsampler over mel features, producing `[frames/8, d_model]`.
+///
+/// Computed channel-last, `[time][freq][channel]`, like
+/// [`super::device_subsample::DeviceSubsampler`]: each `1x1` convolution is
+/// then a plain linear over `[pixels][256]` with no transposes, and the strided
+/// convolutions' inner loops run over contiguous channels. The one layout
+/// change left is the flatten before the final linear.
 pub fn subsample(
     features: &ParakeetFeatures,
     weights: &SubsampleWeights,
@@ -87,106 +98,58 @@ pub fn subsample(
     kernels: &dyn KernelBackend,
 ) -> Result<Subsampled> {
     let time = features.frames;
-    let freq = features.mel_bins;
     let c = SUBSAMPLE_CHANNELS;
 
-    // Mel features arrive mel-major `[mel][frame]`; the convolution wants
-    // `[1][time][freq]`, so this transpose is the axis-order decision made
-    // explicit rather than left to an index expression.
-    let mut image = vec![0.0_f32; time * freq];
-    for m in 0..freq {
-        for t in 0..time {
-            image[t * freq + m] = features.values[m * time + t];
-        }
-    }
-
-    let (t1, f1) = (stage_len(time), stage_len(freq));
-    let mut buf1 = vec![0.0_f32; c * t1 * f1];
-    let patch = SUBSAMPLE_KERNEL * SUBSAMPLE_KERNEL;
-    by_channel(kernels, c, t1 * f1, &mut buf1, |c0, n, out| {
-        conv2d(
-            &image,
+    // Stage 1 reads the mel-major features `[mel][frame]` through swapped
+    // strides, so the convolution's rows are frames (TIME) and its columns mel
+    // bins (FREQUENCY): the axis-order decision, made in the strides.
+    let g1 = geometry(time, features.mel_bins);
+    let mut s1 = vec![0.0_f32; g1.out_h() * g1.out_w() * c];
+    by_rows(kernels, g1, &mut s1, |rows, out| {
+        conv2d_single_channel_cl_rows(
+            &features.values,
             1,
             time,
-            freq,
-            &weights.conv0_w[c0 * patch..(c0 + n) * patch],
-            Some(&weights.conv0_b[c0..c0 + n]),
-            n,
-            (SUBSAMPLE_KERNEL, SUBSAMPLE_KERNEL),
-            (SUBSAMPLE_STRIDE, SUBSAMPLE_STRIDE),
-            (SUBSAMPLE_PADDING, SUBSAMPLE_PADDING),
+            g1,
+            c,
+            &weights.conv0_w,
+            &weights.conv0_b,
+            true,
+            rows,
             out,
         )
     })?;
-    relu_inplace(&mut buf1);
 
-    let (t2, f2) = (stage_len(t1), stage_len(f1));
-    let mut dw = vec![0.0_f32; c * t2 * f2];
-    by_channel(kernels, c, t2 * f2, &mut dw, |c0, n, out| {
-        depthwise_conv2d(
-            &buf1[c0 * t1 * f1..(c0 + n) * t1 * f1],
-            n,
-            t1,
-            f1,
-            &weights.dw1_w[c0 * patch..(c0 + n) * patch],
-            Some(&weights.dw1_b[c0..c0 + n]),
-            (SUBSAMPLE_KERNEL, SUBSAMPLE_KERNEL),
-            (SUBSAMPLE_STRIDE, SUBSAMPLE_STRIDE),
-            (SUBSAMPLE_PADDING, SUBSAMPLE_PADDING),
-            out,
-        )
-    })?;
-    let mut buf2 = vec![0.0_f32; c * t2 * f2];
-    pointwise(
-        &dw,
-        c,
-        t2 * f2,
-        &weights.pw1_w,
-        &weights.pw1_b,
+    let g2 = geometry(g1.out_h(), g1.out_w());
+    let s2 = depthwise_pointwise(
+        &s1,
+        g2,
+        (&weights.dw1_w, &weights.dw1_b),
+        (&weights.pw1_w, &weights.pw1_b),
         kernels,
-        &mut buf2,
     )?;
-    relu_inplace(&mut buf2);
-
-    let (t3, f3) = (stage_len(t2), stage_len(f2));
-    let mut dw2 = vec![0.0_f32; c * t3 * f3];
-    by_channel(kernels, c, t3 * f3, &mut dw2, |c0, n, out| {
-        depthwise_conv2d(
-            &buf2[c0 * t2 * f2..(c0 + n) * t2 * f2],
-            n,
-            t2,
-            f2,
-            &weights.dw2_w[c0 * patch..(c0 + n) * patch],
-            Some(&weights.dw2_b[c0..c0 + n]),
-            (SUBSAMPLE_KERNEL, SUBSAMPLE_KERNEL),
-            (SUBSAMPLE_STRIDE, SUBSAMPLE_STRIDE),
-            (SUBSAMPLE_PADDING, SUBSAMPLE_PADDING),
-            out,
-        )
-    })?;
-    let mut buf3 = vec![0.0_f32; c * t3 * f3];
-    pointwise(
-        &dw2,
-        c,
-        t3 * f3,
-        &weights.pw2_w,
-        &weights.pw2_b,
+    let g3 = geometry(g2.out_h(), g2.out_w());
+    let s3 = depthwise_pointwise(
+        &s2,
+        g3,
+        (&weights.dw2_w, &weights.dw2_b),
+        (&weights.pw2_w, &weights.pw2_b),
         kernels,
-        &mut buf3,
     )?;
-    relu_inplace(&mut buf3);
 
     // Flatten per timestep, CHANNEL-MAJOR: row t is
     // [c0f0..c0f_{F-1}, c1f0..], matching transpose(1,2).reshape(b, t, -1).
+    let (t3, f3) = (g3.out_h(), g3.out_w());
     let flat = c * f3;
     weights
         .linear_w
         .check_shape("subsample linear weight", d_model, flat)?;
     let mut rows = vec![0.0_f32; t3 * flat];
-    for t in 0..t3 {
-        for ch in 0..c {
-            for f in 0..f3 {
-                rows[t * flat + ch * f3 + f] = buf3[(ch * t3 + t) * f3 + f];
+    for (t, row) in rows.chunks_exact_mut(flat).enumerate() {
+        for f in 0..f3 {
+            let pixel = &s3[(t * f3 + f) * c..][..c];
+            for (ch, v) in pixel.iter().enumerate() {
+                row[ch * f3 + f] = *v;
             }
         }
     }
@@ -209,78 +172,72 @@ pub fn subsample(
     })
 }
 
-/// Values below which a per-channel stage stays serial. Source: chosen, not
+fn geometry(in_h: usize, in_w: usize) -> Conv2dGeometry {
+    Conv2dGeometry {
+        in_h,
+        in_w,
+        kernel: SUBSAMPLE_KERNEL,
+        stride: SUBSAMPLE_STRIDE,
+        pad: SUBSAMPLE_PADDING,
+    }
+}
+
+/// Depthwise stride-2 conv with bias, then a `1x1` conv with bias and ReLU,
+/// over channel-last `x`.
+fn depthwise_pointwise(
+    x: &[f32],
+    g: Conv2dGeometry,
+    (dw_w, dw_b): (&[f32], &[f32]),
+    (pw_w, pw_b): (&[f32], &[f32]),
+    kernels: &dyn KernelBackend,
+) -> Result<Vec<f32>> {
+    let c = SUBSAMPLE_CHANNELS;
+    let pixels = g.out_h() * g.out_w();
+    let mut d = vec![0.0_f32; pixels * c];
+    by_rows(kernels, g, &mut d, |rows, out| {
+        depthwise_conv2d_cl_rows(x, g, c, dw_w, dw_b, rows, out)
+    })?;
+    let mut out = vec![0.0_f32; pixels * c];
+    kernels.linear_out_by_in(&d, pixels, c, pw_w, c, Some(pw_b), &mut out)?;
+    relu_inplace(&mut out);
+    Ok(out)
+}
+
+/// Values below which a convolution stage stays serial. Source: chosen, not
 /// measured as a crossover: 2^16 values of convolution output is tens of
 /// microseconds of scalar work, the same order as one rayon dispatch.
-const PARALLEL_CHANNELS_MIN_VALUES: usize = 1 << 16;
+const PARALLEL_MIN_VALUES: usize = 1 << 16;
 
-/// Run a per-output-channel stage over [channels][plane] output, in channel
-/// chunks on the backend's pool when it has one. `f(first_channel, count, out)`
-/// fills `out` for channels `first_channel..first_channel + count`. Every
-/// output channel of these convolutions depends only on its own weights (and,
-/// for depthwise, its own input channel), so chunking is bit-identical.
-fn by_channel<F>(
+/// Run a convolution stage over its output rows, in row chunks on the
+/// backend's pool when it has one. `f(rows, out)` fills `out` for output rows
+/// `rows`. Every output depends only on its own taps, so chunking is
+/// bit-identical to one serial call. About four chunks per thread, so faster
+/// cores pick up the slack of slower ones.
+fn by_rows<F>(
     kernels: &dyn KernelBackend,
-    channels: usize,
-    plane: usize,
+    geom: Conv2dGeometry,
     out: &mut [f32],
     f: F,
 ) -> Result<()>
 where
-    F: Fn(usize, usize, &mut [f32]) -> Result<()> + Sync,
+    F: Fn(Range<usize>, &mut [f32]) -> Result<()> + Sync,
 {
+    let out_h = geom.out_h();
+    let row_len = out.len() / out_h.max(1);
     match kernels.cpu_thread_pool() {
-        Some(pool) if channels * plane >= PARALLEL_CHANNELS_MIN_VALUES && plane > 0 => {
-            let chunk = channels.div_ceil(pool.current_num_threads().max(1)).max(1);
+        Some(pool) if out.len() >= PARALLEL_MIN_VALUES && out_h > 1 && row_len > 0 => {
+            let chunk = out_h.div_ceil(pool.current_num_threads().max(1) * 4).max(1);
             pool.install(|| {
-                out.par_chunks_mut(chunk * plane)
+                out.par_chunks_mut(chunk * row_len)
                     .enumerate()
-                    .try_for_each(|(i, o)| f(i * chunk, o.len() / plane, o))
+                    .try_for_each(|(i, o)| {
+                        let r0 = i * chunk;
+                        f(r0..r0 + o.len() / row_len, o)
+                    })
             })
         }
-        _ => f(0, channels, out),
+        _ => f(0..out_h, out),
     }
-}
-
-#[inline]
-fn stage_len(n: usize) -> usize {
-    conv_out_len(n, SUBSAMPLE_KERNEL, SUBSAMPLE_STRIDE, SUBSAMPLE_PADDING)
-}
-
-/// A `k=1` convolution is a per-position matmul — routed through
-/// `linear_out_by_in` so it gets the AVX2 / register-blocked path.
-fn pointwise(
-    input: &[f32],
-    channels: usize,
-    positions: usize,
-    weight: &[f32],
-    bias: &[f32],
-    kernels: &dyn KernelBackend,
-    out: &mut [f32],
-) -> Result<()> {
-    // [ch][pos] -> [pos][ch] so each position is a contiguous input row.
-    let mut pos_major = vec![0.0_f32; positions * channels];
-    for ch in 0..channels {
-        for p in 0..positions {
-            pos_major[p * channels + ch] = input[ch * positions + p];
-        }
-    }
-    let mut result = vec![0.0_f32; positions * channels];
-    kernels.linear_out_by_in(
-        &pos_major,
-        positions,
-        channels,
-        weight,
-        channels,
-        Some(bias),
-        &mut result,
-    )?;
-    for ch in 0..channels {
-        for p in 0..positions {
-            out[ch * positions + p] = result[p * channels + ch];
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
