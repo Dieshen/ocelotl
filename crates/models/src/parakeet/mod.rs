@@ -10,6 +10,7 @@ pub mod audio;
 pub mod chunk;
 pub mod decoder;
 pub mod device_encoder;
+pub mod device_subsample;
 pub mod encoder;
 pub mod model;
 pub mod subsample;
