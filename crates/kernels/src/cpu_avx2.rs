@@ -402,6 +402,98 @@ pub(crate) unsafe fn linear_out_by_in_compute_avx2(
 /// from the Intel intrinsics guide. Kept on its own so the inner kernel
 /// reads as a sequence of 16 hsum calls rather than 16 inlined shuffle
 /// chains.
+/// Eight int8 weights widened to f32 lanes.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn widen_i8x8(p: *const u8) -> __m256 {
+    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(p as *const __m128i)))
+}
+
+/// `x[32] · q[32]` as eight partial sums, for one `block_q8_0`'s int8 values.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn block_q8_0_partial(xs: &[__m256; 4], q: *const u8) -> __m256 {
+    let mut s = _mm256_mul_ps(xs[0], widen_i8x8(q));
+    s = _mm256_fmadd_ps(xs[1], widen_i8x8(q.add(8)), s);
+    s = _mm256_fmadd_ps(xs[2], widen_i8x8(q.add(16)), s);
+    _mm256_fmadd_ps(xs[3], widen_i8x8(q.add(24)), s)
+}
+
+/// AVX2 + FMA `linear_out_by_in` over `block_q8_0` weights (see `q8_0.rs`).
+///
+/// Four output rows at a time so each 32-value block of `x` is loaded once and
+/// reused across them; the leftover `out_features % 4` rows go one at a time,
+/// in the same positions a column split puts them, so threaded output is
+/// bit-identical to serial.
+///
+/// # Safety
+///
+/// - The host CPU must support AVX2 and FMA.
+/// - The caller has validated the shapes with `q8_0::validate_linear_q8_0`:
+///   `x.len() == rows * in_features`, `in_features % 32 == 0`,
+///   `data.len() == out_features * in_features / 32 * 34`, `bias` (if any) has
+///   `out_features` values, `out.len() == rows * out_features`.
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+pub(crate) unsafe fn linear_q8_0_compute_avx2(
+    x: &[f32],
+    rows: usize,
+    in_features: usize,
+    data: &[u8],
+    out_features: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    use crate::q8_0::{Q8_0_BLOCK_BYTES, QK8_0, block_scale};
+    let blocks = in_features / QK8_0;
+    let row_bytes = blocks * Q8_0_BLOCK_BYTES;
+    let d_ptr = data.as_ptr();
+    for r in 0..rows {
+        let x_ptr = x.as_ptr().add(r * in_features);
+        let load_x = |b: usize| -> [__m256; 4] {
+            let p = x_ptr.add(b * QK8_0);
+            [
+                _mm256_loadu_ps(p),
+                _mm256_loadu_ps(p.add(8)),
+                _mm256_loadu_ps(p.add(16)),
+                _mm256_loadu_ps(p.add(24)),
+            ]
+        };
+        let mut o = 0;
+        while o + 4 <= out_features {
+            let mut acc = [_mm256_setzero_ps(); 4];
+            for b in 0..blocks {
+                let xs = load_x(b);
+                for (t, a) in acc.iter_mut().enumerate() {
+                    let block = &data[(o + t) * row_bytes + b * Q8_0_BLOCK_BYTES..];
+                    let partial = block_q8_0_partial(
+                        &xs,
+                        d_ptr.add((o + t) * row_bytes + b * Q8_0_BLOCK_BYTES + 2),
+                    );
+                    *a = _mm256_fmadd_ps(partial, _mm256_set1_ps(block_scale(block)), *a);
+                }
+            }
+            for (t, a) in acc.iter().enumerate() {
+                out[r * out_features + o + t] = hsum_ps_avx(*a) + bias.map_or(0.0, |bv| bv[o + t]);
+            }
+            o += 4;
+        }
+        while o < out_features {
+            let mut a = _mm256_setzero_ps();
+            for b in 0..blocks {
+                let xs = load_x(b);
+                let block = &data[o * row_bytes + b * Q8_0_BLOCK_BYTES..];
+                let partial =
+                    block_q8_0_partial(&xs, d_ptr.add(o * row_bytes + b * Q8_0_BLOCK_BYTES + 2));
+                a = _mm256_fmadd_ps(partial, _mm256_set1_ps(block_scale(block)), a);
+            }
+            out[r * out_features + o] = hsum_ps_avx(a) + bias.map_or(0.0, |bv| bv[o]);
+            o += 1;
+        }
+    }
+}
 #[target_feature(enable = "avx2")]
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn hsum_ps_avx(v: __m256) -> f32 {

@@ -53,6 +53,8 @@ pub use cubecl_backend::{
 pub use cubecl_backend::{CubeClKernelBackend, linear_out_by_in_cubecl, rope_apply_inplace_cubecl};
 pub mod k_quant;
 pub use k_quant::{GgmlKQuantKind, GgmlKQuantMatrixRef, linear_q8_k_k_quant};
+pub mod q8_0;
+pub use q8_0::{Q8_0_BLOCK_BYTES, Q8_0MatrixRef, QK8_0, linear_q8_0};
 pub mod layout;
 pub mod mlp;
 pub mod rmsnorm;
@@ -125,6 +127,19 @@ pub trait KernelBackend: Debug + Send + Sync {
         bias: Option<&[f32]>,
         out: &mut [f32],
     ) -> Result<()>;
+
+    /// `linear_out_by_in` with `block_q8_0` weights and f32 activations.
+    /// The default is the single-threaded scalar reference (`q8_0.rs`).
+    fn linear_q8_0(
+        &self,
+        x: &[f32],
+        rows: usize,
+        matrix: Q8_0MatrixRef<'_>,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+    ) -> Result<()> {
+        q8_0::linear_q8_0(x, rows, matrix, bias, out)
+    }
 
     fn linear_q8_k_k_quant(
         &self,
@@ -2695,40 +2710,27 @@ fn linear_column_block(out_features: usize, threads: usize) -> usize {
     (target.div_ceil(TILE) * TILE).max(TILE)
 }
 
-/// Column-split parallel `linear_out_by_in` (see [`LinearSplit::Columns`]).
+/// Run `compute(col_start, cols, out_block)` over output-column blocks on the
+/// pool (see [`LinearSplit::Columns`]); `out_block` is a `[rows, cols]` scratch.
 ///
-/// Each task computes its `[rows, block]` slice into a scratch buffer with the
-/// serial compute body, then copies it into the row slices of `out` it owns.
-/// Those slices are carved out of `out` up front with `split_at_mut`, so the
-/// tasks write disjoint memory without `unsafe`. Each output cell keeps the
-/// serial K-loop accumulation order, so the result is bit-identical to serial.
-#[allow(clippy::too_many_arguments)]
-fn linear_out_by_in_column_parallel(
+/// The scratch is copied into row slices of `out` that are carved out up front
+/// with `split_at_mut`, so the tasks write disjoint memory without `unsafe`.
+/// Blocks start at tile-aligned columns, so each output cell is computed by the
+/// same code path as in a serial call: the result is bit-identical to serial.
+fn split_columns<F>(
     pool: &rayon::ThreadPool,
-    mode: CpuKernelMode,
-    x: &[f32],
     rows: usize,
-    in_features: usize,
-    weight_out_by_in: &[f32],
     out_features: usize,
-    bias: Option<&[f32]>,
     out: &mut [f32],
-) -> Result<()> {
+    compute: F,
+) where
+    F: Fn(usize, usize, &mut [f32]) + Sync,
+{
     use rayon::prelude::*;
 
-    validate_linear_out_by_in(
-        x,
-        rows,
-        in_features,
-        weight_out_by_in,
-        out_features,
-        bias,
-        out,
-    )?;
     if rows == 0 || out_features == 0 {
-        return Ok(());
+        return;
     }
-
     let block = linear_column_block(out_features, pool.current_num_threads());
     let blocks = out_features.div_ceil(block);
     let mut owned: Vec<Vec<&mut [f32]>> = (0..blocks).map(|_| Vec::with_capacity(rows)).collect();
@@ -2741,7 +2743,6 @@ fn linear_out_by_in_column_parallel(
             rest = tail;
         }
     }
-
     pool.install(|| {
         owned
             .into_par_iter()
@@ -2749,34 +2750,88 @@ fn linear_out_by_in_column_parallel(
             .for_each(|(index, row_slices)| {
                 let col_start = index * block;
                 let cols = block.min(out_features - col_start);
-                let weight =
-                    &weight_out_by_in[col_start * in_features..(col_start + cols) * in_features];
-                let bias_cols = bias.map(|b| &b[col_start..col_start + cols]);
                 let mut scratch = vec![0.0_f32; rows * cols];
-                linear_out_by_in_chunk(
-                    mode,
-                    x,
-                    rows,
-                    in_features,
-                    weight,
-                    cols,
-                    bias_cols,
-                    &mut scratch,
-                );
+                compute(col_start, cols, &mut scratch);
                 for (dst, src) in row_slices.into_iter().zip(scratch.chunks_exact(cols)) {
                     dst.copy_from_slice(src);
                 }
             });
     });
+}
 
+/// Run `compute(row_start, rows, out_rows)` over row blocks on the pool (see
+/// [`LinearSplit::Rows`]). Each block writes a disjoint slice of `out` and reads
+/// a disjoint slice of the input, so the result is bit-identical to serial.
+fn split_rows<F>(
+    pool: &rayon::ThreadPool,
+    rows: usize,
+    out_features: usize,
+    out: &mut [f32],
+    compute: F,
+) where
+    F: Fn(usize, usize, &mut [f32]) + Sync,
+{
+    use rayon::prelude::*;
+
+    if rows == 0 || out_features == 0 {
+        return;
+    }
+    let threads = pool.current_num_threads().max(1);
+    // Align blocks to 4 rows so each block's tile loop hits its tiled fast
+    // path before falling back to the 1-row tail.
+    let tile = 4usize;
+    let rows_per_chunk = rows.div_ceil(tile).div_ceil(threads).max(1) * tile;
+    pool.install(|| {
+        out.par_chunks_mut(rows_per_chunk * out_features)
+            .enumerate()
+            .for_each(|(idx, out_chunk)| {
+                compute(
+                    idx * rows_per_chunk,
+                    out_chunk.len() / out_features,
+                    out_chunk,
+                );
+            });
+    });
+}
+
+/// Column-split parallel f32 `linear_out_by_in`.
+#[allow(clippy::too_many_arguments)]
+fn linear_out_by_in_column_parallel(
+    pool: &rayon::ThreadPool,
+    mode: CpuKernelMode,
+    x: &[f32],
+    rows: usize,
+    in_features: usize,
+    weight_out_by_in: &[f32],
+    out_features: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) -> Result<()> {
+    validate_linear_out_by_in(
+        x,
+        rows,
+        in_features,
+        weight_out_by_in,
+        out_features,
+        bias,
+        out,
+    )?;
+    split_columns(pool, rows, out_features, out, |c0, cols, block| {
+        linear_out_by_in_chunk(
+            mode,
+            x,
+            rows,
+            in_features,
+            &weight_out_by_in[c0 * in_features..(c0 + cols) * in_features],
+            cols,
+            bias.map(|b| &b[c0..c0 + cols]),
+            block,
+        );
+    });
     Ok(())
 }
 
-/// Row-split parallel `linear_out_by_in` (see [`LinearSplit::Rows`]).
-/// Partitions the row range across the rayon pool, validates once, and runs
-/// the serial compute body on each chunk. Each chunk writes a disjoint slice
-/// of `out` and reads a disjoint slice of `x`, so the result is bit-identical
-/// to the serial path (no cross-thread accumulation reorder).
+/// Row-split parallel f32 `linear_out_by_in`.
 #[allow(clippy::too_many_arguments)]
 fn linear_out_by_in_parallel(
     pool: &rayon::ThreadPool,
@@ -2789,8 +2844,6 @@ fn linear_out_by_in_parallel(
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) -> Result<()> {
-    use rayon::prelude::*;
-
     validate_linear_out_by_in(
         x,
         rows,
@@ -2800,38 +2853,161 @@ fn linear_out_by_in_parallel(
         bias,
         out,
     )?;
+    split_rows(pool, rows, out_features, out, |r0, n, block| {
+        linear_out_by_in_chunk(
+            mode,
+            &x[r0 * in_features..(r0 + n) * in_features],
+            n,
+            in_features,
+            weight_out_by_in,
+            out_features,
+            bias,
+            block,
+        );
+    });
+    Ok(())
+}
 
-    let threads = pool.current_num_threads().max(1);
-    // Align chunk size to a 4-row boundary so each chunk's tile loop hits its
-    // tiled fast path before falling back to the 1-row tail. The last chunk may
-    // be shorter; the compute helpers accept any row count.
-    let tile = 4usize;
-    let tiles_total = rows.div_ceil(tile);
-    let tiles_per_chunk = tiles_total.div_ceil(threads).max(1);
-    let rows_per_chunk = tiles_per_chunk * tile;
-    let chunk_out_len = rows_per_chunk * out_features;
+/// How a Q8_0 linear computes its blocks; decided once per call from the total
+/// row count, so a row split never mixes the two and threaded output stays
+/// bit-identical to serial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Q8_0Path {
+    /// Widen int8 weights in registers per row: right for a GEMV, where each
+    /// weight is used once and bytes are the cost.
+    Direct,
+    /// Dequantize the block's weights once into an f32 scratch (sized to stay
+    /// in L2 per column block), then run the f32 kernel over every row: right
+    /// for a GEMM, where each weight is reused by every row.
+    Dequantize,
+}
 
-    pool.install(|| {
-        out.par_chunks_mut(chunk_out_len)
-            .enumerate()
-            .for_each(|(idx, out_chunk)| {
-                let row_start = idx * rows_per_chunk;
-                let chunk_rows = out_chunk.len() / out_features;
-                let x_start = row_start * in_features;
-                let x_chunk = &x[x_start..x_start + chunk_rows * in_features];
-                linear_out_by_in_chunk(
-                    mode,
-                    x_chunk,
-                    chunk_rows,
-                    in_features,
-                    weight_out_by_in,
-                    out_features,
+/// Rows from which a Q8_0 linear dequantizes per block instead of widening per
+/// row. Measured, `crates/kernels/tests/q8_0_bench.rs::q8_0_rows_crossover`,
+/// 1024->4096 on 8 threads of an i9-14900KF (2026-12-13): the two paths tie at
+/// 8 rows (332 vs 369 us); below it direct wins (4 rows: 168 vs 515 us), above
+/// it dequantize wins (16 rows: 436 vs 653 us; 188 rows: 2.1 vs 8.4 ms).
+const Q8_0_DEQUANTIZE_MIN_ROWS: usize = 8;
+
+/// Outputs dequantized per step of the dequantize path; a multiple of the 4-wide
+/// output tile, small enough that the f32 weights stay in L2.
+const Q8_0_SUB_BLOCK: usize = 32;
+
+/// One contiguous `[rows, matrix.output_features]` block of a Q8_0 linear on
+/// the calling thread, in the backend's mode. The Q8_0 counterpart of
+/// [`linear_out_by_in_chunk`].
+fn linear_q8_0_chunk(
+    mode: CpuKernelMode,
+    path: Q8_0Path,
+    x: &[f32],
+    rows: usize,
+    matrix: q8_0::Q8_0MatrixRef<'_>,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    if path == Q8_0Path::Dequantize {
+        // Dequantize Q8_0_SUB_BLOCK outputs at a time into one reused scratch
+        // (128 KB at in = 1024, cache-resident) and run the f32 kernel on it.
+        // Sub-blocks start at multiples of 4, so every cell takes the same f32
+        // code path as one call on the whole dequantized matrix: bit-identical.
+        let (inp, outp) = (matrix.input_features, matrix.output_features);
+        let mut weight = vec![0.0_f32; Q8_0_SUB_BLOCK.min(outp) * inp];
+        let mut block_out = vec![0.0_f32; rows * Q8_0_SUB_BLOCK.min(outp)];
+        let mut start = 0;
+        while start < outp {
+            let cols = Q8_0_SUB_BLOCK.min(outp - start);
+            let w = &mut weight[..cols * inp];
+            q8_0::dequantize_into(matrix.rows(start, cols), w);
+            let o = &mut block_out[..rows * cols];
+            linear_out_by_in_chunk(
+                mode,
+                x,
+                rows,
+                inp,
+                w,
+                cols,
+                bias.map(|b| &b[start..start + cols]),
+                o,
+            );
+            for (dst, src) in out.chunks_exact_mut(outp).zip(o.chunks_exact(cols)) {
+                dst[start..start + cols].copy_from_slice(src);
+            }
+            start += cols;
+        }
+        return;
+    }
+    match mode {
+        CpuKernelMode::Scalar | CpuKernelMode::Optimized => {
+            q8_0::linear_q8_0_compute(x, rows, matrix, bias, out)
+        }
+        CpuKernelMode::Avx2 => {
+            // SAFETY: the backend validated AVX2 + FMA at construction, and
+            // `linear_q8_0_backend` validated the full shape; the row and
+            // column slices passed here preserve it.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                cpu_avx2::linear_q8_0_compute_avx2(
+                    x,
+                    rows,
+                    matrix.input_features,
+                    matrix.data,
+                    matrix.output_features,
                     bias,
-                    out_chunk,
+                    out,
+                );
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            unreachable!("Avx2 mode rejected at construction on non-x86_64");
+        }
+    }
+}
+/// `linear_q8_0` for a CPU backend: validate, then the same split rule and the
+/// same parallel scheme as the f32 linear.
+fn linear_q8_0_backend(
+    pool: Option<&rayon::ThreadPool>,
+    mode: CpuKernelMode,
+    x: &[f32],
+    rows: usize,
+    matrix: q8_0::Q8_0MatrixRef<'_>,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) -> Result<()> {
+    q8_0::validate_linear_q8_0(x, rows, matrix, bias, out)?;
+    let (inp, outp) = (matrix.input_features, matrix.output_features);
+    let path = if rows >= Q8_0_DEQUANTIZE_MIN_ROWS {
+        Q8_0Path::Dequantize
+    } else {
+        Q8_0Path::Direct
+    };
+    match (pool, linear_split(rows, inp, outp)) {
+        (Some(pool), LinearSplit::Columns) => {
+            split_columns(pool, rows, outp, out, |c0, cols, block| {
+                linear_q8_0_chunk(
+                    mode,
+                    path,
+                    x,
+                    rows,
+                    matrix.rows(c0, cols),
+                    bias.map(|b| &b[c0..c0 + cols]),
+                    block,
                 );
             });
-    });
-
+        }
+        (Some(pool), LinearSplit::Rows) => {
+            split_rows(pool, rows, outp, out, |r0, n, block| {
+                linear_q8_0_chunk(
+                    mode,
+                    path,
+                    &x[r0 * inp..(r0 + n) * inp],
+                    n,
+                    matrix,
+                    bias,
+                    block,
+                );
+            });
+        }
+        _ => linear_q8_0_chunk(mode, path, x, rows, matrix, bias, out),
+    }
     Ok(())
 }
 /// Validate that the host CPU supports the requested mode. AVX2 needs both
