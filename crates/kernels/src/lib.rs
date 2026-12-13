@@ -654,7 +654,7 @@ pub trait KernelBackend: Debug + Send + Sync {
     fn gelu_inplace_d(&self, x: &DeviceTensor) -> Result<()> {
         let mut host = x.to_host_owned()?;
         for v in host.iter_mut() {
-            *v = gelu_whisper_scalar(*v);
+            *v = gelu_scalar(*v);
         }
         x.write_from_host_slice(&host)
     }
@@ -1060,12 +1060,12 @@ pub trait KernelBackend: Debug + Send + Sync {
 /// kernels-crate `gelu_inplace_d` CPU path is a parity oracle for any
 /// GPU implementation.
 #[inline]
-pub(crate) fn gelu_whisper_scalar(x: f32) -> f32 {
-    0.5 * x * (1.0 + erf_whisper_scalar(x / std::f32::consts::SQRT_2))
+pub(crate) fn gelu_scalar(x: f32) -> f32 {
+    0.5 * x * (1.0 + erf_scalar(x / std::f32::consts::SQRT_2))
 }
 
 #[inline]
-pub(crate) fn erf_whisper_scalar(x: f32) -> f32 {
+pub(crate) fn erf_scalar(x: f32) -> f32 {
     let sign = if x.is_sign_negative() { -1.0 } else { 1.0 };
     let x = x.abs();
     let t = 1.0 / (1.0 + 0.327_591_1 * x);

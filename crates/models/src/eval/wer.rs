@@ -1,4 +1,5 @@
-//! Transcript-only word error rate scoring for Whisper ASR harnesses.
+//! Transcript-only word error rate scoring for ASR harnesses, whichever model
+//! produced the transcript.
 
 use ocelotl_core::{InvalidRequestError, OcelotlError, Result};
 
