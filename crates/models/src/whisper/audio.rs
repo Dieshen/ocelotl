@@ -1,8 +1,10 @@
 //! Whisper audio preprocessing boundary.
 
-use std::{f32::consts::PI, sync::OnceLock};
+use std::sync::OnceLock;
 
-use crate::audio::{HannKind, hann_window, reflect_pad_centered, slaney_mel_filterbank};
+use crate::audio::{
+    HannKind, RealFftPlan, hann_window, reflect_pad_centered, slaney_mel_filterbank,
+};
 
 use ocelotl_core::{
     InvalidRequestError, OcelotlError, RequestLimits, Result, RuntimeError, UnsupportedError,
@@ -15,12 +17,11 @@ pub const WHISPER_MEL_BINS: usize = 80;
 
 const WHISPER_POWER_FLOOR: f32 = 1e-10;
 
-static FOURIER_BASIS: OnceLock<Vec<FourierBin>> = OnceLock::new();
+static FFT: OnceLock<RealFftPlan> = OnceLock::new();
 
-#[derive(Debug)]
-struct FourierBin {
-    cos: [f32; WHISPER_FFT_SIZE],
-    sin: [f32; WHISPER_FFT_SIZE],
+/// The 400-point transform (mixed radix: 400 = 2^4 * 5^2).
+fn fft() -> &'static RealFftPlan {
+    FFT.get_or_init(|| RealFftPlan::new(WHISPER_FFT_SIZE))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,47 +163,28 @@ fn stft_frame_count(samples: usize) -> usize {
     (samples - WHISPER_FFT_SIZE) / WHISPER_HOP_LENGTH + 1
 }
 
+/// Power spectrum of one 400-sample frame: the windowed samples are formed
+/// in f32 as before (`sample * window`), then transformed by the shared f64
+/// FFT, and each bin's power rounded to f32.
+///
+/// This replaced a direct DFT with an f32 basis whose phase `k * n` was not
+/// reduced before `cos`/`sin` in f32, which loses precision at the high bins.
 fn power_spectrum(
     audio: &[f32],
     frame_start: usize,
     window: &[f32],
 ) -> [f32; WHISPER_FFT_SIZE / 2 + 1] {
+    let frame: Vec<f64> = window
+        .iter()
+        .enumerate()
+        .map(|(n, &w)| (audio.get(frame_start + n).copied().unwrap_or(0.0) * w) as f64)
+        .collect();
+    let (re, im) = fft().transform(&frame);
     let mut power = [0.0; WHISPER_FFT_SIZE / 2 + 1];
-    let basis = fourier_basis();
-
-    for (freq_bin, bin_power) in power.iter_mut().enumerate() {
-        let mut real = 0.0_f32;
-        let mut imag = 0.0_f32;
-        let fourier = &basis[freq_bin];
-
-        for (n, &window_value) in window.iter().enumerate() {
-            let sample = audio.get(frame_start + n).copied().unwrap_or(0.0) * window_value;
-            real += sample * fourier.cos[n];
-            imag += sample * fourier.sin[n];
-        }
-
-        *bin_power = real.mul_add(real, imag * imag);
+    for (k, p) in power.iter_mut().enumerate() {
+        *p = (re[k] * re[k] + im[k] * im[k]) as f32;
     }
-
     power
-}
-
-fn fourier_basis() -> &'static [FourierBin] {
-    FOURIER_BASIS.get_or_init(|| {
-        (0..=WHISPER_FFT_SIZE / 2)
-            .map(|freq_bin| {
-                let mut cos = [0.0_f32; WHISPER_FFT_SIZE];
-                let mut sin = [0.0_f32; WHISPER_FFT_SIZE];
-                for n in 0..WHISPER_FFT_SIZE {
-                    let angle =
-                        -2.0 * PI * (freq_bin as f32) * (n as f32) / (WHISPER_FFT_SIZE as f32);
-                    cos[n] = angle.cos();
-                    sin[n] = angle.sin();
-                }
-                FourierBin { cos, sin }
-            })
-            .collect()
-    })
 }
 
 fn apply_whisper_log_mel_postprocess(values: &mut [f32]) {
@@ -307,17 +289,6 @@ mod tests {
             0.50140697,
         ];
         assert_close(&spectrogram.values[..expected.len()], &expected, 1e-5);
-    }
-
-    #[test]
-    fn fourier_basis_matches_direct_trig_formula() {
-        for (freq_bin, n) in [(0, 0), (1, 7), (37, 113), (WHISPER_FFT_SIZE / 2, 399)] {
-            let angle = -2.0 * PI * (freq_bin as f32) * (n as f32) / (WHISPER_FFT_SIZE as f32);
-            let fourier = &fourier_basis()[freq_bin];
-
-            assert_eq!(fourier.cos[n], angle.cos());
-            assert_eq!(fourier.sin[n], angle.sin());
-        }
     }
 
     #[test]
