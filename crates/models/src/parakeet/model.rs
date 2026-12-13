@@ -27,8 +27,11 @@
 use std::path::Path;
 
 use ocelotl_core::{OcelotlError, Result, RuntimeError};
-use ocelotl_kernels::KernelBackend;
-use ocelotl_loader::load_safetensors_tensors_f32;
+use ocelotl_kernels::{KernelBackend, LinearWeight};
+use ocelotl_loader::{
+    GgmlTensorType, inspect_gguf, load_gguf_k_quant_tensors_bytes,
+    load_gguf_tensors_dequantized_f32, load_safetensors_tensors_f32,
+};
 
 use super::audio::{PARAKEET_SAMPLE_RATE_HZ, ParakeetFeatures, parakeet_log_mel_on};
 use super::chunk::plan_chunks;
@@ -171,37 +174,37 @@ impl ParakeetWeights {
             dw2_b: n(),
             pw2_w: n(),
             pw2_b: n(),
-            linear_w: n(),
+            linear_w: n().into(),
             linear_b: n(),
         };
         let blocks = (0..NUM_BLOCKS)
             .map(|_| BlockWeights {
                 norm_ff1_w: n(),
                 norm_ff1_b: n(),
-                ff1_l1: n(),
-                ff1_l2: n(),
+                ff1_l1: n().into(),
+                ff1_l2: n().into(),
                 norm_attn_w: n(),
                 norm_attn_b: n(),
-                q_proj: n(),
-                k_proj: n(),
-                v_proj: n(),
-                o_proj: n(),
-                pos_proj: n(),
+                q_proj: n().into(),
+                k_proj: n().into(),
+                v_proj: n().into(),
+                o_proj: n().into(),
+                pos_proj: n().into(),
                 bias_u: n(),
                 bias_v: n(),
                 norm_conv_w: n(),
                 norm_conv_b: n(),
-                pw1: n(),
+                pw1: n().into(),
                 dw: n(),
                 bn_mean: n(),
                 bn_var: n(),
                 bn_w: n(),
                 bn_b: n(),
-                pw2: n(),
+                pw2: n().into(),
                 norm_ff2_w: n(),
                 norm_ff2_b: n(),
-                ff2_l1: n(),
-                ff2_l2: n(),
+                ff2_l1: n().into(),
+                ff2_l2: n().into(),
                 norm_out_w: n(),
                 norm_out_b: n(),
             })
@@ -209,18 +212,18 @@ impl ParakeetWeights {
         let embedding = n();
         let layers = (0..PRED_LAYERS)
             .map(|_| LstmLayerWeights {
-                weight_ih: n(),
-                weight_hh: n(),
+                weight_ih: n().into(),
+                weight_hh: n().into(),
                 bias_ih: n(),
                 bias_hh: n(),
             })
             .collect();
         let joint = JointWeights {
-            enc_proj_w: n(),
+            enc_proj_w: n().into(),
             enc_proj_b: n(),
-            pred_proj_w: n(),
+            pred_proj_w: n().into(),
             pred_proj_b: n(),
-            head_w: n(),
+            head_w: n().into(),
             head_b: n(),
         };
         Ok(Self {
@@ -232,6 +235,237 @@ impl ParakeetWeights {
     }
 }
 
+/// NeMo tensor names in a Parakeet GGUF (`general.architecture = asr`), in the
+/// same order as [`SUBSAMPLE_TENSORS`], so both loaders fill the struct alike.
+const GGUF_SUBSAMPLE_TENSORS: [&str; 12] = [
+    "encoder.pre_encode.conv.0.weight",
+    "encoder.pre_encode.conv.0.bias",
+    "encoder.pre_encode.conv.2.weight",
+    "encoder.pre_encode.conv.2.bias",
+    "encoder.pre_encode.conv.3.weight",
+    "encoder.pre_encode.conv.3.bias",
+    "encoder.pre_encode.conv.5.weight",
+    "encoder.pre_encode.conv.5.bias",
+    "encoder.pre_encode.conv.6.weight",
+    "encoder.pre_encode.conv.6.bias",
+    "encoder.pre_encode.out.weight",
+    "encoder.pre_encode.out.bias",
+];
+
+/// GGUF names for one Conformer block, in [`BLOCK_TENSORS`] order.
+const GGUF_BLOCK_TENSORS: [&str; 28] = [
+    "norm_feed_forward1.weight",
+    "norm_feed_forward1.bias",
+    "feed_forward1.linear1.weight",
+    "feed_forward1.linear2.weight",
+    "norm_self_att.weight",
+    "norm_self_att.bias",
+    "self_attn.linear_q.weight",
+    "self_attn.linear_k.weight",
+    "self_attn.linear_v.weight",
+    "self_attn.linear_out.weight",
+    "self_attn.linear_pos.weight",
+    "self_attn.pos_bias_u",
+    "self_attn.pos_bias_v",
+    "norm_conv.weight",
+    "norm_conv.bias",
+    "conv.pointwise_conv1.weight",
+    "conv.depthwise_conv.weight",
+    "conv.batch_norm.running_mean",
+    "conv.batch_norm.running_var",
+    "conv.batch_norm.weight",
+    "conv.batch_norm.bias",
+    "conv.pointwise_conv2.weight",
+    "norm_feed_forward2.weight",
+    "norm_feed_forward2.bias",
+    "feed_forward2.linear1.weight",
+    "feed_forward2.linear2.weight",
+    "norm_out.weight",
+    "norm_out.bias",
+];
+
+/// GGUF names for the joint, in [`JOINT_TENSORS`] order.
+const GGUF_JOINT_TENSORS: [&str; 6] = [
+    "joint.enc.weight",
+    "joint.enc.bias",
+    "joint.pred.weight",
+    "joint.pred.bias",
+    "joint.joint_net.2.weight",
+    "joint.joint_net.2.bias",
+];
+
+/// Tensors read from a GGUF, keyed by name: Q8_0 linears stay as raw blocks,
+/// everything else (F16, F32) is f32.
+struct GgufTensors {
+    dense: std::collections::HashMap<String, Vec<f32>>,
+    q8_0: std::collections::HashMap<String, Vec<u8>>,
+}
+
+impl GgufTensors {
+    fn read(path: &Path, names: &[String]) -> Result<Self> {
+        let manifest = inspect_gguf(path)?;
+        let (mut raw, mut dense) = (Vec::new(), Vec::new());
+        for name in names {
+            let entry = manifest
+                .tensors
+                .iter()
+                .find(|t| &t.name == name)
+                .ok_or_else(|| rt(format!("Parakeet GGUF has no tensor `{name}`")))?;
+            if entry.tensor_type == GgmlTensorType::Q8_0 {
+                raw.push(name.clone());
+            } else {
+                dense.push(name.clone());
+            }
+        }
+        Ok(Self {
+            dense: load_gguf_tensors_dequantized_f32(path, &dense)?
+                .into_iter()
+                .map(|t| (t.name, t.values))
+                .collect(),
+            q8_0: load_gguf_k_quant_tensors_bytes(path, &raw)?
+                .into_iter()
+                .map(|t| (t.name, t.data))
+                .collect(),
+        })
+    }
+
+    /// A dense tensor as f32. A Q8_0 tensor here is an error: only linears
+    /// are kept quantized, so a quantized norm or bias means a mapping bug.
+    fn f32(&mut self, name: &str) -> Result<Vec<f32>> {
+        self.dense.remove(name).ok_or_else(|| {
+            rt(format!(
+                "Parakeet GGUF tensor `{name}` is not a dense f32/f16 tensor"
+            ))
+        })
+    }
+
+    /// A linear weight, kept in the storage the file has.
+    fn linear(&mut self, name: &str) -> Result<LinearWeight> {
+        if let Some(raw) = self.q8_0.remove(name) {
+            return Ok(LinearWeight::Q8_0(raw));
+        }
+        self.f32(name).map(LinearWeight::F32)
+    }
+
+    /// Every tensor must be consumed exactly once: a leftover means the
+    /// mapping skipped something.
+    fn finish(self) -> Result<()> {
+        let left: Vec<_> = self.dense.keys().chain(self.q8_0.keys()).collect();
+        if left.is_empty() {
+            Ok(())
+        } else {
+            Err(rt(format!(
+                "Parakeet GGUF tensors read but not used: {left:?}"
+            )))
+        }
+    }
+}
+
+impl ParakeetWeights {
+    /// Load a NeMo Parakeet TDT GGUF (`general.architecture = asr`), keeping
+    /// Q8_0 linears quantized in memory. Norms, biases, convolutions and the
+    /// embedding are loaded as f32. Every tensor is consumed exactly once.
+    pub fn from_gguf(path: &Path) -> Result<Self> {
+        let block = |i: usize, s: &str| format!("encoder.layers.{i}.{s}");
+        let lstm = |l: usize, s: &str| format!("decoder.prediction.dec_rnn.lstm.{s}_l{l}");
+        let mut names: Vec<String> = GGUF_SUBSAMPLE_TENSORS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for i in 0..NUM_BLOCKS {
+            names.extend(GGUF_BLOCK_TENSORS.iter().map(|s| block(i, s)));
+        }
+        names.push("decoder.prediction.embed.weight".to_string());
+        for l in 0..PRED_LAYERS {
+            for (kind, part) in [
+                ("ih", "weight"),
+                ("hh", "weight"),
+                ("ih", "bias"),
+                ("hh", "bias"),
+            ] {
+                names.push(format!("{}.{part}", lstm(l, kind)));
+            }
+        }
+        names.extend(GGUF_JOINT_TENSORS.iter().map(|s| s.to_string()));
+        let mut t = GgufTensors::read(path, &names)?;
+
+        let g = GGUF_SUBSAMPLE_TENSORS;
+        let subsample = SubsampleWeights {
+            conv0_w: t.f32(g[0])?,
+            conv0_b: t.f32(g[1])?,
+            dw1_w: t.f32(g[2])?,
+            dw1_b: t.f32(g[3])?,
+            pw1_w: t.f32(g[4])?,
+            pw1_b: t.f32(g[5])?,
+            dw2_w: t.f32(g[6])?,
+            dw2_b: t.f32(g[7])?,
+            pw2_w: t.f32(g[8])?,
+            pw2_b: t.f32(g[9])?,
+            linear_w: t.linear(g[10])?,
+            linear_b: t.f32(g[11])?,
+        };
+        let mut blocks = Vec::with_capacity(NUM_BLOCKS);
+        for i in 0..NUM_BLOCKS {
+            let b = |k: usize| block(i, GGUF_BLOCK_TENSORS[k]);
+            blocks.push(BlockWeights {
+                norm_ff1_w: t.f32(&b(0))?,
+                norm_ff1_b: t.f32(&b(1))?,
+                ff1_l1: t.linear(&b(2))?,
+                ff1_l2: t.linear(&b(3))?,
+                norm_attn_w: t.f32(&b(4))?,
+                norm_attn_b: t.f32(&b(5))?,
+                q_proj: t.linear(&b(6))?,
+                k_proj: t.linear(&b(7))?,
+                v_proj: t.linear(&b(8))?,
+                o_proj: t.linear(&b(9))?,
+                pos_proj: t.linear(&b(10))?,
+                bias_u: t.f32(&b(11))?,
+                bias_v: t.f32(&b(12))?,
+                norm_conv_w: t.f32(&b(13))?,
+                norm_conv_b: t.f32(&b(14))?,
+                pw1: t.linear(&b(15))?,
+                dw: t.f32(&b(16))?,
+                bn_mean: t.f32(&b(17))?,
+                bn_var: t.f32(&b(18))?,
+                bn_w: t.f32(&b(19))?,
+                bn_b: t.f32(&b(20))?,
+                pw2: t.linear(&b(21))?,
+                norm_ff2_w: t.f32(&b(22))?,
+                norm_ff2_b: t.f32(&b(23))?,
+                ff2_l1: t.linear(&b(24))?,
+                ff2_l2: t.linear(&b(25))?,
+                norm_out_w: t.f32(&b(26))?,
+                norm_out_b: t.f32(&b(27))?,
+            });
+        }
+        let embedding = t.f32("decoder.prediction.embed.weight")?;
+        let mut layers = Vec::with_capacity(PRED_LAYERS);
+        for l in 0..PRED_LAYERS {
+            layers.push(LstmLayerWeights {
+                weight_ih: t.linear(&format!("{}.weight", lstm(l, "ih")))?,
+                weight_hh: t.linear(&format!("{}.weight", lstm(l, "hh")))?,
+                bias_ih: t.f32(&format!("{}.bias", lstm(l, "ih")))?,
+                bias_hh: t.f32(&format!("{}.bias", lstm(l, "hh")))?,
+            });
+        }
+        let j = GGUF_JOINT_TENSORS;
+        let joint = JointWeights {
+            enc_proj_w: t.linear(j[0])?,
+            enc_proj_b: t.f32(j[1])?,
+            pred_proj_w: t.linear(j[2])?,
+            pred_proj_b: t.f32(j[3])?,
+            head_w: t.linear(j[4])?,
+            head_b: t.f32(j[5])?,
+        };
+        t.finish()?;
+        Ok(Self {
+            subsample,
+            blocks,
+            prednet: PredNetWeights { embedding, layers },
+            joint,
+        })
+    }
+}
 /// A loaded Parakeet TDT model.
 #[derive(Debug, Clone)]
 pub struct ParakeetModel {
@@ -251,6 +485,12 @@ impl ParakeetModel {
 
     pub fn from_safetensors(path: &Path) -> Result<Self> {
         Ok(Self::new(ParakeetWeights::from_safetensors(path)?))
+    }
+
+    /// Load a NeMo Parakeet TDT GGUF, Q8_0 linears kept quantized; see
+    /// [`ParakeetWeights::from_gguf`].
+    pub fn from_gguf(path: &Path) -> Result<Self> {
+        Ok(Self::new(ParakeetWeights::from_gguf(path)?))
     }
 
     pub fn weights(&self) -> &ParakeetWeights {

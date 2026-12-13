@@ -20,7 +20,7 @@ use ocelotl_kernels::activation::{add_scaled_inplace, glu_halves};
 use ocelotl_kernels::conv::{batch_norm_inference, depthwise_conv1d};
 use ocelotl_kernels::mlp::silu_inplace;
 use ocelotl_kernels::relpos::rel_shift;
-use ocelotl_kernels::{KernelBackend, layer_norm_whisper_scalar, transpose_2d};
+use ocelotl_kernels::{KernelBackend, LinearWeight, layer_norm_whisper_scalar, transpose_2d};
 use rayon::prelude::*;
 
 /// LayerNorm epsilon used throughout the encoder.
@@ -39,31 +39,31 @@ fn rt<S: Into<String>>(m: S) -> OcelotlError {
 pub struct BlockWeights {
     pub norm_ff1_w: Vec<f32>,
     pub norm_ff1_b: Vec<f32>,
-    pub ff1_l1: Vec<f32>,
-    pub ff1_l2: Vec<f32>,
+    pub ff1_l1: LinearWeight,
+    pub ff1_l2: LinearWeight,
     pub norm_attn_w: Vec<f32>,
     pub norm_attn_b: Vec<f32>,
-    pub q_proj: Vec<f32>,
-    pub k_proj: Vec<f32>,
-    pub v_proj: Vec<f32>,
-    pub o_proj: Vec<f32>,
-    pub pos_proj: Vec<f32>,
+    pub q_proj: LinearWeight,
+    pub k_proj: LinearWeight,
+    pub v_proj: LinearWeight,
+    pub o_proj: LinearWeight,
+    pub pos_proj: LinearWeight,
     /// `[heads][head_dim]`, one pair **per block** (`untie_biases: true`).
     pub bias_u: Vec<f32>,
     pub bias_v: Vec<f32>,
     pub norm_conv_w: Vec<f32>,
     pub norm_conv_b: Vec<f32>,
-    pub pw1: Vec<f32>,
+    pub pw1: LinearWeight,
     pub dw: Vec<f32>,
     pub bn_mean: Vec<f32>,
     pub bn_var: Vec<f32>,
     pub bn_w: Vec<f32>,
     pub bn_b: Vec<f32>,
-    pub pw2: Vec<f32>,
+    pub pw2: LinearWeight,
     pub norm_ff2_w: Vec<f32>,
     pub norm_ff2_b: Vec<f32>,
-    pub ff2_l1: Vec<f32>,
-    pub ff2_l2: Vec<f32>,
+    pub ff2_l1: LinearWeight,
+    pub ff2_l2: LinearWeight,
     pub norm_out_w: Vec<f32>,
     pub norm_out_b: Vec<f32>,
 }
@@ -215,15 +215,31 @@ fn feed_forward(
     x: &[f32],
     rows: usize,
     shape: EncoderShape,
-    l1: &[f32],
-    l2: &[f32],
+    l1: &LinearWeight,
+    l2: &LinearWeight,
     kernels: &dyn KernelBackend,
 ) -> Result<Vec<f32>> {
     let mut hidden = vec![0.0_f32; rows * shape.ffn];
-    kernels.linear_out_by_in(x, rows, shape.d_model, l1, shape.ffn, None, &mut hidden)?;
+    l1.linear(
+        kernels,
+        x,
+        rows,
+        shape.d_model,
+        shape.ffn,
+        None,
+        &mut hidden,
+    )?;
     silu_rows(kernels, &mut hidden, rows, shape.ffn);
     let mut out = vec![0.0_f32; rows * shape.d_model];
-    kernels.linear_out_by_in(&hidden, rows, shape.ffn, l2, shape.d_model, None, &mut out)?;
+    l2.linear(
+        kernels,
+        &hidden,
+        rows,
+        shape.ffn,
+        shape.d_model,
+        None,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -275,11 +291,12 @@ fn self_attention(
     let mut q = vec![0.0_f32; rows * d];
     let mut k = vec![0.0_f32; rows * d];
     let mut v = vec![0.0_f32; rows * d];
-    kernels.linear_out_by_in(x, rows, d, &w.q_proj, d, None, &mut q)?;
-    kernels.linear_out_by_in(x, rows, d, &w.k_proj, d, None, &mut k)?;
-    kernels.linear_out_by_in(x, rows, d, &w.v_proj, d, None, &mut v)?;
+    w.q_proj.linear(kernels, x, rows, d, d, None, &mut q)?;
+    w.k_proj.linear(kernels, x, rows, d, d, None, &mut k)?;
+    w.v_proj.linear(kernels, x, rows, d, d, None, &mut v)?;
     let mut p = vec![0.0_f32; pos_rows * d];
-    kernels.linear_out_by_in(pos, pos_rows, d, &w.pos_proj, d, None, &mut p)?;
+    w.pos_proj
+        .linear(kernels, pos, pos_rows, d, d, None, &mut p)?;
 
     let scale = 1.0_f32 / (hd as f32).sqrt();
     let heads = AttentionInputs {
@@ -318,7 +335,8 @@ fn self_attention(
         }
     }
     let mut out = vec![0.0_f32; rows * d];
-    kernels.linear_out_by_in(&context, rows, d, &w.o_proj, d, None, &mut out)?;
+    w.o_proj
+        .linear(kernels, &context, rows, d, d, None, &mut out)?;
     Ok(out)
 }
 
@@ -423,7 +441,7 @@ fn conv_module(
     let d = shape.d_model;
     // pointwise1: d -> 2d, then GLU halves back to d (time-major rows).
     let mut wide = vec![0.0_f32; rows * 2 * d];
-    kernels.linear_out_by_in(x, rows, d, &w.pw1, 2 * d, None, &mut wide)?;
+    w.pw1.linear(kernels, x, rows, d, 2 * d, None, &mut wide)?;
     let mut gated = vec![0.0_f32; rows * d];
     glu_rows(kernels, &wide, rows, d, &mut gated)?;
 
@@ -434,7 +452,7 @@ fn conv_module(
     chan = transpose_2d(&dw_out, d, rows);
 
     let mut out = vec![0.0_f32; rows * d];
-    kernels.linear_out_by_in(&chan, rows, d, &w.pw2, d, None, &mut out)?;
+    w.pw2.linear(kernels, &chan, rows, d, d, None, &mut out)?;
     Ok(out)
 }
 

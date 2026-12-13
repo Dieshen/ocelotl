@@ -4,7 +4,7 @@
 //! no gated recurrence anywhere. Parakeet's TDT prediction network is a 2-layer
 //! LSTM (hidden 640), so it is the first.
 
-use crate::{KernelBackend, Result, activation::sigmoid, kernel_err};
+use crate::{KernelBackend, LinearWeight, Result, activation::sigmoid, kernel_err};
 
 /// One LSTM timestep, PyTorch gate convention.
 ///
@@ -40,8 +40,8 @@ pub fn lstm_step(
     x: &[f32],
     h: &[f32],
     c: &[f32],
-    weight_ih: &[f32],
-    weight_hh: &[f32],
+    weight_ih: &LinearWeight,
+    weight_hh: &LinearWeight,
     bias_ih: Option<&[f32]>,
     bias_hh: Option<&[f32]>,
     hidden: usize,
@@ -67,20 +67,8 @@ pub fn lstm_step(
             c_out.len()
         )));
     }
-    if weight_ih.len() != gates_len * input_size {
-        return Err(kernel_err(format!(
-            "lstm_step weight_ih.len()={} does not match 4*hidden*input_size={}",
-            weight_ih.len(),
-            gates_len * input_size
-        )));
-    }
-    if weight_hh.len() != gates_len * hidden {
-        return Err(kernel_err(format!(
-            "lstm_step weight_hh.len()={} does not match 4*hidden*hidden={}",
-            weight_hh.len(),
-            gates_len * hidden
-        )));
-    }
+    weight_ih.check_shape("lstm_step weight_ih", gates_len, input_size)?;
+    weight_hh.check_shape("lstm_step weight_hh", gates_len, hidden)?;
     for (name, b) in [("bias_ih", bias_ih), ("bias_hh", bias_hh)] {
         if let Some(b) = b {
             if b.len() != gates_len {
@@ -93,9 +81,9 @@ pub fn lstm_step(
     }
 
     let mut gates = vec![0.0_f32; gates_len];
-    kernels.linear_out_by_in(x, 1, input_size, weight_ih, gates_len, bias_ih, &mut gates)?;
+    weight_ih.linear(kernels, x, 1, input_size, gates_len, bias_ih, &mut gates)?;
     let mut from_h = vec![0.0_f32; gates_len];
-    kernels.linear_out_by_in(h, 1, hidden, weight_hh, gates_len, bias_hh, &mut from_h)?;
+    weight_hh.linear(kernels, h, 1, hidden, gates_len, bias_hh, &mut from_h)?;
     for (g, add) in gates.iter_mut().zip(from_h.iter()) {
         *g += *add;
     }
@@ -161,8 +149,8 @@ mod tests {
                 &x,
                 &h,
                 &c,
-                &w_ih,
-                &w_hh,
+                &LinearWeight::F32(w_ih.to_vec()),
+                &LinearWeight::F32(w_hh.to_vec()),
                 Some(&b_ih),
                 Some(&b_hh),
                 hidden,
@@ -203,8 +191,8 @@ mod tests {
             &[0.0],
             &[h0],
             &[c0],
-            &[0.0; 4],
-            &[0.0; 4],
+            &LinearWeight::F32([0.0; 4].to_vec()),
+            &LinearWeight::F32([0.0; 4].to_vec()),
             Some(&bias),
             None,
             1,
@@ -268,8 +256,8 @@ mod tests {
             &[1.0],
             &[0.0],
             &[0.0],
-            &[0.0, 0.0, 1.0, 0.0],
-            &[0.0; 4],
+            &LinearWeight::F32([0.0, 0.0, 1.0, 0.0].to_vec()),
+            &LinearWeight::F32([0.0; 4].to_vec()),
             None,
             None,
             1,
@@ -292,8 +280,8 @@ mod tests {
             &[0.0],
             &[1.0],
             &[0.0],
-            &[0.0; 4],
-            &[0.0, 0.0, 1.0, 0.0],
+            &LinearWeight::F32([0.0; 4].to_vec()),
+            &LinearWeight::F32([0.0, 0.0, 1.0, 0.0].to_vec()),
             None,
             None,
             1,
@@ -315,8 +303,8 @@ mod tests {
                 &[0.0],
                 &[0.0],
                 &[0.0],
-                &[0.0; 4],
-                &[0.0; 8],
+                &LinearWeight::F32([0.0; 4].to_vec()),
+                &LinearWeight::F32([0.0; 8].to_vec()),
                 None,
                 None,
                 1,

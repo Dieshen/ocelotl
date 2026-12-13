@@ -26,6 +26,7 @@
 use std::path::{Path, PathBuf};
 
 use ocelotl_core::TokenId;
+use ocelotl_kernels::LinearWeight;
 use ocelotl_kernels::{CpuKernelBackend, CpuKernelMode, transpose_2d};
 use ocelotl_loader::load_safetensors_tensors_f32;
 use ocelotl_models::parakeet::decoder::{
@@ -96,8 +97,8 @@ fn load_prednet(path: &Path) -> PredNetWeights {
     let embedding = it.next().expect("embedding");
     let layers = (0..PRED_LAYERS)
         .map(|_| LstmLayerWeights {
-            weight_ih: it.next().expect("weight_ih"),
-            weight_hh: it.next().expect("weight_hh"),
+            weight_ih: LinearWeight::from(it.next().expect("weight_ih")),
+            weight_hh: LinearWeight::from(it.next().expect("weight_hh")),
             bias_ih: it.next().expect("bias_ih"),
             bias_hh: it.next().expect("bias_hh"),
         })
@@ -118,11 +119,11 @@ fn load_joint(path: &Path) -> JointWeights {
     let mut it = loaded.into_iter().map(|t| t.values);
     let mut n = || it.next().expect("tensor");
     JointWeights {
-        enc_proj_w: n(),
+        enc_proj_w: LinearWeight::from(n()),
         enc_proj_b: n(),
-        pred_proj_w: n(),
+        pred_proj_w: LinearWeight::from(n()),
         pred_proj_b: n(),
-        head_w: n(),
+        head_w: LinearWeight::from(n()),
         head_b: n(),
     }
 }

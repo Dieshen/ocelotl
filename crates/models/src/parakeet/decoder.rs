@@ -37,9 +37,9 @@
 //! tensors together.
 
 use ocelotl_core::{OcelotlError, Result, RuntimeError};
-use ocelotl_kernels::KernelBackend;
 use ocelotl_kernels::activation::relu_inplace;
 use ocelotl_kernels::recurrent::lstm_step;
+use ocelotl_kernels::{KernelBackend, LinearWeight};
 
 /// Prediction-network hidden width (`pred_hidden`).
 pub const PRED_HIDDEN: usize = 640;
@@ -71,8 +71,8 @@ fn rt<S: Into<String>>(m: S) -> OcelotlError {
 /// One LSTM layer's PyTorch tensors, in checkpoint layout (`[4*hidden][in]`).
 #[derive(Debug, Clone, Default)]
 pub struct LstmLayerWeights {
-    pub weight_ih: Vec<f32>,
-    pub weight_hh: Vec<f32>,
+    pub weight_ih: LinearWeight,
+    pub weight_hh: LinearWeight,
     pub bias_ih: Vec<f32>,
     pub bias_hh: Vec<f32>,
 }
@@ -89,13 +89,13 @@ pub struct PredNetWeights {
 #[derive(Debug, Clone, Default)]
 pub struct JointWeights {
     /// `[JOINT_HIDDEN][ENC_HIDDEN]` + bias.
-    pub enc_proj_w: Vec<f32>,
+    pub enc_proj_w: LinearWeight,
     pub enc_proj_b: Vec<f32>,
     /// `[JOINT_HIDDEN][PRED_HIDDEN]` + bias.
-    pub pred_proj_w: Vec<f32>,
+    pub pred_proj_w: LinearWeight,
     pub pred_proj_b: Vec<f32>,
     /// `[JOINT_WIDTH][JOINT_HIDDEN]` + bias.
-    pub head_w: Vec<f32>,
+    pub head_w: LinearWeight,
     pub head_b: Vec<f32>,
 }
 
@@ -211,11 +211,11 @@ pub fn project_encoder(
         )));
     }
     let mut out = vec![0.0_f32; frames * JOINT_HIDDEN];
-    kernels.linear_out_by_in(
+    weights.enc_proj_w.linear(
+        kernels,
         encoder,
         frames,
         ENC_HIDDEN,
-        &weights.enc_proj_w,
         JOINT_HIDDEN,
         Some(&weights.enc_proj_b),
         &mut out,
@@ -255,11 +255,11 @@ pub fn joint_step(
     }
 
     let mut hidden = vec![0.0_f32; JOINT_HIDDEN];
-    kernels.linear_out_by_in(
+    weights.pred_proj_w.linear(
+        kernels,
         pred_out,
         1,
         PRED_HIDDEN,
-        &weights.pred_proj_w,
         JOINT_HIDDEN,
         Some(&weights.pred_proj_b),
         &mut hidden,
@@ -268,11 +268,11 @@ pub fn joint_step(
         *h += *e;
     }
     relu_inplace(&mut hidden);
-    kernels.linear_out_by_in(
+    weights.head_w.linear(
+        kernels,
         &hidden,
         1,
         JOINT_HIDDEN,
-        &weights.head_w,
         JOINT_WIDTH,
         Some(&weights.head_b),
         logits,
@@ -447,8 +447,8 @@ mod tests {
             embedding: vec![0.0; VOCAB_SIZE * PRED_HIDDEN],
             layers: (0..PRED_LAYERS)
                 .map(|_| LstmLayerWeights {
-                    weight_ih: vec![0.0; 4 * PRED_HIDDEN * PRED_HIDDEN],
-                    weight_hh: vec![0.0; 4 * PRED_HIDDEN * PRED_HIDDEN],
+                    weight_ih: LinearWeight::from(vec![0.0; 4 * PRED_HIDDEN * PRED_HIDDEN]),
+                    weight_hh: LinearWeight::from(vec![0.0; 4 * PRED_HIDDEN * PRED_HIDDEN]),
                     bias_ih: vec![0.0; 4 * PRED_HIDDEN],
                     bias_hh: vec![0.0; 4 * PRED_HIDDEN],
                 })
@@ -463,11 +463,11 @@ mod tests {
     fn scripted_joint(logits: Vec<f32>) -> JointWeights {
         assert_eq!(logits.len(), JOINT_WIDTH);
         JointWeights {
-            enc_proj_w: vec![0.0; JOINT_HIDDEN * ENC_HIDDEN],
+            enc_proj_w: LinearWeight::from(vec![0.0; JOINT_HIDDEN * ENC_HIDDEN]),
             enc_proj_b: vec![0.0; JOINT_HIDDEN],
-            pred_proj_w: vec![0.0; JOINT_HIDDEN * PRED_HIDDEN],
+            pred_proj_w: LinearWeight::from(vec![0.0; JOINT_HIDDEN * PRED_HIDDEN]),
             pred_proj_b: vec![0.0; JOINT_HIDDEN],
-            head_w: vec![0.0; JOINT_WIDTH * JOINT_HIDDEN],
+            head_w: LinearWeight::from(vec![0.0; JOINT_WIDTH * JOINT_HIDDEN]),
             head_b: logits,
         }
     }
