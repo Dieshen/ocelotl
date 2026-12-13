@@ -12,6 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
+use ocelotl_kernels::LinearWeight;
 use ocelotl_kernels::{CpuKernelBackend, CpuKernelMode};
 use ocelotl_loader::load_safetensors_tensors_f32;
 use ocelotl_models::parakeet::audio::{PARAKEET_MEL_BINS, ParakeetFeatures};
@@ -98,7 +99,7 @@ fn load_subsample_weights(path: &Path) -> SubsampleWeights {
         dw2_b: next(),
         pw2_w: next(),
         pw2_b: next(),
-        linear_w: next(),
+        linear_w: LinearWeight::from(next()),
         linear_b: next(),
     }
 }
@@ -281,30 +282,30 @@ fn load_block_weights(path: &Path, i: usize) -> ocelotl_models::parakeet::encode
     BlockWeights {
         norm_ff1_w: n(),
         norm_ff1_b: n(),
-        ff1_l1: n(),
-        ff1_l2: n(),
+        ff1_l1: LinearWeight::from(n()),
+        ff1_l2: LinearWeight::from(n()),
         norm_attn_w: n(),
         norm_attn_b: n(),
-        q_proj: n(),
-        k_proj: n(),
-        v_proj: n(),
-        o_proj: n(),
-        pos_proj: n(),
+        q_proj: LinearWeight::from(n()),
+        k_proj: LinearWeight::from(n()),
+        v_proj: LinearWeight::from(n()),
+        o_proj: LinearWeight::from(n()),
+        pos_proj: LinearWeight::from(n()),
         bias_u: n(),
         bias_v: n(),
         norm_conv_w: n(),
         norm_conv_b: n(),
-        pw1: n(),
+        pw1: LinearWeight::from(n()),
         dw: n(),
         bn_mean: n(),
         bn_var: n(),
         bn_w: n(),
         bn_b: n(),
-        pw2: n(),
+        pw2: LinearWeight::from(n()),
         norm_ff2_w: n(),
         norm_ff2_b: n(),
-        ff2_l1: n(),
-        ff2_l2: n(),
+        ff2_l1: LinearWeight::from(n()),
+        ff2_l2: LinearWeight::from(n()),
         norm_out_w: n(),
         norm_out_b: n(),
     }

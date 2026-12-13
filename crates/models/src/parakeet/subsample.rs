@@ -24,10 +24,10 @@
 //! major within each timestep** (`c0f0..c0f15, c1f0..`), which is the other half
 //! of the same trap.
 
-use ocelotl_core::{OcelotlError, Result, RuntimeError};
-use ocelotl_kernels::KernelBackend;
+use ocelotl_core::Result;
 use ocelotl_kernels::activation::relu_inplace;
 use ocelotl_kernels::conv::{conv_out_len, conv2d, depthwise_conv2d};
+use ocelotl_kernels::{KernelBackend, LinearWeight};
 use rayon::prelude::*;
 
 use super::audio::ParakeetFeatures;
@@ -58,7 +58,7 @@ pub struct SubsampleWeights {
     pub pw2_w: Vec<f32>,
     pub pw2_b: Vec<f32>,
     /// `linear`: `[1024, 4096]` + `[1024]`.
-    pub linear_w: Vec<f32>,
+    pub linear_w: LinearWeight,
     pub linear_b: Vec<f32>,
 }
 
@@ -68,12 +68,6 @@ pub struct Subsampled {
     pub frames: usize,
     pub d_model: usize,
     pub values: Vec<f32>,
-}
-
-fn rt<S: Into<String>>(message: S) -> OcelotlError {
-    OcelotlError::Runtime(RuntimeError {
-        message: message.into(),
-    })
 }
 
 /// Time frames surviving the three stride-2 stages.
@@ -185,14 +179,9 @@ pub fn subsample(
     // Flatten per timestep, CHANNEL-MAJOR: row t is
     // [c0f0..c0f_{F-1}, c1f0..], matching transpose(1,2).reshape(b, t, -1).
     let flat = c * f3;
-    if weights.linear_w.len() != d_model * flat {
-        return Err(rt(format!(
-            "subsample linear weight len {} does not match d_model*channels*freq = {}*{}",
-            weights.linear_w.len(),
-            d_model,
-            flat
-        )));
-    }
+    weights
+        .linear_w
+        .check_shape("subsample linear weight", d_model, flat)?;
     let mut rows = vec![0.0_f32; t3 * flat];
     for t in 0..t3 {
         for ch in 0..c {
@@ -203,11 +192,11 @@ pub fn subsample(
     }
 
     let mut values = vec![0.0_f32; t3 * d_model];
-    kernels.linear_out_by_in(
+    weights.linear_w.linear(
+        kernels,
         &rows,
         t3,
         flat,
-        &weights.linear_w,
         d_model,
         Some(&weights.linear_b),
         &mut values,
@@ -330,7 +319,7 @@ mod tests {
             dw2_b: values(c, 8),
             pw2_w: values(c * c, 9),
             pw2_b: values(c, 10),
-            linear_w: values(d_model * flat, 11),
+            linear_w: LinearWeight::from(values(d_model * flat, 11)),
             linear_b: values(d_model, 12),
         };
         let features = ParakeetFeatures {

@@ -54,7 +54,9 @@ pub use cubecl_backend::{CubeClKernelBackend, linear_out_by_in_cubecl, rope_appl
 pub mod k_quant;
 pub use k_quant::{GgmlKQuantKind, GgmlKQuantMatrixRef, linear_q8_k_k_quant};
 pub mod q8_0;
+pub mod weight;
 pub use q8_0::{Q8_0_BLOCK_BYTES, Q8_0MatrixRef, QK8_0, linear_q8_0};
+pub use weight::LinearWeight;
 pub mod layout;
 pub mod mlp;
 pub mod rmsnorm;

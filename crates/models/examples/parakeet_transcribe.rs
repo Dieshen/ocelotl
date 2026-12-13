@@ -18,7 +18,7 @@
 //!
 //! ```text
 //! cargo run --release -p ocelotl-models --example parakeet_transcribe -- \
-//!     <model.safetensors> <tokenizer.json> <audio.wav> [repeats=3] [threads=host] [window_s=0]
+//!     <model.safetensors|model.gguf> <tokenizer.json> <audio.wav> [repeats=3] [threads=host] [window_s=0]
 //! ```
 
 use std::path::Path;
@@ -30,7 +30,7 @@ use ocelotl_models::parakeet::audio::PARAKEET_SAMPLE_RATE_HZ;
 use ocelotl_models::parakeet::model::ParakeetModel;
 use ocelotl_tokenizer::{JsonTokenizer, TokenId, Tokenizer};
 
-const USAGE: &str = "usage: parakeet_transcribe <model.safetensors> <tokenizer.json> <audio.wav> \
+const USAGE: &str = "usage: parakeet_transcribe <model.safetensors|model.gguf> <tokenizer.json> <audio.wav> \
                      [repeats=3] [threads=host] [window_s=0]";
 
 /// Read a canonical RIFF/WAVE file holding 16 kHz mono 16-bit PCM.
@@ -109,7 +109,16 @@ fn run(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("AVX2 backend unavailable: {e}"))?;
 
     let t = Instant::now();
-    let model = ParakeetModel::from_safetensors(Path::new(weights)).map_err(|e| e.to_string())?;
+    let path = Path::new(weights);
+    let model = if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        ParakeetModel::from_gguf(path)
+    } else {
+        ParakeetModel::from_safetensors(path)
+    }
+    .map_err(|e| e.to_string())?;
     let load_s = t.elapsed().as_secs_f64();
 
     if window_s > 0.0 {
@@ -123,21 +132,25 @@ fn run(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?; // warm-up
         let mut lat = Vec::with_capacity(windows.len());
         let mut words = 0usize;
+        let mut transcript = Vec::with_capacity(windows.len());
         for w in &windows {
             let t = Instant::now();
             let d = model.decode_audio(w, &backend).map_err(|e| e.to_string())?;
             lat.push(t.elapsed().as_secs_f64());
-            words += text(&tokenizer, &d.tokens)?.split_whitespace().count();
+            let t = text(&tokenizer, &d.tokens)?;
+            words += t.split_whitespace().count();
+            transcript.push(t);
         }
         let mut sorted = lat.clone();
         sorted.sort_by(f64::total_cmp);
         let out = serde_json::json!({
-            "mode": "windows", "precision": "f32", "backend": "avx2", "threads": threads,
+            "mode": "windows", "model": weights, "backend": "avx2", "threads": threads,
             "window_s": window_s, "windows": windows.len(), "load_s": load_s,
             "lat_mean_s": lat.iter().sum::<f64>() / lat.len() as f64,
             "lat_p50_s": sorted[sorted.len() / 2],
             "lat_max_s": sorted[sorted.len() - 1],
             "words": words,
+            "text": transcript.join(" "),
         });
         println!(
             "{}",
@@ -162,7 +175,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let duration_s = audio.len() as f64 / rate;
     let transcript = text(&tokenizer, &tokens)?;
     let out = serde_json::json!({
-        "mode": "whole", "precision": "f32", "backend": "avx2", "threads": threads,
+        "mode": "whole", "model": weights, "backend": "avx2", "threads": threads,
         "duration_s": duration_s, "load_s": load_s, "runs_s": runs, "best_s": best,
         "rtf_best": best / duration_s, "tokens": tokens.len(),
         "words": transcript.split_whitespace().count(), "text": transcript,

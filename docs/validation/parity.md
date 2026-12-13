@@ -346,3 +346,25 @@ it is no longer bit-identical to the Scalar oracle.
   prediction output instead of recomputing it. `TdtDecode::prednet_evals` counts
   evaluations; `blank_steps_reuse_the_prediction_network_output` and
   `every_emission_re_evaluates_the_prediction_network` pin both sides.
+
+## Parakeet TDT With Q8_0 Weights From GGUF
+
+`ParakeetModel::from_gguf` loads the NeMo-named GGUF Vulpine ships and keeps
+every linear as ggml `block_q8_0`. Q8_0 is lossy, so this path is compared with
+the f32 safetensors path under a quantized gate, not bit- or token-exactness.
+
+- **Mapping, opt-in local execution**: `crates/models/tests/parakeet_gguf_weights.rs`
+  compares all 699 tensors with the safetensors. Q8_0 linears must sit within
+  0.6 of their block's step `amax / 127`: rounding gives 0.5, and the f16 scale
+  adds up to `127 * 2^-11 = 0.062`. F16 tensors must sit within `1e-3` relative.
+  Swapping the `linear_q` and `linear_k` names fails 48 tensors by about 200 steps.
+- **Metadata, default-on**: the loader refuses a GGUF whose
+  `general.architecture` is not `asr` or whose `asr.encoder.q8_layout` is not
+  `block_q8_0` (`parakeet::model::tests`).
+- **End to end, opt-in local execution**:
+  `parakeet_decoder_parity.rs::parakeet_q8_0_gguf_transcribes_within_the_quantized_gate`
+  requires token error rate at most 0.5 points against the reference decode.
+  The JFK clip is 38 tokens, so in practice this demands exact tokens. Observed: 0.
+- **Word error rate, measured, not a CI gate**: 23 consecutive 15 s windows of a
+  NOTSOFAR meeting score 31.59% for both f32 and Q8_0 (nemo-speech: 31.66%).
+  See `docs/benchmarks/parakeet-live-window.md`.
