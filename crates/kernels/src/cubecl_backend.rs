@@ -1667,14 +1667,22 @@ fn run_linear_cmma_f16(
 // live in `crate::conformer`.
 // ---------------------------------------------------------------------------
 
-/// Largest `rows` the attention kernel holds in shared memory (8 KiB of scores).
-/// A 30 s Parakeet window is 375 rows. Larger calls fall back to the host.
+/// Largest `rows` attention runs on the device: the scores are written out as
+/// `heads x rows x rows` f32 (134 MB at 8 heads and 2048 rows). A 30 s
+/// Parakeet window is 375 rows. Larger calls fall back to the host.
 #[cfg(feature = "_gpu")]
 const RELPOS_MAX_ROWS: usize = 2048;
-/// Largest `head_dim` the attention kernel holds in shared memory.
+/// Largest `head_dim` attention runs on the device. The kernels have no
+/// head-width limit of their own; this keeps the previous contract.
 #[cfg(feature = "_gpu")]
 const RELPOS_MAX_HEAD_DIM: usize = 256;
-/// Threads per attention cube; also the reduction width.
+/// Query rows and key columns per scores tile (a 16x16 cube).
+#[cfg(feature = "_gpu")]
+const RELPOS_TILE: u32 = 16;
+/// Query rows per softmax-times-V cube, each with its own accumulator.
+#[cfg(feature = "_gpu")]
+const RELPOS_QUERIES: u32 = 8;
+/// Threads per softmax-times-V cube; also its reduction width (a power of two).
 #[cfg(feature = "_gpu")]
 const RELPOS_THREADS: u32 = 128;
 
@@ -1928,84 +1936,200 @@ fn run_relu_d(x: &WgpuDeviceBuffer) -> Result<()> {
     Ok(())
 }
 
-/// One cube per (query row `i` = CUBE_POS_X, head `h` = CUBE_POS_Y).
+/// Rel-pos attention scores, `scores[h][i][j] = ((q_i + u)·k_j + (q_i + v)·p_r)
+/// * scale` with the rel-shift folded in as `r = rows - 1 - i + j`. One cube
+/// per 16x16 tile of `(i, j)` and head (`CUBE_POS_Z`). Each 32-wide slice of
+/// the head is staged in shared memory once per tile: the 16 query rows (with
+/// both biases added), the 16 key rows, and the 31 position rows the tile's
+/// shifted indices touch, so global rows are read by 16 outputs instead of one.
+/// Rows are padded to 33 so a warp reading 16 different key rows at the same
+/// column hits 16 different banks. The sum over the head runs in the same order
+/// as `conformer::relpos_attention`, padded with exact zeros.
+///
+/// The one-cube-per-query form this replaces made every query re-read all of K
+/// and P: about 290 MB of L2 traffic per call, 775 us at 188 rows
+/// (`parakeet_encoder_ops_timing_gpu`).
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
-fn relpos_attention_kernel(
+#[allow(clippy::too_many_arguments)]
+fn relpos_scores_kernel(
     q: &Array<f32>,
     k: &Array<f32>,
-    v: &Array<f32>,
     p: &Array<f32>,
     bias_u: &Array<f32>,
     bias_v: &Array<f32>,
-    out: &mut Array<f32>,
+    scores: &mut Array<f32>,
     rows: usize,
     head_dim: usize,
     d_model: usize,
     scale: f32,
 ) {
-    let i = CUBE_POS_X as usize;
-    let off = CUBE_POS_Y as usize * head_dim;
+    let i0 = CUBE_POS_X as usize * 16;
+    let j0 = CUBE_POS_Y as usize * 16;
+    let h = CUBE_POS_Z as usize;
+    let off = h * head_dim;
+    let tid = UNIT_POS as usize;
+    let ty = tid / 16;
+    let tx = tid % 16;
+    let mut qu = SharedMemory::<f32>::new(16usize * 33);
+    let mut qv = SharedMemory::<f32>::new(16usize * 33);
+    let mut kt = SharedMemory::<f32>::new(16usize * 33);
+    let mut pb = SharedMemory::<f32>::new(31usize * 33);
+    let mut ac = f32::new(0.0);
+    let mut bd = f32::new(0.0);
+    // Band row 0 is position row `rows - 1 + j0 - (i0 + 15)`, kept unsigned.
+    let band_lo = i0 + 15;
+
+    for c0 in range_stepped(0usize, head_dim, 32usize) {
+        for e in range_stepped(tid, 512usize, 256usize) {
+            let r = e / 32;
+            let c = e % 32;
+            let col = c0 + c;
+            let qi = i0 + r;
+            let kj = j0 + r;
+            if qi < rows && col < head_dim {
+                let x = q[qi * d_model + off + col];
+                qu[r * 33 + c] = x + bias_u[off + col];
+                qv[r * 33 + c] = x + bias_v[off + col];
+            } else {
+                qu[r * 33 + c] = f32::new(0.0);
+                qv[r * 33 + c] = f32::new(0.0);
+            }
+            if kj < rows && col < head_dim {
+                kt[r * 33 + c] = k[kj * d_model + off + col];
+            } else {
+                kt[r * 33 + c] = f32::new(0.0);
+            }
+        }
+        for e in range_stepped(tid, 992usize, 256usize) {
+            let b = e / 32;
+            let c = e % 32;
+            let col = c0 + c;
+            let hi = rows - 1 + j0 + b;
+            if hi >= band_lo && hi - band_lo < 2 * rows - 1 && col < head_dim {
+                pb[b * 33 + c] = p[(hi - band_lo) * d_model + off + col];
+            } else {
+                pb[b * 33 + c] = f32::new(0.0);
+            }
+        }
+        sync_cube();
+        let prow = (15 - ty + tx) * 33;
+        for c in 0..32usize {
+            ac += qu[ty * 33 + c] * kt[tx * 33 + c];
+            bd += qv[ty * 33 + c] * pb[prow + c];
+        }
+        sync_cube();
+    }
+    let i = i0 + ty;
+    let j = j0 + tx;
+    if i < rows && j < rows {
+        scores[(h * rows + i) * rows + j] = (ac + bd) * scale;
+    }
+}
+
+/// Sum `buf[0..threads]` into `buf[0]` by halving, `threads` a power of two.
+/// Every thread of the cube must call it; it ends synchronized.
+#[cfg(feature = "_gpu")]
+#[cube]
+fn tree_sum_shared(buf: &mut SharedMemory<f32>, tid: usize, threads: usize) {
+    let mut half = threads / 2;
+    while half > 0 {
+        if tid < half {
+            buf[tid] += buf[tid + half];
+        }
+        sync_cube();
+        half /= 2;
+    }
+}
+
+/// [`tree_sum_shared`] for the maximum.
+#[cfg(feature = "_gpu")]
+#[cube]
+fn tree_max_shared(buf: &mut SharedMemory<f32>, tid: usize, threads: usize) {
+    let mut half = threads / 2;
+    while half > 0 {
+        if tid < half {
+            buf[tid] = f32::max(buf[tid], buf[tid + half]);
+        }
+        sync_cube();
+        half /= 2;
+    }
+}
+
+/// Softmax over each score row, then the probabilities times V. One cube per
+/// 8 query rows (`CUBE_POS_X`) and head (`CUBE_POS_Y`); each thread owns one
+/// output column `t` for all 8 rows, so each V value is read once for 8
+/// queries. Probabilities are recomputed as `exp(s - max)` where they are used
+/// rather than stored: the same expression gives the same value, and nothing
+/// needs a rows-long buffer in shared memory.
+#[cfg(feature = "_gpu")]
+#[cube(launch_unchecked)]
+fn relpos_softmax_v_kernel(
+    scores: &Array<f32>,
+    v: &Array<f32>,
+    out: &mut Array<f32>,
+    rows: usize,
+    head_dim: usize,
+    d_model: usize,
+) {
+    let q0 = CUBE_POS_X as usize * 8;
+    let h = CUBE_POS_Y as usize;
+    let off = h * head_dim;
     let tid = UNIT_POS as usize;
     let threads = CUBE_DIM as usize;
-    let mut qu = SharedMemory::<f32>::new(256usize);
-    let mut qv = SharedMemory::<f32>::new(256usize);
-    let mut scores = SharedMemory::<f32>::new(2048usize);
     let mut red = SharedMemory::<f32>::new(128usize);
+    // [0..8): row max, [8..16): 1 / row sum.
+    let mut stats = SharedMemory::<f32>::new(16usize);
+
+    for qq in 0..8usize {
+        let i = q0 + qq;
+        // Uniform across the cube, so the barriers inside are safe.
+        if i < rows {
+            let base = (h * rows + i) * rows;
+            let mut m = f32::new(-3.0e38);
+            for j in range_stepped(tid, rows, threads) {
+                m = f32::max(m, scores[base + j]);
+            }
+            red[tid] = m;
+            sync_cube();
+            tree_max_shared(&mut red, tid, threads);
+            let row_max = red[0];
+            sync_cube();
+            let mut s = f32::new(0.0);
+            for j in range_stepped(tid, rows, threads) {
+                s += f32::exp(scores[base + j] - row_max);
+            }
+            red[tid] = s;
+            sync_cube();
+            tree_sum_shared(&mut red, tid, threads);
+            if tid == 0 {
+                stats[qq] = row_max;
+                stats[8 + qq] = f32::new(1.0) / red[0];
+            }
+            sync_cube();
+        }
+    }
 
     for t in range_stepped(tid, head_dim, threads) {
-        let qi = q[i * d_model + off + t];
-        qu[t] = qi + bias_u[off + t];
-        qv[t] = qi + bias_v[off + t];
-    }
-    sync_cube();
-
-    // Scores, with the rel-shift folded into the position row index.
-    let mut local_max = f32::new(-3.0e38);
-    for j in range_stepped(tid, rows, threads) {
-        let pj = rows - 1 - i + j;
-        let mut ac = f32::new(0.0);
-        let mut bd = f32::new(0.0);
-        for t in 0..head_dim {
-            ac += qu[t] * k[j * d_model + off + t];
-            bd += qv[t] * p[pj * d_model + off + t];
+        let mut acc = Array::<f32>::new(8usize);
+        for qq in 0..8usize {
+            acc[qq] = f32::new(0.0);
         }
-        let s = (ac + bd) * scale;
-        scores[j] = s;
-        if s > local_max {
-            local_max = s;
-        }
-    }
-    red[tid] = local_max;
-    sync_cube();
-    let mut row_max = red[0];
-    for u in 1..threads {
-        if red[u] > row_max {
-            row_max = red[u];
-        }
-    }
-    sync_cube();
-
-    let mut local_sum = f32::new(0.0);
-    for j in range_stepped(tid, rows, threads) {
-        let e = f32::exp(scores[j] - row_max);
-        scores[j] = e;
-        local_sum += e;
-    }
-    red[tid] = local_sum;
-    sync_cube();
-    let mut total = f32::new(0.0);
-    for u in 0..threads {
-        total += red[u];
-    }
-    let inv = f32::new(1.0) / total;
-
-    for t in range_stepped(tid, head_dim, threads) {
-        let mut acc = f32::new(0.0);
         for j in 0..rows {
-            acc += scores[j] * v[j * d_model + off + t];
+            let vj = v[j * d_model + off + t];
+            for qq in 0..8usize {
+                let i = q0 + qq;
+                if i < rows {
+                    acc[qq] += f32::exp(scores[(h * rows + i) * rows + j] - stats[qq]) * vj;
+                }
+            }
         }
-        out[i * d_model + off + t] = acc * inv;
+        for qq in 0..8usize {
+            let i = q0 + qq;
+            if i < rows {
+                out[i * d_model + off + t] = acc[qq] * stats[8 + qq];
+            }
+        }
     }
 }
 
@@ -2098,22 +2222,40 @@ fn run_relpos_attention_d(
     let client = q.client();
     let n = out.len_f32();
     let output = client.empty(n * size_of::<f32>());
+    let rows = shape.rows as u32;
+    let heads = shape.heads as u32;
+    let score_len = shape.heads * shape.rows * shape.rows;
+    let scores = client.empty(score_len * size_of::<f32>());
     unsafe {
-        relpos_attention_kernel::launch_unchecked::<GpuRuntime>(
+        relpos_scores_kernel::launch_unchecked::<GpuRuntime>(
             client,
-            CubeCount::Static(shape.rows as u32, shape.heads as u32, 1),
-            CubeDim::new_1d(RELPOS_THREADS),
+            CubeCount::Static(
+                rows.div_ceil(RELPOS_TILE),
+                rows.div_ceil(RELPOS_TILE),
+                heads,
+            ),
+            CubeDim::new_1d(RELPOS_TILE * RELPOS_TILE),
             ArrayArg::from_raw_parts(q.clone_handle(), q.len_f32()),
             ArrayArg::from_raw_parts(k.clone_handle(), k.len_f32()),
-            ArrayArg::from_raw_parts(v.clone_handle(), v.len_f32()),
             ArrayArg::from_raw_parts(p.clone_handle(), p.len_f32()),
             ArrayArg::from_raw_parts(bu.clone_handle(), bu.len_f32()),
             ArrayArg::from_raw_parts(bv.clone_handle(), bv.len_f32()),
-            ArrayArg::from_raw_parts(output.clone(), n),
+            ArrayArg::from_raw_parts(scores.clone(), score_len),
             shape.rows,
             shape.head_dim,
             shape.d_model(),
             shape.scale,
+        );
+        relpos_softmax_v_kernel::launch_unchecked::<GpuRuntime>(
+            client,
+            CubeCount::Static(rows.div_ceil(RELPOS_QUERIES), heads, 1),
+            CubeDim::new_1d(RELPOS_THREADS),
+            ArrayArg::from_raw_parts(scores, score_len),
+            ArrayArg::from_raw_parts(v.clone_handle(), v.len_f32()),
+            ArrayArg::from_raw_parts(output.clone(), n),
+            shape.rows,
+            shape.head_dim,
+            shape.d_model(),
         );
     }
     *out.handle
@@ -2133,14 +2275,23 @@ fn run_relpos_attention_d(
 // methods that look like "in-place" describe caller-visible semantics.
 // ---------------------------------------------------------------------------
 
-/// Naive LayerNorm — one thread per row, sequential reductions of the row.
-/// Bit-identical to the CPU `layer_norm_whisper_scalar` op order: sum-then-
-/// divide for the mean, then sum of squared deltas, divide, then add eps
-/// and inverse-sqrt. Stage 3 should swap this for a workgroup-per-row
-/// reduction, but for correctness on encoder shapes (rows ~1500, hidden
-/// 384–1280) the naive form is fine.
+/// Threads per LayerNorm cube; also the width of its shared-memory combine.
+#[cfg(feature = "_gpu")]
+const LAYER_NORM_THREADS: u32 = 256;
+
+/// LayerNorm, one cube of [`LAYER_NORM_THREADS`] per row. Each thread sums a
+/// strided slice of the row (adjacent threads read adjacent values, so loads
+/// coalesce), and the partials are summed by halving in shared memory. Same
+/// two passes as the CPU `layer_norm_whisper_scalar` (mean, then the biased
+/// variance of the deltas, then eps and inverse sqrt); only the summation
+/// order differs.
+///
+/// The one-thread-per-row form this replaces walked each 1024-wide row three
+/// times serially: 189 us per call at 188 rows, 22.7 ms per 15 s Parakeet
+/// window (`parakeet_encoder_ops_timing_gpu`).
+#[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
-fn layer_norm_naive_f32(
+fn layer_norm_row_f32(
     x: &Array<f32>,
     weight: &Array<f32>,
     bias: &Array<f32>,
@@ -2148,33 +2299,33 @@ fn layer_norm_naive_f32(
     #[comptime] hidden: usize,
     eps: f32,
 ) {
-    let row = ABSOLUTE_POS;
-    let row_start = row * hidden;
-    // Bound check: each row writes `hidden` cells starting at `row_start`,
-    // so the last written index is `row_start + hidden - 1`. Bail out if
-    // there is no room for a full row.
-    if row_start + hidden > output.len() {
-        terminate!();
-    }
+    let row_start = CUBE_POS_X as usize * hidden;
+    let tid = UNIT_POS as usize;
+    let threads = CUBE_DIM as usize;
+    let mut sums = SharedMemory::<f32>::new(256usize);
+    let mut sq = SharedMemory::<f32>::new(256usize);
 
-    // Pass 1: mean.
-    let mut sum = f32::new(0.0);
-    for c in 0..hidden {
-        sum += x[row_start + c];
+    let mut s = f32::new(0.0);
+    for c in range_stepped(tid, hidden, threads) {
+        s += x[row_start + c];
     }
-    let mean = sum / f32::cast_from(hidden as u32);
+    sums[tid] = s;
+    sync_cube();
+    tree_sum_shared(&mut sums, tid, threads);
+    let mean = sums[0] / f32::cast_from(hidden as u32);
 
-    // Pass 2: biased variance.
-    let mut var_sum = f32::new(0.0);
-    for c in 0..hidden {
+    let mut v = f32::new(0.0);
+    for c in range_stepped(tid, hidden, threads) {
         let d = x[row_start + c] - mean;
-        var_sum += d * d;
+        v += d * d;
     }
-    let var = var_sum / f32::cast_from(hidden as u32);
+    sq[tid] = v;
+    sync_cube();
+    tree_sum_shared(&mut sq, tid, threads);
+    let var = sq[0] / f32::cast_from(hidden as u32);
     let inv_std = f32::new(1.0) / f32::sqrt(var + eps);
 
-    // Pass 3: normalize + affine.
-    for c in 0..hidden {
+    for c in range_stepped(tid, hidden, threads) {
         let normed = (x[row_start + c] - mean) * inv_std;
         output[row_start + c] = normed * weight[c] + bias[c];
     }
@@ -2183,8 +2334,8 @@ fn layer_norm_naive_f32(
 /// Device-resident **RMSNorm** (no mean subtraction, no bias): one thread per
 /// row computes `out[c] = x[c] / sqrt(mean(x²) + eps) * weight[c]`. This is the
 /// normalization Gemma/Qwen use (the `layer_norm` kernel above is standard
-/// LayerNorm and is *not* interchangeable). Same naive one-pass-per-row shape as
-/// `layer_norm_naive_f32`; encoder rows are small so a fused reduction is not
+/// LayerNorm and is *not* interchangeable). Naive one-thread-per-row, unlike
+/// `layer_norm_row_f32`; encoder rows are small so a fused reduction is not
 /// worth it yet.
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
@@ -2479,14 +2630,15 @@ fn run_layer_norm_d_wgpu(
     out: &WgpuDeviceBuffer,
 ) -> Result<()> {
     let client = x.client();
-    let (workgroup_count, workgroup_size) = prepare_per_row_launch(rows)?;
+    let rows = u32::try_from(rows)
+        .map_err(|_| cubecl_wgpu_err(format!("layer_norm_d: {rows} rows exceed u32")))?;
     let out_handle = client.empty(out.len_f32() * std::mem::size_of::<f32>());
 
     unsafe {
-        layer_norm_naive_f32::launch_unchecked::<GpuRuntime>(
+        layer_norm_row_f32::launch_unchecked::<GpuRuntime>(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
-            CubeDim::new_1d(workgroup_size),
+            CubeCount::Static(rows.max(1), 1, 1),
+            CubeDim::new_1d(LAYER_NORM_THREADS),
             ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32()),
             ArrayArg::from_raw_parts(weight.clone_handle(), weight.len_f32()),
             ArrayArg::from_raw_parts(bias.clone_handle(), bias.len_f32()),
@@ -4150,7 +4302,7 @@ fn linear_out_by_in_tiled_f32(
     // position within the workgroup; (ty, tx) maps to one output cell in
     // the tile at (row_in_tile=ty, out_in_tile=tx). Cast the u32 builtins
     // to usize once so the rest of the body unifies with the usize
-    // comptime tile/shape constants — `layer_norm_naive_f32` mixes u32 and
+    // comptime tile/shape constants — `layer_norm_row_f32` mixes u32 and
     // usize freely because its math goes straight through array indexing,
     // but this kernel does enough intermediate arithmetic that one
     // explicit cast up front is cheaper than peppering casts everywhere.
