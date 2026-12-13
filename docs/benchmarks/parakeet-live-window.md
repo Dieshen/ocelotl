@@ -155,3 +155,26 @@ The encoder alone, including the upload and readback, is now about 66 ms. The
 other 138 ms is CPU work: subsample (about 78 ms), decode (about 51 ms) and mel
 (about 9 ms). To reach 0.10 s, the subsampler moves to the GPU and decode loses
 its per-step overhead; the encoder itself is no longer the largest stage.
+
+## Subsampler on the GPU
+
+`with_device_encoder` now also places the subsampler on the GPU: the mel
+features go up once, the five convolutions and the linear run there, and the
+encoder takes the result without a readback. Same machine and 23 windows,
+baseline `main` at 6622da9 and this change run interleaved over four rounds:
+
+| 15 s window | before (CPU subsample) | after (GPU subsample) |
+|---|---|---|
+| end to end p50, median of 4 rounds (range) | 0.209 s (0.208-0.214) | **0.118 s** (0.116-0.122) |
+| max, median of 4 | 0.230 s | 0.131 s |
+| first window (pipeline compilation) | 0.278 s | 0.246 s |
+| mel + subsample + encoder (`encode_p50_s`) | 0.156 s | 0.068 s |
+| WER / words | 31.59% / 1065 | 31.59% / 1065, transcript identical |
+
+What is left: mel 9.5 ms on the CPU, the GPU subsample and encoder together
+about 58 ms (`encode_p50_s` minus mel, inferred), and decode about 47 ms
+(a per-stage profile with sequential timers, p50, taken before this change;
+decode did not change). A window takes 108 joint steps and 77
+prediction-network evaluations. Decode is bound by the Q8_0 GEMV at about 40 GB/s across threads:
+4 threads already reach it, and 16 threads instead of 32 only takes decode to
+39 ms.

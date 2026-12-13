@@ -429,3 +429,38 @@ Conformer stack, written in the backend's device operations.
   the GPU depthwise kernel fails both.
 - **Word error rate, measured**: 23 NOTSOFAR windows give a transcript identical
   to the CPU encoder's (31.59%).
+
+## Parakeet Subsampler, Device-Resident
+
+`parakeet::device_subsample::DeviceSubsampler` is a second implementation of
+the `dw_striding` subsampler, channel-last (`[time][freq][channel]`) so each
+`1x1` convolution is a placed linear. The final linear's input columns are
+permuted once at placement (`c*16 + f` to `f*256 + c`), which replaces the CPU
+path's channel-major flatten.
+
+- **Channel-last convolution references** (`ocelotl_kernels::conv_cl`): a
+  hand-computed 3x3 case, and the channel-first `conv::conv2d` /
+  `conv::depthwise_conv2d` on odd sizes, within `1e-6` absolute.
+- **GPU kernels vs reference, opt-in local execution**
+  (`crates/kernels/tests/conv_cl_gpu.rs`): same taps in the same order, f32, so
+  within `1e-6` of scale; observed at most `2.0e-7` at the real 15 s shapes.
+  ReLU must be exact. A transposed depthwise kernel, a dropped bias, or ReLU as
+  identity each fails its test.
+- **Logic, default-on**: run through the CPU backend's trait defaults on random
+  weights at 76 and 37 mel frames, it must match `subsample::subsample` within
+  `1e-5` of scale (same f32 math, another summation order). An identity column
+  permutation, a missing ReLU after a pointwise conv, or no ReLU after the first
+  conv each fails.
+- **GPU, opt-in local execution** (`parakeet_device_encoder_gpu.rs`), JFK clip,
+  Q8_0 GGUF. Output scale is `6.94e3`, asserted below a quarter of f16's range.
+  - f32 placement (`without_cmma`): within `1e-5` of scale, observed `9.5e-7`.
+  - f16 tensor-core placement: within `1e-3` of scale, observed `1.5e-4`. The
+    bound is derived, not fitted: rounding both operands of a product to f16
+    costs at most `2^-10` of `|x||w|`, which is `~1e-3` of the output scale if
+    the dot products do not cancel.
+  - End to end, the GPU subsampler feeding the GPU encoder: hidden states within
+    the existing `1e-2` of scale (observed `2.4e-3`, was `1.6e-3` with the CPU
+    subsampler), decode equal to the reference tokens. An identity column
+    permutation fails both tests.
+- **Word error rate, measured**: 23 NOTSOFAR windows give a transcript identical
+  to the CPU subsampler's (31.59%).
