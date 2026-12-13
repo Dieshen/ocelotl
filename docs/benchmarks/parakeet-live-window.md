@@ -1,0 +1,60 @@
+# Parakeet: where a live-sized window spends its time
+
+*Measured 2026-12-13 at `origin/main` 6632936 + this branch's tests. i9-14900KF (8 P-cores + 16 E-cores,
+32 threads), 64 GB, Windows 11, AVX2 backend, f32 safetensors weights. Serial runs on an idle machine,
+best of 3 or 5 after a warm-up.*
+
+## Why this workload
+
+A live transcriber is fed short consecutive windows, one at a time. At 15 s that is **188 encoder rows**,
+against 1,513 for the 121 s fixture the stage benchmark leads with. At this size the costs that vanish in a
+long file dominate, and thread count barely matters:
+
+| 15 s windows, 23 consecutive, 32 threads | p50 | max |
+|---|---|---|
+| `examples/parakeet_transcribe.rs ... 0 32 15` | 1.439 s | 1.587 s |
+
+Reproduce: `cargo run --release -p ocelotl-models --example parakeet_transcribe -- <model.safetensors>
+<tokenizer.json> <16k-mono.wav> 0 32 15`, and for the tables below
+`cargo test --release -p ocelotl-models --test parakeet_profile -- --ignored --nocapture --test-threads=1`
+(`--test-threads=1` matters: parallel tests contaminate every timing).
+
+## Attribution of one 15 s window (`window_attribution`)
+
+| | seconds | share |
+|---|---|---|
+| `decode_audio` end to end (measured, uninstrumented) | 1.305 | 100% |
+| mel | 0.129 | 9.9% |
+| subsample | 0.160 | 12.2% |
+| encoder | 0.816 | 62.5% |
+| — linears (same shapes, synthetic data) | 0.352 | 26.9% |
+| — element-wise (SiLU, LayerNorm, softmax, GLU) | 0.115 | 8.8% |
+| — **unattributed**: attention products, depthwise conv, transposes, allocation | **0.349** | **26.8%** |
+| decode | 0.171 | 13.1% |
+| between stages | 0.030 | 2.3% |
+
+The stage split explains 97.7% of the end-to-end time. Inside the encoder, 27% is not yet attributed to an
+operation; measuring it needs timers inside `encoder.rs`, which this change deliberately does not add.
+
+## Hypotheses tested
+
+| | Hypothesis | Result | Evidence |
+|---|---|---|---|
+| H1 | The encoder's per-call floor is the whole encoder on one thread below the 32-row parallel threshold | **Confirmed** | `encoder_row_sweep`: 32 threads, 31 rows 0.576 s → 32 rows 0.236 s; below 32 rows 32 threads ≈ 1 thread (0.99-1.04x). Matters for short and gap-shortened windows: 2 s is ~25 rows |
+| H2 | At 188 rows the GEMMs do not scale with threads | **Confirmed, with a twist** | `gemm_shapes_scaling`: 1 thread 83-111 GFLOP/s; **8 threads 510-757**, 16 threads 433-588, 32 threads 530-770. More threads is not faster, and 16 is worse than 8 |
+| H3 | Scalar element-wise work is a large fixed slice | **Partly**: 0.116 s, 8.8% of a window | `non_gemm_ops_per_window`: SiLU 0.064, LayerNorm 0.019, softmax 0.017, GLU 0.016 s |
+| H4 | The static work split is paced by the E-cores | **Suggested, not proven** | H2's 8-thread peak (one thread per P-core) dropping at 16 threads is what E-core pacing predicts; an affinity run would prove it |
+| H6 | Decode cost is the scalar LSTM plus redundant prediction-network calls | **Confirmed** | `decode_step_split` (11 s, 46 steps, 8 blanks): `prednet_step` 1.52 ms per call vs `joint_step` 0.087 ms; 7 of 46 steps recompute an unchanged prediction. The model `steps*(pred+joint)` explains only 66% of decode; the rest is per-step overhead |
+
+Not tested here: H5 (per-head dispatch), H7 (mel as a direct DFT), H8 (subsample internals). Mel and
+subsample together are 22% of the window and are the next cheapest targets.
+
+## What this says to do first
+
+1. **Decode:** the LSTM through the backend's AVX2 path, and reuse the prediction-network output after a blank.
+   Prediction network is ~17x the joint per call.
+2. **Thread placement:** schedule GEMM work dynamically, or default to P-core count, before tuning the kernel.
+   8 threads already beats 32.
+3. **Parallel threshold by work, not rows**, so short windows do not fall back to one thread.
+4. **Attribute the encoder's remaining 27%** with feature-gated timers, checked against the uninstrumented total.
+5. Then mel (FFT) and subsample (backend GEMM for `conv2d`).
