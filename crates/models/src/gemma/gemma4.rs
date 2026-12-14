@@ -296,7 +296,11 @@ impl TryFrom<&GgufManifest> for Gemma4Config {
 enum Gemma4TensorKind {
     F32,
     BF16,
-    KQuantized,
+    /// A matmul weight: K-quantized (Q4_K/Q5_K/Q6_K, run by the native
+    /// kernels) or dense float (F32/F16/BF16, run on its exact f32 values).
+    /// Uploads differ in which projections they quantize, so the contract is
+    /// the role, not one upload's quantization mix.
+    Projection,
 }
 
 struct Gemma4TensorSpec {
@@ -377,7 +381,7 @@ pub fn load_gemma4_native_attn_q_projections_from_gguf(
     let names: Vec<String> = (0..config.block_count)
         .map(|layer| format!("blk.{layer}.attn_q.weight"))
         .collect();
-    load_gguf_k_quant_tensors_bytes(path, &names)?
+    load_native_k_quant_tensors_or_none(path, &names)?
         .into_iter()
         .enumerate()
         .map(|(layer, tensor)| {
@@ -407,7 +411,7 @@ pub fn load_gemma4_native_attention_projections_from_gguf(
         names.push(format!("blk.{layer}.attn_v.weight"));
         names.push(format!("blk.{layer}.attn_output.weight"));
     }
-    let mut raw_tensors = load_gguf_k_quant_tensors_bytes(path, &names)?.into_iter();
+    let mut raw_tensors = load_native_k_quant_tensors_or_none(path, &names)?.into_iter();
     let mut attn_q = Vec::with_capacity(config.block_count);
     let mut attn_k = Vec::with_capacity(config.block_count);
     let mut attn_v = Vec::with_capacity(config.block_count);
@@ -491,16 +495,20 @@ pub fn load_gemma4_native_text_projections_from_gguf(
         names.push(format!("blk.{layer}.proj.weight"));
     }
 
-    let mut raw_tensors = load_gguf_k_quant_tensors_bytes(path, &names)?.into_iter();
-    let lm_head = Some(native_projection_from_raw(
-        path,
-        "token_embd.weight",
-        config.embedding_length,
-        config.tokenizer_token_count,
-        raw_tensors
-            .next()
-            .expect("raw token embedding tensor count must match requested names"),
-    )?);
+    let mut raw_tensors = load_native_k_quant_tensors_or_none(path, &names)?.into_iter();
+    let lm_head = raw_tensors
+        .next()
+        .expect("raw token embedding tensor count must match requested names")
+        .map(|tensor| {
+            native_projection_from_raw(
+                path,
+                "token_embd.weight",
+                config.embedding_length,
+                config.tokenizer_token_count,
+                tensor,
+            )
+        })
+        .transpose()?;
 
     let mut attention = Gemma4NativeAttentionProjections {
         attn_q: Vec::with_capacity(config.block_count),
@@ -595,13 +603,21 @@ pub fn load_gemma4_native_text_projections_from_gguf(
             ),
         ] {
             let field = format!("blk.{layer}.{suffix}");
-            target.push(Some(native_projection_from_raw(
-                path,
-                &field,
-                input_features,
-                output_features,
-                raw_tensors.next().expect(count_message),
-            )?));
+            target.push(
+                raw_tensors
+                    .next()
+                    .expect(count_message)
+                    .map(|tensor| {
+                        native_projection_from_raw(
+                            path,
+                            &field,
+                            input_features,
+                            output_features,
+                            tensor,
+                        )
+                    })
+                    .transpose()?,
+            );
         }
     }
 
@@ -716,7 +732,7 @@ pub fn validate_gemma4_tensors(
     validate_gemma4_tensor_inventory(manifest, config, path)?;
     if required_gemma4_tensor_specs(config)
         .into_iter()
-        .any(|spec| spec.kind == Gemma4TensorKind::KQuantized)
+        .any(|spec| spec.kind == Gemma4TensorKind::Projection)
     {
         return Err(OcelotlError::from(UnsupportedError {
             feature: "gemma4.quantized_tensors".to_string(),
@@ -920,7 +936,7 @@ impl Gemma4TextWeights {
 
         let token_embd_gguf = take_text_tensor(
             &mut by_name,
-            tensor_spec("token_embd.weight", &[h, v], Gemma4TensorKind::KQuantized),
+            tensor_spec("token_embd.weight", &[h, v], Gemma4TensorKind::Projection),
         )?;
         let token_embd = token_embd_gguf.clone();
         let lm_head_w = gguf_matrix_to_ocelotl_weight(&token_embd_gguf, h, v);
@@ -929,7 +945,7 @@ impl Gemma4TextWeights {
             tensor_spec(
                 "per_layer_token_embd.weight",
                 &[per_layer_width, v],
-                Gemma4TensorKind::KQuantized,
+                Gemma4TensorKind::Projection,
             ),
         )?;
         let per_layer_token_embd = per_layer_token_embd_gguf;
@@ -976,7 +992,7 @@ impl Gemma4TextWeights {
                         tensor_spec(
                             &name("attn_q.weight"),
                             &[h, attention.q_width],
-                            Gemma4TensorKind::KQuantized,
+                            Gemma4TensorKind::Projection,
                         ),
                     )?;
                     gguf_matrix_to_ocelotl_weight(&values, h, attention.q_width)
@@ -987,7 +1003,7 @@ impl Gemma4TextWeights {
                         tensor_spec(
                             &name("attn_k.weight"),
                             &[h, attention.k_width],
-                            Gemma4TensorKind::KQuantized,
+                            Gemma4TensorKind::Projection,
                         ),
                     )?;
                     gguf_matrix_to_ocelotl_weight(&values, h, attention.k_width)
@@ -998,7 +1014,7 @@ impl Gemma4TextWeights {
                         tensor_spec(
                             &name("attn_v.weight"),
                             &[h, attention.v_width],
-                            Gemma4TensorKind::KQuantized,
+                            Gemma4TensorKind::Projection,
                         ),
                     )?;
                     gguf_matrix_to_ocelotl_weight(&values, h, attention.v_width)
@@ -1009,7 +1025,7 @@ impl Gemma4TextWeights {
                         tensor_spec(
                             &name("attn_output.weight"),
                             &[attention.q_width, h],
-                            Gemma4TensorKind::KQuantized,
+                            Gemma4TensorKind::Projection,
                         ),
                     )?;
                     gguf_matrix_to_ocelotl_weight(&values, attention.q_width, h)
@@ -1040,7 +1056,7 @@ impl Gemma4TextWeights {
                         tensor_spec(
                             &name("ffn_gate.weight"),
                             &[h, f],
-                            Gemma4TensorKind::KQuantized,
+                            Gemma4TensorKind::Projection,
                         ),
                     )?;
                     gguf_matrix_to_ocelotl_weight(&values, h, f)
@@ -1051,7 +1067,7 @@ impl Gemma4TextWeights {
                         tensor_spec(
                             &name("ffn_up.weight"),
                             &[h, f],
-                            Gemma4TensorKind::KQuantized,
+                            Gemma4TensorKind::Projection,
                         ),
                     )?;
                     gguf_matrix_to_ocelotl_weight(&values, h, f)
@@ -1062,7 +1078,7 @@ impl Gemma4TextWeights {
                         tensor_spec(
                             &name("ffn_down.weight"),
                             &[f, h],
-                            Gemma4TensorKind::KQuantized,
+                            Gemma4TensorKind::Projection,
                         ),
                     )?;
                     gguf_matrix_to_ocelotl_weight(&values, f, h)
@@ -1085,7 +1101,7 @@ impl Gemma4TextWeights {
                         tensor_spec(
                             &name("inp_gate.weight"),
                             &[h, epl],
-                            Gemma4TensorKind::KQuantized,
+                            Gemma4TensorKind::Projection,
                         ),
                     )?;
                     gguf_matrix_to_ocelotl_weight(&values, h, epl)
@@ -1096,7 +1112,7 @@ impl Gemma4TextWeights {
                         tensor_spec(
                             &name("proj.weight"),
                             &[epl, h],
-                            Gemma4TensorKind::KQuantized,
+                            Gemma4TensorKind::Projection,
                         ),
                     )?;
                     gguf_matrix_to_ocelotl_weight(&values, epl, h)
@@ -2302,10 +2318,57 @@ fn native_attention_projection_from_raw(
     suffix: &str,
     input_features: usize,
     output_features: usize,
-    tensor: LoadedGgufKQuantTensorBytes,
+    tensor: Option<LoadedGgufKQuantTensorBytes>,
 ) -> Result<Option<Gemma4NativeProjection>> {
     let field = format!("blk.{layer}.{suffix}");
-    native_projection_from_raw(path, &field, input_features, output_features, tensor).map(Some)
+    tensor
+        .map(|tensor| {
+            native_projection_from_raw(path, &field, input_features, output_features, tensor)
+        })
+        .transpose()
+}
+
+/// Raw bytes of every requested tensor the file stores in a native K-quant
+/// type, in request order; `None` for a dense float tensor, which runs on its
+/// exact f32 values instead of a native sidecar.
+fn load_native_k_quant_tensors_or_none(
+    path: &Path,
+    names: &[String],
+) -> Result<Vec<Option<LoadedGgufKQuantTensorBytes>>> {
+    let manifest = inspect_gguf(path)?;
+    let native: Vec<bool> = names
+        .iter()
+        .map(|name| {
+            manifest
+                .tensors
+                .iter()
+                .find(|tensor| &tensor.name == name)
+                .map(|tensor| is_native_k_quant(tensor.tensor_type))
+                .ok_or_else(|| {
+                    invalid_at(
+                        Some(path),
+                        name,
+                        &format!("tensor `{name}` not found in GGUF header"),
+                    )
+                })
+        })
+        .collect::<Result<_>>()?;
+    let quantized: Vec<&String> = names
+        .iter()
+        .zip(&native)
+        .filter_map(|(name, native)| native.then_some(name))
+        .collect();
+    let mut loaded = load_gguf_k_quant_tensors_bytes(path, &quantized)?.into_iter();
+    Ok(native
+        .into_iter()
+        .map(|native| {
+            native.then(|| {
+                loaded
+                    .next()
+                    .expect("one raw tensor per requested native name")
+            })
+        })
+        .collect())
 }
 
 fn native_projection_from_raw(
@@ -2530,7 +2593,7 @@ fn required_gemma4_tensor_specs(config: &Gemma4Config) -> Vec<Gemma4TensorSpec> 
     specs.push(tensor_spec(
         "token_embd.weight",
         &[config.embedding_length, config.tokenizer_token_count],
-        Gemma4TensorKind::KQuantized,
+        Gemma4TensorKind::Projection,
     ));
     specs.push(tensor_spec(
         "output_norm.weight",
@@ -2555,7 +2618,7 @@ fn required_gemma4_tensor_specs(config: &Gemma4Config) -> Vec<Gemma4TensorSpec> 
     specs.push(tensor_spec(
         "per_layer_token_embd.weight",
         &[per_layer_width, config.tokenizer_token_count],
-        Gemma4TensorKind::KQuantized,
+        Gemma4TensorKind::Projection,
     ));
 
     for layer in 0..config.block_count {
@@ -2580,22 +2643,22 @@ fn required_gemma4_tensor_specs(config: &Gemma4Config) -> Vec<Gemma4TensorSpec> 
         specs.push(tensor_spec(
             &format!("blk.{layer}.attn_q.weight"),
             &[config.embedding_length, q_width],
-            Gemma4TensorKind::KQuantized,
+            Gemma4TensorKind::Projection,
         ));
         specs.push(tensor_spec(
             &format!("blk.{layer}.attn_k.weight"),
             &[config.embedding_length, k_width],
-            Gemma4TensorKind::KQuantized,
+            Gemma4TensorKind::Projection,
         ));
         specs.push(tensor_spec(
             &format!("blk.{layer}.attn_v.weight"),
             &[config.embedding_length, v_width],
-            Gemma4TensorKind::KQuantized,
+            Gemma4TensorKind::Projection,
         ));
         specs.push(tensor_spec(
             &format!("blk.{layer}.attn_output.weight"),
             &[q_width, config.embedding_length],
-            Gemma4TensorKind::KQuantized,
+            Gemma4TensorKind::Projection,
         ));
         specs.push(tensor_spec(
             &format!("blk.{layer}.attn_q_norm.weight"),
@@ -2615,17 +2678,17 @@ fn required_gemma4_tensor_specs(config: &Gemma4Config) -> Vec<Gemma4TensorSpec> 
         specs.push(tensor_spec(
             &format!("blk.{layer}.ffn_gate.weight"),
             &[config.embedding_length, config.feed_forward_length],
-            Gemma4TensorKind::KQuantized,
+            Gemma4TensorKind::Projection,
         ));
         specs.push(tensor_spec(
             &format!("blk.{layer}.ffn_up.weight"),
             &[config.embedding_length, config.feed_forward_length],
-            Gemma4TensorKind::KQuantized,
+            Gemma4TensorKind::Projection,
         ));
         specs.push(tensor_spec(
             &format!("blk.{layer}.ffn_down.weight"),
             &[config.feed_forward_length, config.embedding_length],
-            Gemma4TensorKind::KQuantized,
+            Gemma4TensorKind::Projection,
         ));
         specs.push(tensor_spec(
             &format!("blk.{layer}.inp_gate.weight"),
@@ -2633,7 +2696,7 @@ fn required_gemma4_tensor_specs(config: &Gemma4Config) -> Vec<Gemma4TensorSpec> 
                 config.embedding_length,
                 config.embedding_length_per_layer_input,
             ],
-            Gemma4TensorKind::KQuantized,
+            Gemma4TensorKind::Projection,
         ));
         specs.push(tensor_spec(
             &format!("blk.{layer}.proj.weight"),
@@ -2641,7 +2704,7 @@ fn required_gemma4_tensor_specs(config: &Gemma4Config) -> Vec<Gemma4TensorSpec> 
                 config.embedding_length_per_layer_input,
                 config.embedding_length,
             ],
-            Gemma4TensorKind::KQuantized,
+            Gemma4TensorKind::Projection,
         ));
         specs.push(tensor_spec(
             &format!("blk.{layer}.layer_output_scale.weight"),
@@ -2989,7 +3052,17 @@ fn loaded_dequantized_kind_matches(dtype: SupportedDtype, expected: Gemma4Tensor
         (dtype, expected),
         (SupportedDtype::F32, Gemma4TensorKind::F32)
             | (SupportedDtype::BF16, Gemma4TensorKind::BF16)
-            | (SupportedDtype::F32, Gemma4TensorKind::KQuantized)
+            | (SupportedDtype::F32, Gemma4TensorKind::Projection)
+            | (SupportedDtype::F16, Gemma4TensorKind::Projection)
+            | (SupportedDtype::BF16, Gemma4TensorKind::Projection)
+    )
+}
+
+/// Tensor types the native projection kernels run directly.
+fn is_native_k_quant(tensor_type: GgmlTensorType) -> bool {
+    matches!(
+        tensor_type,
+        GgmlTensorType::Q4K | GgmlTensorType::Q5K | GgmlTensorType::Q6K
     )
 }
 
@@ -2997,10 +3070,13 @@ fn tensor_kind_matches(tensor: &GgufTensorEntry, expected: Gemma4TensorKind) -> 
     match expected {
         Gemma4TensorKind::F32 => tensor.tensor_type == GgmlTensorType::F32,
         Gemma4TensorKind::BF16 => tensor.tensor_type == GgmlTensorType::BF16,
-        Gemma4TensorKind::KQuantized => matches!(
-            tensor.tensor_type,
-            GgmlTensorType::Q4K | GgmlTensorType::Q5K | GgmlTensorType::Q6K
-        ),
+        Gemma4TensorKind::Projection => {
+            is_native_k_quant(tensor.tensor_type)
+                || matches!(
+                    tensor.tensor_type,
+                    GgmlTensorType::F32 | GgmlTensorType::F16 | GgmlTensorType::BF16
+                )
+        }
     }
 }
 
@@ -3008,7 +3084,7 @@ fn tensor_kind_label(kind: Gemma4TensorKind) -> &'static str {
     match kind {
         Gemma4TensorKind::F32 => "F32",
         Gemma4TensorKind::BF16 => "BF16",
-        Gemma4TensorKind::KQuantized => "one of Q4K, Q5K, Q6K",
+        Gemma4TensorKind::Projection => "one of Q4K, Q5K, Q6K, F32, F16, BF16",
     }
 }
 
@@ -3016,7 +3092,9 @@ fn tensor_dequantized_kind_label(kind: Gemma4TensorKind) -> &'static str {
     match kind {
         Gemma4TensorKind::F32 => "F32",
         Gemma4TensorKind::BF16 => "BF16",
-        Gemma4TensorKind::KQuantized => "F32 dequantized from one of Q4K, Q5K, Q6K",
+        Gemma4TensorKind::Projection => {
+            "F32, or F32 dequantized from one of Q4K, Q5K, Q6K, F16, BF16"
+        }
     }
 }
 
@@ -3890,7 +3968,7 @@ mod tests {
         match kind {
             Gemma4TensorKind::F32 => GgmlTensorType::F32,
             Gemma4TensorKind::BF16 => GgmlTensorType::BF16,
-            Gemma4TensorKind::KQuantized => match index % 3 {
+            Gemma4TensorKind::Projection => match index % 3 {
                 0 => GgmlTensorType::Q4K,
                 1 => GgmlTensorType::Q5K,
                 _ => GgmlTensorType::Q6K,
@@ -3987,7 +4065,7 @@ mod tests {
             dtype: match spec.kind {
                 Gemma4TensorKind::F32 => SupportedDtype::F32,
                 Gemma4TensorKind::BF16 => SupportedDtype::BF16,
-                Gemma4TensorKind::KQuantized => panic!("dense helper received quantized spec"),
+                Gemma4TensorKind::Projection => panic!("dense helper received quantized spec"),
             },
             values: vec![1.0; len],
         }
@@ -4018,12 +4096,12 @@ mod tests {
             name: spec.name.clone(),
             shape: spec.shape.clone(),
             dtype: match spec.kind {
-                Gemma4TensorKind::F32 | Gemma4TensorKind::KQuantized => SupportedDtype::F32,
+                Gemma4TensorKind::F32 | Gemma4TensorKind::Projection => SupportedDtype::F32,
                 Gemma4TensorKind::BF16 => SupportedDtype::BF16,
             },
             values: vec![
                 match spec.kind {
-                    Gemma4TensorKind::KQuantized => 0.0,
+                    Gemma4TensorKind::Projection => 0.0,
                     _ => 1.0,
                 };
                 len
@@ -4131,7 +4209,7 @@ mod tests {
         match spec.kind {
             Gemma4TensorKind::F32 => (0..len).flat_map(|_| 1.0f32.to_le_bytes()).collect(),
             Gemma4TensorKind::BF16 => (0..len).flat_map(|_| 0x3f80u16.to_le_bytes()).collect(),
-            Gemma4TensorKind::KQuantized => {
+            Gemma4TensorKind::Projection => {
                 if raw_type == 0 {
                     return vec![0; len * std::mem::size_of::<f32>()];
                 }
@@ -4179,19 +4257,19 @@ mod tests {
             .map(|spec| match spec.kind {
                 Gemma4TensorKind::F32 => 0,
                 Gemma4TensorKind::BF16 => 30,
-                Gemma4TensorKind::KQuantized if spec.name.ends_with(".attn_q.weight") => {
+                Gemma4TensorKind::Projection if spec.name.ends_with(".attn_q.weight") => {
                     attn_q_raw_type
                 }
-                Gemma4TensorKind::KQuantized if spec.name.ends_with(".attn_k.weight") => {
+                Gemma4TensorKind::Projection if spec.name.ends_with(".attn_k.weight") => {
                     attn_k_raw_type
                 }
-                Gemma4TensorKind::KQuantized if spec.name.ends_with(".attn_v.weight") => {
+                Gemma4TensorKind::Projection if spec.name.ends_with(".attn_v.weight") => {
                     attn_v_raw_type
                 }
-                Gemma4TensorKind::KQuantized if spec.name.ends_with(".attn_output.weight") => {
+                Gemma4TensorKind::Projection if spec.name.ends_with(".attn_output.weight") => {
                     attn_o_raw_type
                 }
-                Gemma4TensorKind::KQuantized => 12,
+                Gemma4TensorKind::Projection => 12,
             })
             .collect();
         let payloads: Vec<Vec<u8>> = specs
@@ -4479,6 +4557,36 @@ mod tests {
     }
 
     #[test]
+    fn validate_gemma4_tensor_inventory_accepts_dense_float_projections() {
+        // Uploads differ in which projections they quantize: unsloth's Q4_K_M
+        // keeps every per-layer `inp_gate` and `proj` in F32. A projection may
+        // be K-quantized (native kernel) or dense float (exact f32 values).
+        let cfg = fixture_config();
+        for dense in [
+            GgmlTensorType::F32,
+            GgmlTensorType::F16,
+            GgmlTensorType::BF16,
+        ] {
+            let mut manifest = complete_inventory_manifest(&cfg);
+            for name in [
+                "blk.0.inp_gate.weight",
+                "blk.0.proj.weight",
+                "blk.3.attn_q.weight",
+                "blk.1.ffn_down.weight",
+            ] {
+                manifest
+                    .tensors
+                    .iter_mut()
+                    .find(|tensor| tensor.name == name)
+                    .unwrap()
+                    .tensor_type = dense;
+            }
+            validate_gemma4_tensor_inventory(&manifest, &cfg, None)
+                .unwrap_or_else(|err| panic!("{dense:?} projections must validate: {err:?}"));
+        }
+    }
+
+    #[test]
     fn validate_gemma4_tensor_inventory_rejects_wrong_tensor_type_with_field_name() {
         let cfg = fixture_config();
         let mut manifest = complete_inventory_manifest(&cfg);
@@ -4487,7 +4595,8 @@ mod tests {
             .iter_mut()
             .find(|tensor| tensor.name == "token_embd.weight")
             .unwrap();
-        tensor.tensor_type = GgmlTensorType::F32;
+        // Q8_0 projections are not supported on this path yet.
+        tensor.tensor_type = GgmlTensorType::Q8_0;
 
         let err = validate_gemma4_tensor_inventory(&manifest, &cfg, None)
             .expect_err("wrong tensor type must fail inventory validation");
@@ -4495,7 +4604,13 @@ mod tests {
         match err {
             OcelotlError::InvalidModel(invalid) => {
                 assert_eq!(invalid.field.as_deref(), Some("token_embd.weight"));
-                assert!(invalid.message.contains("expected one of Q4K, Q5K, Q6K"));
+                assert!(
+                    invalid
+                        .message
+                        .contains("expected one of Q4K, Q5K, Q6K, F32, F16, BF16"),
+                    "{}",
+                    invalid.message
+                );
             }
             other => panic!("expected InvalidModel for wrong tensor type, got {other:?}"),
         }
@@ -5069,6 +5184,36 @@ mod tests {
                 projection.as_ref().expect("Q4_K text sidecar").kind,
                 Gemma4NativeProjectionKind::Q4K
             );
+        }
+    }
+
+    #[test]
+    fn native_loader_leaves_dense_float_projections_to_the_dense_path() {
+        // Q and V stored Q6_K, K and O stored F32 (raw type 0), as some
+        // uploads keep projections dense: the K-quant ones get native
+        // sidecars, the F32 ones none, and nothing fails.
+        let cfg = row_valid_tiny_real_shaped_gguf_config();
+        let path = tmp_path("native_mixed_dense");
+        write_tiny_gemma4_gguf_with_attention_raw_types(&path, &cfg, 14, 0, 14, 0);
+
+        let native = load_gemma4_native_attention_projections_from_gguf(&path, &cfg)
+            .expect("a dense float projection must not fail the native loader");
+
+        let _ = std::fs::remove_file(path);
+
+        for layer in 0..cfg.block_count {
+            assert_eq!(
+                native.attn_q[layer].as_ref().map(|p| &p.kind),
+                Some(&Gemma4NativeProjectionKind::Q6K),
+                "layer {layer} q"
+            );
+            assert_eq!(
+                native.attn_v[layer].as_ref().map(|p| &p.kind),
+                Some(&Gemma4NativeProjectionKind::Q6K),
+                "layer {layer} v"
+            );
+            assert!(native.attn_k[layer].is_none(), "layer {layer} k is F32");
+            assert!(native.attn_o[layer].is_none(), "layer {layer} o is F32");
         }
     }
 
@@ -5650,22 +5795,25 @@ mod tests {
     }
 
     #[test]
-    fn validate_gemma4_dequantized_tensors_rejects_quantized_tensor_not_dequantized_to_f32() {
+    fn validate_gemma4_dequantized_tensors_rejects_a_dtype_its_role_forbids() {
+        // A projection may arrive as F32, F16 or BF16 (dense uploads keep their
+        // source dtype), so the dtype check bites on tensors whose role fixes
+        // it: a norm weight must be F32.
         let cfg = tiny_config();
         let mut tensors = complete_dequantized_loaded_tensors(&cfg);
         let tensor = tensors
             .iter_mut()
-            .find(|tensor| tensor.name == "token_embd.weight")
+            .find(|tensor| tensor.name == "output_norm.weight")
             .unwrap();
         tensor.dtype = SupportedDtype::BF16;
 
         let err = validate_gemma4_dequantized_tensors(&cfg, &tensors, None)
-            .expect_err("quantized Gemma4 tensor must be dequantized to F32");
+            .expect_err("a norm weight loaded as BF16 must be rejected");
 
         match err {
             OcelotlError::InvalidModel(invalid) => {
-                assert_eq!(invalid.field.as_deref(), Some("token_embd.weight"));
-                assert!(invalid.message.contains("F32 dequantized"));
+                assert_eq!(invalid.field.as_deref(), Some("output_norm.weight"));
+                assert!(invalid.message.contains("F32"), "{}", invalid.message);
             }
             other => panic!("expected InvalidModel for wrong dequant dtype, got {other:?}"),
         }
