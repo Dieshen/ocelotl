@@ -1579,30 +1579,37 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         let prompts: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(root.join("greedy_prompts.json")).unwrap())
                 .unwrap();
-        let tokenizer = load_gemma4_gguf_tokenizer(&model_path).expect("tokenizer must build");
+        // Prompt ids: llama.cpp's by default, so the verdict measures the model
+        // alone. OCELOTL_GEMMA4_GREEDY_PROMPT_IDS=ocelotl uses ocelotl's own
+        // tokenizer instead, for an end-to-end run.
+        let own_tokenizer = match std::env::var("OCELOTL_GEMMA4_GREEDY_PROMPT_IDS").as_deref() {
+            Ok("ocelotl") => {
+                Some(load_gemma4_gguf_tokenizer(&model_path).expect("tokenizer must build"))
+            }
+            Ok("llama") | Err(_) => None,
+            Ok(other) => {
+                panic!("OCELOTL_GEMMA4_GREEDY_PROMPT_IDS must be llama or ocelotl, got {other}")
+            }
+        };
         let (config, model) = load_text_projected_gemma4_model_with_native_attention(&model_path);
         let vocab = config.tokenizer_token_count;
 
         let mut rows = Vec::new();
         let mut failures = Vec::new();
         for p in &fixture.prompts {
-            let text = prompts["prompts"][p.prompt].as_str().unwrap();
-            let ours: Vec<u32> = tokenizer
-                .encode_with_configured_bos(text)
-                .expect("prompt must encode")
-                .iter()
-                .map(|t| t.0)
-                .collect();
-            assert_eq!(
-                ours, p.prompt_tokens,
-                "prompt {} tokenizes as llama.cpp does",
-                p.prompt
-            );
-
-            let mut sequence: Vec<TokenId> = p.prompt_tokens.iter().map(|&t| TokenId(t)).collect();
+            let prompt_tokens: Vec<u32> = match &own_tokenizer {
+                Some(tokenizer) => tokenizer
+                    .encode_with_configured_bos(prompts["prompts"][p.prompt].as_str().unwrap())
+                    .expect("prompt must encode")
+                    .iter()
+                    .map(|t| t.0)
+                    .collect(),
+                None => p.prompt_tokens.clone(),
+            };
+            let mut sequence: Vec<TokenId> = prompt_tokens.iter().map(|&t| TokenId(t)).collect();
             sequence.extend(p.tokens[..p.tokens.len() - 1].iter().map(|&t| TokenId(t)));
             let logits = model
-                .prefill_logits_from(&sequence, p.prompt_tokens.len() - 1)
+                .prefill_logits_from(&sequence, prompt_tokens.len() - 1)
                 .expect("teacher-forced prefill must run");
             let argmax: Vec<u32> = logits.chunks_exact(vocab).map(argmax_first).collect();
             assert_eq!(argmax.len(), p.tokens.len());
@@ -1610,6 +1617,8 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             let ok = greedy_within_noise_floor(ocelotl, p.cuda_first_divergence);
             rows.push(serde_json::json!({
                 "prompt": p.prompt,
+                "prompt_ids": if own_tokenizer.is_some() { "ocelotl" } else { "llama.cpp" },
+                "prompt_ids_match_llama_cpp": prompt_tokens == p.prompt_tokens,
                 "tokens": p.tokens.len(),
                 "ocelotl_first_divergence": ocelotl,
                 "cuda_first_divergence": p.cuda_first_divergence,
