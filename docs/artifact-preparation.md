@@ -445,8 +445,12 @@ cargo test --release -p ocelotl --lib -- --ignored --nocapture local_gemma4_q4_k
 
 The first checks the decoder against llama.cpp's own `Mean PPL(base)` and takes
 seconds. The second scores all 16 chunks (8,176 tokens) and gates them on
-`fixtures/gemma4/noise_floor_q4_k_m.json`; on the CPU path it takes hours and
-about 23 GB of memory. `OCELOTL_GEMMA4_KLD_CHUNKS=<n>` scores only the first
+`fixtures/gemma4/noise_floor_q4_k_m.json`. The CPU forward pass is
+single-threaded and holds about 6 GB; a 1024-token chunk takes around 20 to 40
+minutes depending on whether Windows runs it on a P-core or an E-core (2.3x
+apart on an i9-14900KF), so pin it to a P-core for the full run, for example
+`Start-Process ... -PassThru` then set `ProcessorAffinity` on the test binary.
+`OCELOTL_GEMMA4_KLD_CHUNKS=<n>` scores only the first
 `n` chunks for diagnosis and then fails on purpose, since the gate is defined
 on the whole corpus.
 

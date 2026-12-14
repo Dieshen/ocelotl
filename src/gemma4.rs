@@ -71,8 +71,7 @@ mod tests {
         Gemma4Config, Gemma4NativeProjectionKind, Gemma4TextModel, Gemma4TextWeights,
         load_gemma4_dequantized_tensors_from_gguf,
         load_gemma4_native_attention_projections_from_gguf,
-        load_gemma4_native_attn_q_projections_from_gguf,
-        load_gemma4_native_text_projections_from_gguf,
+        load_gemma4_native_attn_q_projections_from_gguf, load_gemma4_text_model_from_gguf,
     };
     use ocelotl_runtime::gemma::prefill;
     use ocelotl_tokenizer::Tokenizer;
@@ -1634,24 +1633,22 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
     fn load_text_projected_gemma4_model_with_native_attention(
         model_path: &Path,
     ) -> (Gemma4Config, Gemma4TextModel) {
-        let (mut config, tensors) = load_gemma4_dequantized_tensors_from_gguf(model_path)
-            .expect("local Gemma4 GGUF tensors must load through explicit F32 dequantization");
+        let manifest = inspect_gguf(model_path).expect("local Gemma4 GGUF must inspect");
+        let mut config =
+            Gemma4Config::try_from(&manifest).expect("local Gemma4 GGUF config must parse");
         assert!(
             config.multimodal,
             "selected real Gemma4 artifact should still be recorded as multimodal"
         );
         config.multimodal = false;
-        let weights = Gemma4TextWeights::from_loaded_tensors(&config, tensors)
-            .expect("dequantized local Gemma4 tensors must map into text weights");
-        let native_text = load_gemma4_native_text_projections_from_gguf(model_path, &config)
-            .expect("local Gemma4 native text sidecars must load");
-        let model = Gemma4TextModel::with_kernel_backend_and_native_text_projections(
+        let started = std::time::Instant::now();
+        let model = load_gemma4_text_model_from_gguf(
+            model_path,
             config.clone(),
-            weights,
             ocelotl_kernels::default_kernel_backend(),
-            native_text,
         )
-        .expect("text-projected Gemma4 model with native text projections must build");
+        .expect("Gemma4 text model must load from GGUF");
+        eprintln!("model loaded in {:.1}s", started.elapsed().as_secs_f64());
         (config, model)
     }
 
