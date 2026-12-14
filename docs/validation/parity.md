@@ -413,7 +413,7 @@ it is no longer bit-identical to the Scalar oracle.
 
 ## Parakeet TDT With Q8_0 Weights From GGUF
 
-`ParakeetModel::from_gguf` loads the NeMo-named GGUF Vulpine ships and keeps
+`ParakeetModel::from_gguf` loads the NeMo-named GGUF a downstream live-captioning app ships and keeps
 every linear as ggml `block_q8_0`. Q8_0 is lossy, so this path is compared with
 the f32 safetensors path under a quantized gate, not bit- or token-exactness.
 

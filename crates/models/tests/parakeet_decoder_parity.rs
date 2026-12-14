@@ -778,7 +778,7 @@ fn reference_tokens_never_fall_in_the_duration_band() {
     }
 }
 
-/// The Q8_0 GGUF Vulpine ships must transcribe the reference clip within the
+/// The Q8_0 GGUF a downstream live-captioning app ships must transcribe the reference clip within the
 /// quantized-path gate. Q8_0 changes every linear by up to 0.56 of a block
 /// step, so token-exactness is not promised; the approved gate for a
 /// quantized path is word error rate within +0.5 points of the f32 path,
