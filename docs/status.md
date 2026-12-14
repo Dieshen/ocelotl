@@ -188,9 +188,12 @@ without rewriting the gate. The two deferred families keep their own gates in th
 
 ## 0.2.0 Gates (deferred surfaces)
 
-1. **Gemma4**: a project-owner decision on the shape of the logit contract,
-   then text-only real-artifact tokenizer, layer, logit, and generated-token
-   parity against a pinned reference under whichever contract is chosen.
+1. **Gemma4**: ~~a project-owner decision on the shape of the logit
+   contract~~ **decided 2026-12-13: relative to llama.cpp's own noise.** The
+   contract and its measured noise floor are in `docs/validation/parity.md`
+   ("Gemma4 Logit Contract"). Remaining: text-only real-artifact tokenizer,
+   layer, logit, and generated-token parity against llama.cpp `b11606` under
+   that contract, on the unsloth Q4_K_M and Q8_0 uploads.
 2. **Whisper**: resolve the one-token divergence against a pure-greedy
    whisper.cpp reference, then exact-token local parity plus the repeatable
    equal-resource benchmark record, both captured at the candidate commit.

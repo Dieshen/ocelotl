@@ -609,7 +609,9 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         let tokenizer =
             load_gemma4_gguf_tokenizer(&path).expect("local Gemma4 GGUF tokenizer must build");
         assert_eq!(tokenizer.special_tokens().bos_token_id, Some(TokenId(2)));
-        assert_eq!(tokenizer.special_tokens().eos_token_id, Some(TokenId(1)));
+        // unsloth's upload (fixtures/gemma4/llama_cpp_reference.json) sets EOS to
+        // `<end_of_turn>` (106); the superseded bartowski upload used `<eos>` (1).
+        assert_eq!(tokenizer.special_tokens().eos_token_id, Some(TokenId(106)));
         assert!(tokenizer.add_bos_token());
         assert!(!tokenizer.add_space_prefix());
 
@@ -1256,15 +1258,17 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         println!(
             "Gemma4 layer0 native attention sidecars: q={q_kind:?}/{q_type:?} k={k_kind:?}/{k_type:?} v={v_kind:?}/{v_type:?} o={o_kind:?}/{o_type:?}"
         );
+        // unsloth's Q4_K_M mixes types differently from the superseded
+        // bartowski upload (which had Q6_K/Q5_K/Q6_K/Q5_K here).
         assert_eq!(
             q_kind,
-            Some(&Gemma4NativeProjectionKind::Q6K),
-            "selected Gemma4 Q4_K_M artifact should expose blk.0.attn_q.weight as native Q6_K"
+            Some(&Gemma4NativeProjectionKind::Q4K),
+            "selected Gemma4 Q4_K_M artifact should expose blk.0.attn_q.weight as native Q4_K"
         );
         assert_eq!(
             k_kind,
-            Some(&Gemma4NativeProjectionKind::Q5K),
-            "selected Gemma4 Q4_K_M artifact should expose blk.0.attn_k.weight as native Q5_K"
+            Some(&Gemma4NativeProjectionKind::Q4K),
+            "selected Gemma4 Q4_K_M artifact should expose blk.0.attn_k.weight as native Q4_K"
         );
         assert_eq!(
             v_kind,
@@ -1273,8 +1277,8 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         );
         assert_eq!(
             o_kind,
-            Some(&Gemma4NativeProjectionKind::Q5K),
-            "selected Gemma4 Q4_K_M artifact should expose blk.0.attn_output.weight as native Q5_K"
+            Some(&Gemma4NativeProjectionKind::Q4K),
+            "selected Gemma4 Q4_K_M artifact should expose blk.0.attn_output.weight as native Q4_K"
         );
     }
 
