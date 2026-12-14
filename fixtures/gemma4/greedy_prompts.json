@@ -1,0 +1,16 @@
+{
+  "fixture_version": 1,
+  "name": "gemma4_greedy_prompts",
+  "purpose": "Raw-completion prompts (no chat template; the server adds BOS) for the greedy-generation side of the Gemma4 noise floor: each is decoded greedily for n_predict tokens by two backends, and the first token index where they differ is recorded.",
+  "n_predict": 128,
+  "prompts": [
+    "The capital of France is",
+    "Write a short story about a lighthouse keeper who",
+    "def fibonacci(n):\n    \"\"\"",
+    "Explain why the sky is blue in simple terms.",
+    "It is a truth universally acknowledged, that a single man in possession of a good fortune",
+    "The three laws of thermodynamics can be summarized as follows:",
+    "A recipe for bread needs four ingredients:",
+    "In 1969, the Apollo 11 mission"
+  ]
+}

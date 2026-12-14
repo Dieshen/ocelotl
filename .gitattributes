@@ -1,0 +1,3 @@
+# Hashed fixtures: git must not convert their line endings, or the hash
+# recorded in fixtures/gemma4/llama_cpp_reference.json breaks on checkout.
+fixtures/gemma4/kld_corpus.txt -text
