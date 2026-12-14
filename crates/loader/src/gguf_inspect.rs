@@ -1972,7 +1972,8 @@ mod tests {
             "Gemma4 GGUF tokenizer should expose a chat template mentioning messages"
         );
         assert_eq!(tokenizer.bos_token_id, Some(2));
-        assert_eq!(tokenizer.eos_token_id, Some(1));
+        // unsloth upload: EOS is `<end_of_turn>` (106); bartowski used `<eos>` (1).
+        assert_eq!(tokenizer.eos_token_id, Some(106));
         assert_eq!(tokenizer.unknown_token_id, Some(3));
         assert_eq!(tokenizer.padding_token_id, Some(0));
         assert_eq!(tokenizer.mask_token_id, Some(4));

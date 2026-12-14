@@ -1,15 +1,15 @@
 {
   "fixture_version": 1,
   "name": "gemma4_gguf_basic_prompt",
-  "source": "bartowski/google_gemma-4-E4B-it-GGUF google_gemma-4-E4B-it-Q4_K_M.gguf at revision c04cb322fd63e347db759a08b6249b867488ccf8; embedded GGUF tokenizer metadata loaded by Ocelotl GgufBpeTokenizer.",
+  "source": "unsloth/gemma-4-E4B-it-GGUF gemma-4-E4B-it-Q4_K_M.gguf (sha256 85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87, pinned in fixtures/gemma4/llama_cpp_reference.json); embedded GGUF tokenizer metadata loaded by Ocelotl GgufBpeTokenizer. Earlier captures used bartowski/google_gemma-4-E4B-it-GGUF at revision c04cb322fd63e347db759a08b6249b867488ccf8 and produced the same IDs.",
   "input": "Hello",
   "expected_token_ids": [9259],
   "expected_with_bos_token_ids": [2, 9259],
   "decoded": "Hello",
-  "reference_status": "Implementation regression fixture captured from Ocelotl's GGUF BPE backend on 2026-06-05. External llama.cpp reference proof passed locally on 2026-06-05 against llama.cpp commit 856c3adac1709be15e1ea2529a0e89f742d25fe0 (describe b9127-1-g856c3adac).",
+  "reference_status": "Implementation regression fixture captured from Ocelotl's GGUF BPE backend on 2026-06-05. External llama.cpp reference proof passed locally on 2026-06-05 against llama.cpp b9127 (856c3adac1709be15e1ea2529a0e89f742d25fe0), and again on 2026-12-13 against the pinned release b11606 (1b70350c92563449576bcbbf552994b1d1ed847d) on the unsloth upload, with identical IDs.",
   "llama_cpp_reference": {
     "tool": "llama-tokenize",
-    "revision": "856c3adac1709be15e1ea2529a0e89f742d25fe0 (describe b9127-1-g856c3adac)",
+    "revision": "1b70350c92563449576bcbbf552994b1d1ed847d (release b11606)",
     "source": "ggml-org/llama.cpp tools/tokenize; llama-tokenize prints Python-style ID arrays with --ids and uses the model BOS setting unless --no-bos is supplied.",
     "bos_free_command": ["llama-tokenize", "--model", "<model.gguf>", "--prompt", "Hello", "--ids", "--no-bos", "--no-escape", "--log-disable"],
     "configured_bos_command": ["llama-tokenize", "--model", "<model.gguf>", "--prompt", "Hello", "--ids", "--no-escape", "--log-disable"],
