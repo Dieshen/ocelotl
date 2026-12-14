@@ -16,7 +16,10 @@
 #      which shows the instrument measures the backends, not itself.
 #   5. Greedy generation of every prompt in fixtures/gemma4/greedy_prompts.json
 #      through llama-server on CPU and on CUDA; records the first token index
-#      where the two token streams differ.
+#      where the two token streams differ, and the CPU prompt and generated
+#      token ids as the reference ocelotl is compared with.
+#
+#   -GreedyOnly skips steps 3 and 4 (the hashes are still verified first).
 #
 # Usage:
 #   pwsh -File tools/gemma4-noise-floor.ps1 -Model <gguf> -ReleaseDir <dir with
@@ -34,7 +37,8 @@ param(
     [int]$Ctx = 1024,
     [int]$Chunks = 16,
     [int]$Threads = 16,
-    [int]$Port = 8097
+    [int]$Port = 8097,
+    [switch]$GreedyOnly
 )
 
 Set-StrictMode -Version Latest
@@ -97,14 +101,17 @@ function Read-KldStats([string]$Log) {
     }
 }
 
-Write-Host '==> CPU base (full-vocabulary log-probabilities)' -ForegroundColor Cyan
-Invoke-Perplexity $cpuDir @('-ngl', '0', '--kl-divergence-base', $base) (Join-Path $WorkDir 'cpu-base.log')
-Write-Host '==> CUDA vs CPU base' -ForegroundColor Cyan
-Invoke-Perplexity $cudaDir @('-ngl', '99', '--kl-divergence-base', $base, '--kl-divergence') (Join-Path $WorkDir 'cuda-vs-cpu.log')
-Write-Host '==> CPU vs CPU base (control)' -ForegroundColor Cyan
-Invoke-Perplexity $cpuDir @('-ngl', '0', '--kl-divergence-base', $base, '--kl-divergence') (Join-Path $WorkDir 'cpu-vs-cpu.log')
+if (-not $GreedyOnly) {
+    Write-Host '==> CPU base (full-vocabulary log-probabilities)' -ForegroundColor Cyan
+    Invoke-Perplexity $cpuDir @('-ngl', '0', '--kl-divergence-base', $base) (Join-Path $WorkDir 'cpu-base.log')
+    Write-Host '==> CUDA vs CPU base' -ForegroundColor Cyan
+    Invoke-Perplexity $cudaDir @('-ngl', '99', '--kl-divergence-base', $base, '--kl-divergence') (Join-Path $WorkDir 'cuda-vs-cpu.log')
+    Write-Host '==> CPU vs CPU base (control)' -ForegroundColor Cyan
+    Invoke-Perplexity $cpuDir @('-ngl', '0', '--kl-divergence-base', $base, '--kl-divergence') (Join-Path $WorkDir 'cpu-vs-cpu.log')
+}
 
-$scored = $Chunks * ($Ctx / 2)
+# llama-perplexity scores positions n_ctx/2 .. n_ctx-2 of each chunk.
+$scored = $Chunks * ($Ctx - 1 - [Math]::Floor($Ctx / 2))
 
 function Get-GreedyStreams([string]$Dir, [string]$Ngl) {
     $exe = Join-Path $Dir 'llama-server.exe'
@@ -121,7 +128,9 @@ function Get-GreedyStreams([string]$Dir, [string]$Ngl) {
         foreach ($p in $Prompts.prompts) {
             $body = @{ prompt = $p; n_predict = $Prompts.n_predict; temperature = 0; top_k = 1; samplers = @('top_k'); seed = 0; cache_prompt = $false; return_tokens = $true } | ConvertTo-Json
             $r = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/completion" -Body $body -ContentType 'application/json'
-            , @($r.tokens)
+            $tokBody = @{ content = $p; add_special = $true } | ConvertTo-Json
+            $t = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/tokenize" -Body $tokBody -ContentType 'application/json'
+            , [ordered]@{ prompt_tokens = @($t.tokens); tokens = @($r.tokens) }
         }
     }
     finally {
@@ -134,7 +143,7 @@ Write-Host '==> Greedy generation, CPU then CUDA' -ForegroundColor Cyan
 $cpuStreams = Get-GreedyStreams $cpuDir '0'
 $cudaStreams = Get-GreedyStreams $cudaDir '99'
 $greedy = for ($i = 0; $i -lt $Prompts.prompts.Count; $i++) {
-    $a = @($cpuStreams[$i]); $b = @($cudaStreams[$i])
+    $a = @($cpuStreams[$i].tokens); $b = @($cudaStreams[$i].tokens)
     $n = [Math]::Min($a.Count, $b.Count)
     $first = $null
     for ($j = 0; $j -lt $n; $j++) { if ($a[$j] -ne $b[$j]) { $first = $j; break } }
@@ -147,9 +156,14 @@ $result = [ordered]@{
     model = $modelName
     settings = ($settings -join ' ')
     ctx = $Ctx; chunks = $Chunks; scored_tokens = $scored
-    cuda_vs_cpu = Read-KldStats (Join-Path $WorkDir 'cuda-vs-cpu.log')
-    cpu_vs_cpu_control = Read-KldStats (Join-Path $WorkDir 'cpu-vs-cpu.log')
     greedy = @($greedy)
+    cpu_reference = @(for ($i = 0; $i -lt $Prompts.prompts.Count; $i++) {
+        [ordered]@{ prompt = $i; prompt_tokens = $cpuStreams[$i].prompt_tokens; tokens = $cpuStreams[$i].tokens }
+    })
+}
+if (-not $GreedyOnly) {
+    $result.cuda_vs_cpu = Read-KldStats (Join-Path $WorkDir 'cuda-vs-cpu.log')
+    $result.cpu_vs_cpu_control = Read-KldStats (Join-Path $WorkDir 'cpu-vs-cpu.log')
 }
 $json = $result | ConvertTo-Json -Depth 5
 if ($Out) { Set-Content -LiteralPath $Out -Value $json }
