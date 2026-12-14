@@ -416,11 +416,24 @@ fn dequantize_k_quant_payload_f32(
     }
 
     let mut values = Vec::with_capacity(element_count);
+    dequantize_blocks(tensor_type, tensor_name, data, &mut values)?;
+    debug_assert_eq!(values.len(), element_count);
+    Ok(values)
+}
+
+/// Append the values of whole quant blocks; `data` holds a whole number of
+/// blocks. The one dequantizer behind both whole-tensor and per-row loading.
+fn dequantize_blocks(
+    tensor_type: GgmlTensorType,
+    tensor_name: &str,
+    data: &[u8],
+    values: &mut Vec<f32>,
+) -> Result<()> {
     match tensor_type {
-        GgmlTensorType::Q4K => dequantize_q4_k_blocks(data, &mut values),
-        GgmlTensorType::Q5K => dequantize_q5_k_blocks(data, &mut values),
-        GgmlTensorType::Q6K => dequantize_q6_k_blocks(data, &mut values),
-        GgmlTensorType::Q8_0 => dequantize_q8_0_blocks(data, &mut values),
+        GgmlTensorType::Q4K => dequantize_q4_k_blocks(data, values),
+        GgmlTensorType::Q5K => dequantize_q5_k_blocks(data, values),
+        GgmlTensorType::Q6K => dequantize_q6_k_blocks(data, values),
+        GgmlTensorType::Q8_0 => dequantize_q8_0_blocks(data, values),
         other => {
             return Err(unsupported_gguf_tensor_type(
                 other,
@@ -429,8 +442,107 @@ fn dequantize_k_quant_payload_f32(
             ));
         }
     }
-    debug_assert_eq!(values.len(), element_count);
-    Ok(values)
+    Ok(())
+}
+
+/// A block-quantized GGUF matrix kept in its quantized bytes and dequantized
+/// one row at a time: an embedding table looked up by token, without holding
+/// the whole table as F32. GGUF stores `[row_len, row_count]` with each row
+/// contiguous, so row `r` is the byte range `r * row_byte_len ..`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GgufQuantizedRows {
+    name: String,
+    tensor_type: GgmlTensorType,
+    row_len: usize,
+    row_count: usize,
+    row_byte_len: usize,
+    data: Vec<u8>,
+}
+
+impl GgufQuantizedRows {
+    pub fn new(tensor: LoadedGgufKQuantTensorBytes) -> Result<Self> {
+        let invalid = |message: String| {
+            OcelotlError::from(InvalidModelError {
+                path: None,
+                field: Some(tensor.name.clone()),
+                message,
+            })
+        };
+        let layout = tensor.tensor_type.quant_layout().ok_or_else(|| {
+            unsupported_gguf_tensor_type(
+                tensor.tensor_type,
+                &tensor.name,
+                GgufValueMode::DenseOrKQuantized,
+            )
+        })?;
+        let [row_len, row_count] = tensor.shape[..] else {
+            return Err(invalid(format!(
+                "quantized rows need a 2-D tensor, got shape {:?}",
+                tensor.shape
+            )));
+        };
+        let block_elements = layout.block_element_count as usize;
+        if row_len == 0 || row_len % block_elements != 0 {
+            return Err(invalid(format!(
+                "row length {row_len} is not a positive multiple of the {:?} block size {block_elements}",
+                tensor.tensor_type
+            )));
+        }
+        let row_byte_len = (row_len / block_elements) * layout.block_byte_len as usize;
+        if row_count.checked_mul(row_byte_len) != Some(tensor.data.len()) {
+            return Err(invalid(format!(
+                "{} payload bytes, expected {row_count} rows of {row_byte_len}",
+                tensor.data.len()
+            )));
+        }
+        Ok(Self {
+            name: tensor.name,
+            tensor_type: tensor.tensor_type,
+            row_len,
+            row_count,
+            row_byte_len,
+            data: tensor.data,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn tensor_type(&self) -> GgmlTensorType {
+        self.tensor_type
+    }
+
+    pub fn row_len(&self) -> usize {
+        self.row_len
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    /// Bytes held: the quantized payload, not its F32 size.
+    pub fn byte_len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Append row `row`'s `row_len` values to `out`.
+    pub fn dequantize_row_into(&self, row: usize, out: &mut Vec<f32>) -> Result<()> {
+        if row >= self.row_count {
+            return Err(OcelotlError::from(InvalidModelError {
+                path: None,
+                field: Some(self.name.clone()),
+                message: format!("row {row} out of range for {} rows", self.row_count),
+            }));
+        }
+        let start = row * self.row_byte_len;
+        dequantize_blocks(
+            self.tensor_type,
+            &self.name,
+            &self.data[start..start + self.row_byte_len],
+            out,
+        )
+    }
 }
 
 fn dequantize_q4_k_blocks(data: &[u8], values: &mut Vec<f32>) {
@@ -1225,6 +1337,60 @@ mod tests {
 
     /// One `block_q8_0`: an f16 scale then 32 int8 values. Scale 0.5 (0x3800) is
     /// exact in f16 and f32, so every dequantized value is exactly `0.5 * q`.
+    #[test]
+    fn quantized_rows_dequantize_each_row_as_the_whole_tensor_does() {
+        // Two rows of 512 values (two blocks each), every block different,
+        // so a row read from the wrong offset cannot match.
+        let blocks = [
+            q4_k_block(),
+            q4_k_all_groups_block(),
+            q4_k_all_groups_block(),
+            q4_k_block(),
+        ];
+        let mut data: Vec<u8> = blocks.concat();
+        data[4 + 144 * 2] ^= 0x15; // perturb a scale in block 2
+        let mut whole = Vec::new();
+        dequantize_blocks(GgmlTensorType::Q4K, "t", &data, &mut whole).unwrap();
+
+        let rows = GgufQuantizedRows::new(LoadedGgufKQuantTensorBytes {
+            name: "t".to_string(),
+            shape: vec![512, 2],
+            tensor_type: GgmlTensorType::Q4K,
+            data,
+        })
+        .unwrap();
+        assert_eq!(
+            (rows.row_len(), rows.row_count(), rows.byte_len()),
+            (512, 2, 4 * 144)
+        );
+        let mut row0 = Vec::new();
+        rows.dequantize_row_into(0, &mut row0).unwrap();
+        let mut row1 = Vec::new();
+        rows.dequantize_row_into(1, &mut row1).unwrap();
+        assert_eq!(row0, whole[..512]);
+        assert_eq!(row1, whole[512..]);
+        assert_ne!(row0, row1, "test is blind: the rows must differ");
+        assert!(rows.dequantize_row_into(2, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn quantized_rows_reject_a_payload_of_the_wrong_size() {
+        let err = GgufQuantizedRows::new(LoadedGgufKQuantTensorBytes {
+            name: "t".to_string(),
+            shape: vec![256, 2],
+            tensor_type: GgmlTensorType::Q4K,
+            data: q4_k_block(),
+        });
+        assert!(err.is_err());
+        let err = GgufQuantizedRows::new(LoadedGgufKQuantTensorBytes {
+            name: "t".to_string(),
+            shape: vec![128, 2],
+            tensor_type: GgmlTensorType::Q4K,
+            data: q4_k_block(),
+        });
+        assert!(err.is_err(), "a row shorter than one block");
+    }
+
     fn q8_0_block() -> Vec<u8> {
         let mut block = vec![0x00, 0x38];
         block.extend((0..32).map(|i| (i as i8 - 16) as u8));
