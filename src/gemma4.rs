@@ -1480,6 +1480,157 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         );
     }
 
+    /// First index where the two token streams differ; a stream that ends
+    /// early differs at its end.
+    fn first_divergence(ocelotl: &[u32], reference: &[u32]) -> Option<usize> {
+        let shared = ocelotl.len().min(reference.len());
+        (0..shared)
+            .find(|&i| ocelotl[i] != reference[i])
+            .or((ocelotl.len() != reference.len()).then_some(shared))
+    }
+
+    /// Ocelotl may diverge from llama.cpp CPU no earlier than llama.cpp CUDA
+    /// does, and not at all on a prompt where CUDA does not.
+    fn greedy_within_noise_floor(ocelotl: Option<usize>, cuda: Option<usize>) -> bool {
+        match (ocelotl, cuda) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(o), Some(c)) => o >= c,
+        }
+    }
+
+    fn argmax_first(row: &[f32]) -> u32 {
+        let mut best = 0;
+        for (i, &v) in row.iter().enumerate().skip(1) {
+            if v > row[best] {
+                best = i;
+            }
+        }
+        best as u32
+    }
+
+    #[test]
+    fn greedy_divergence_and_gate_follow_the_contract() {
+        assert_eq!(first_divergence(&[1, 2, 3], &[1, 2, 3]), None);
+        assert_eq!(first_divergence(&[1, 9, 3], &[1, 2, 3]), Some(1));
+        assert_eq!(first_divergence(&[1, 2], &[1, 2, 3]), Some(2));
+        assert!(greedy_within_noise_floor(None, None));
+        assert!(greedy_within_noise_floor(None, Some(4)));
+        assert!(greedy_within_noise_floor(Some(4), Some(4)));
+        assert!(greedy_within_noise_floor(Some(9), Some(4)));
+        assert!(!greedy_within_noise_floor(Some(3), Some(4)));
+        assert!(!greedy_within_noise_floor(Some(90), None));
+        assert_eq!(argmax_first(&[0.0, 2.0, 2.0, 1.0]), 1);
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct GreedyReferenceFixture {
+        n_predict: usize,
+        prompts: Vec<GreedyReferencePrompt>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct GreedyReferencePrompt {
+        prompt: usize,
+        prompt_tokens: Vec<u32>,
+        tokens: Vec<u32>,
+        cuda_first_divergence: Option<usize>,
+    }
+
+    #[test]
+    fn greedy_reference_fixture_matches_its_prompts() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join("gemma4");
+        let fixture: GreedyReferenceFixture =
+            serde_json::from_str(&fs::read_to_string(root.join("greedy_cpu_q4_k_m.json")).unwrap())
+                .unwrap();
+        let prompts: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join("greedy_prompts.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            fixture.n_predict,
+            prompts["n_predict"].as_u64().unwrap() as usize
+        );
+        assert_eq!(
+            fixture.prompts.len(),
+            prompts["prompts"].as_array().unwrap().len()
+        );
+        for (i, p) in fixture.prompts.iter().enumerate() {
+            assert_eq!(p.prompt, i);
+            assert_eq!(p.prompt_tokens[0], 2, "prompt {i} starts with BOS");
+            assert!(!p.tokens.is_empty() && p.tokens.len() <= fixture.n_predict);
+        }
+    }
+
+    /// Greedy generation, teacher-forced: one prefill over the prompt and
+    /// llama.cpp CPU's completion gives ocelotl's argmax after each of
+    /// llama.cpp's prefixes. Up to the first divergence that is exactly
+    /// ocelotl's own greedy stream, so the first divergence is the same.
+    #[test]
+    #[ignore = "requires Gemma4 Q4_K_M GGUF; see docs/artifact-preparation.md"]
+    fn local_gemma4_q4_k_m_greedy_diverges_no_earlier_than_llama_cpp_cuda() {
+        let model_path = local_gemma4_gguf_path();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join("gemma4");
+        let fixture: GreedyReferenceFixture =
+            serde_json::from_str(&fs::read_to_string(root.join("greedy_cpu_q4_k_m.json")).unwrap())
+                .unwrap();
+        let prompts: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join("greedy_prompts.json")).unwrap())
+                .unwrap();
+        let tokenizer = load_gemma4_gguf_tokenizer(&model_path).expect("tokenizer must build");
+        let (config, model) = load_text_projected_gemma4_model_with_native_attention(&model_path);
+        let vocab = config.tokenizer_token_count;
+
+        let mut rows = Vec::new();
+        let mut failures = Vec::new();
+        for p in &fixture.prompts {
+            let text = prompts["prompts"][p.prompt].as_str().unwrap();
+            let ours: Vec<u32> = tokenizer
+                .encode_with_configured_bos(text)
+                .expect("prompt must encode")
+                .iter()
+                .map(|t| t.0)
+                .collect();
+            assert_eq!(
+                ours, p.prompt_tokens,
+                "prompt {} tokenizes as llama.cpp does",
+                p.prompt
+            );
+
+            let mut sequence: Vec<TokenId> = p.prompt_tokens.iter().map(|&t| TokenId(t)).collect();
+            sequence.extend(p.tokens[..p.tokens.len() - 1].iter().map(|&t| TokenId(t)));
+            let logits = model
+                .prefill_logits_from(&sequence, p.prompt_tokens.len() - 1)
+                .expect("teacher-forced prefill must run");
+            let argmax: Vec<u32> = logits.chunks_exact(vocab).map(argmax_first).collect();
+            assert_eq!(argmax.len(), p.tokens.len());
+            let ocelotl = first_divergence(&argmax, &p.tokens);
+            let ok = greedy_within_noise_floor(ocelotl, p.cuda_first_divergence);
+            rows.push(serde_json::json!({
+                "prompt": p.prompt,
+                "tokens": p.tokens.len(),
+                "ocelotl_first_divergence": ocelotl,
+                "cuda_first_divergence": p.cuda_first_divergence,
+                "within": ok,
+            }));
+            if !ok {
+                failures.push(p.prompt);
+            }
+        }
+        let report = serde_json::to_string_pretty(&rows).unwrap();
+        eprintln!("{report}");
+        if let Ok(path) = std::env::var("OCELOTL_GEMMA4_GREEDY_REPORT") {
+            fs::write(&path, &report).expect("greedy report must write");
+        }
+        assert!(
+            failures.is_empty(),
+            "prompts diverging earlier than CUDA: {failures:?}"
+        );
+    }
+
     fn load_text_projected_gemma4_model_with_native_attention(
         model_path: &Path,
     ) -> (Gemma4Config, Gemma4TextModel) {
