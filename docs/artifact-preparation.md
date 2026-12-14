@@ -410,6 +410,24 @@ top-20 overlap. Layer samples drift gradually, first exceeding `0.05` at layer
 later-layer numeric drift as the active MF.8 worklist, not an artifact setup or
 single-projection failure. Do not widen the fixture tolerance to make this pass.
 
+### Gemma4 noise floor (llama.cpp b11606)
+
+The Gemma4 logit contract (`docs/validation/parity.md`) is measured from
+llama.cpp against itself. Download the three `b11606` Windows release assets
+named in `fixtures/gemma4/llama_cpp_reference.json` into one directory, and the
+unsloth GGUF uploads named there, then run:
+
+```powershell
+pwsh -File tools/gemma4-noise-floor.ps1 -Model D:\path\to\gemma-4-E4B-it-Q4_K_M.gguf `
+  -ReleaseDir D:\path\to\llamacpp-b11606 -WorkDir D:\scratch\gemma-kld -Out noise-floor.json
+```
+
+The script refuses to run anything unless every zip, the model and the corpus
+match their pinned SHA-256 digests. It needs about 4.5 GB of scratch space for
+the saved base log-probabilities. `llama-debug` is not in the release assets;
+for the layer and final-logit harnesses, build `examples/debug` from the
+`b11606` tag (CMake Release).
+
 ## 6. Keeping Artifacts Out Of Git
 
 `local-artifacts/` is listed in `.gitignore`. This is intentional and

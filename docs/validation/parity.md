@@ -174,6 +174,70 @@ Exact token equality is the parity contract. Before claiming independent
 llama.cpp parity, refresh the ignored reference proof with a pinned llama.cpp
 tag/commit and record that build identity in the tokenizer fixture.
 
+## Gemma4 Logit Contract
+
+**Owner decision, 2026-12-13**: Gemma4 logits are judged "relative to
+llama.cpp's own noise". Every threshold below is measured from llama.cpp
+against itself; none is chosen by hand, and none may be relaxed after it is
+measured. This contract supersedes the raw-logit `0.05`-absolute shape used by
+the earlier fixtures, whose evidence was on a different upload (below).
+
+**Reference** (`fixtures/gemma4/llama_cpp_reference.json`):
+
+- llama.cpp release `b11606` (`1b70350c92563449576bcbbf552994b1d1ed847d`), the
+  official CPU and CUDA 13.4 Windows assets, each zip verified against the
+  SHA-256 digest GitHub publishes for it before anything runs.
+- Settings: `--flash-attn off --cache-type-k f32 --cache-type-v f32
+  --no-repack`.
+- Artifacts: the unsloth uploads the downstream app ships,
+  `gemma-4-E4B-it-Q4_K_M.gguf`
+  (`85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87`) and
+  `gemma-4-E4B-it-Q8_0.gguf`
+  (`f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012`). All
+  earlier Gemma4 parity evidence (the layer-0 discriminator, the 42-layer
+  final-logit runs) was on bartowski's Q4_K_M, a different upload with a
+  different quantization mix; it is superseded, not carried over.
+
+**Corpus**: `fixtures/gemma4/kld_corpus.txt`, 90,080 characters of public-domain
+prose (21,824 tokens). Run at context 1024 for 16 chunks, `llama-perplexity`
+scores the second half of each chunk: **8,192 scored tokens**, each with a full
+262,144-way distribution. Context 1024 spans both Gemma4's 512-token
+sliding-window layers and its global layers. 8,192 tokens put about 82 samples
+above the 99th percentile, enough for a stable p99; the maximum is a single
+sample and is reported as such.
+
+**Noise floor, Q4_K_M** (`tools/gemma4-noise-floor.ps1`, RTX 4080 SUPER,
+measured 2026-12-13; two runs gave identical numbers, so on this machine the
+floor is deterministic, not a random draw):
+
+| per-token metric vs llama.cpp CPU | llama.cpp CUDA (noise pair) | llama.cpp CPU again (control) |
+|---|---|---|
+| mean KL divergence | 0.021078 | 0.000000 |
+| median KL divergence | 0.008015 | 0.000000 |
+| p99 KL divergence | 0.199631 | 0.000038 |
+| p99.9 KL divergence | 1.111262 | 0.000051 |
+| max KL divergence | 4.097429 | 0.000061 |
+| top-1 agreement | 93.652% | 100.000% |
+
+The control's residue is the 16-bit quantization of the stored base
+log-probabilities, not nondeterminism. Greedy generation, 128 tokens of each
+prompt in `fixtures/gemma4/greedy_prompts.json` (raw completion, argmax), CPU
+against CUDA: prompts 1, 3, 4 and 5 first diverge at token 60, 38, 26 and 41;
+prompts 0, 2, 6 and 7 do not diverge (prompt 0 stops at 14 tokens on both).
+
+**The gate.** Ocelotl against llama.cpp CPU, same corpus, chunks and scored
+tokens, must be no worse than the noise pair on every metric: mean, p99 and max
+KL divergence at or below the CUDA column, top-1 agreement at or above it.
+Because the noise pair itself diverges in greedy generation, the generation
+gate is per prompt: ocelotl's first divergence from llama.cpp CPU must come no
+earlier than CUDA's for that prompt, and a prompt CUDA never diverges on must
+not diverge for ocelotl within its 128 tokens. Q8_0 gets its own noise floor,
+measured the same way, before ocelotl is judged on it.
+
+**Reproducing it**: the corpus, prompts, pin and script are in the repository;
+the release assets and artifacts are fetched separately and verified by hash
+(`docs/artifact-preparation.md`).
+
 ## Post-M3 Gemma4 GGUF Logits
 
 Gemma4 real-artifact logits parity is opt-in because it requires the selected
