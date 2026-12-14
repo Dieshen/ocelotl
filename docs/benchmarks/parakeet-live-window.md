@@ -117,9 +117,9 @@ its own slice and the output stays bit-identical (thread scaling exact; encoder 
 
 Words over the 23 windows: 1056 at every step.
 
-## Q8_0 weights from Vulpine's GGUF
+## Q8_0 weights from the downstream app's GGUF
 
-`ParakeetModel::from_gguf` loads the NeMo-named GGUF Vulpine ships, holding linears as `block_q8_0`. Same
+`ParakeetModel::from_gguf` loads the NeMo-named GGUF a downstream live-captioning app ships, holding linears as `block_q8_0`. Same
 23 windows, 32 threads, f32 and Q8_0 runs interleaved over four rounds; word error rate against the
 1,415-word NOTSOFAR reference:
 
