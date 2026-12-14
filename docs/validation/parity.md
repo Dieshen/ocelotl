@@ -200,10 +200,12 @@ the earlier fixtures, whose evidence was on a different upload (below).
 
 **Corpus**: `fixtures/gemma4/kld_corpus.txt`, 90,080 characters of public-domain
 prose (21,824 tokens). Run at context 1024 for 16 chunks, `llama-perplexity`
-scores the second half of each chunk: **8,192 scored tokens**, each with a full
-262,144-way distribution. Context 1024 spans both Gemma4's 512-token
-sliding-window layers and its global layers. 8,192 tokens put about 82 samples
-above the 99th percentile, enough for a stable p99; the maximum is a single
+scores positions 512 to 1022 of each chunk, each predicting the next token:
+**8,176 scored tokens** (16 × 511), each with a full 262,144-way distribution.
+(An earlier revision of this section said 8,192, counting half of each chunk;
+the count llama.cpp scores, and the decoder test below checks, is 8,176.)
+Context 1024 spans both Gemma4's 512-token sliding-window layers and its global
+layers. 8,176 tokens put about 82 samples above the 99th percentile, enough for a stable p99; the maximum is a single
 sample and is reported as such.
 
 **Noise floor, Q4_K_M** (`tools/gemma4-noise-floor.ps1`, RTX 4080 SUPER,

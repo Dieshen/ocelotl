@@ -1,0 +1,39 @@
+{
+  "fixture_version": 1,
+  "name": "gemma4_q4_k_m_llama_cpp_noise_floor",
+  "purpose": "llama.cpp measured against itself on the reference corpus. Ocelotl's logits are scored against the same CPU base and must be no further from it than llama.cpp CUDA is. Measured, never relaxed: see docs/validation/parity.md, Gemma4 Logit Contract.",
+  "reference": "fixtures/gemma4/llama_cpp_reference.json",
+  "produced_by": "tools/gemma4-noise-floor.ps1",
+  "measured": "2026-12-13, RTX 4080 SUPER, i9-14900KF",
+  "model": "gemma-4-E4B-it-Q4_K_M.gguf",
+  "ctx": 1024,
+  "chunks": 16,
+  "scored_tokens": 8176,
+  "base_file": {
+    "description": "llama-perplexity --kl-divergence-base output of the CPU build on the corpus. Not committed (4.3 GB); regenerate with the script.",
+    "mean_ppl_base": 75.010019,
+    "mean_ppl_base_note": "PPL as decoded from the quantized base file, printed by llama.cpp as Mean PPL(base). The decoder must reproduce it."
+  },
+  "cpu_mean_ppl": 77.172865,
+  "cuda_vs_cpu": {
+    "mean_kld": 0.021078,
+    "median_kld": 0.008015,
+    "p99_kld": 0.199631,
+    "p999_kld": 1.111262,
+    "max_kld": 4.097429,
+    "top1_agreement_pct": 93.652
+  },
+  "cpu_vs_cpu_control": {
+    "mean_kld": 0.0,
+    "median_kld": 0.0,
+    "p99_kld": 0.000038,
+    "p999_kld": 0.000051,
+    "max_kld": 0.000061,
+    "top1_agreement_pct": 100.0
+  },
+  "gate": {
+    "at_most_cuda": ["mean_kld", "p99_kld", "max_kld"],
+    "at_least_cuda": ["top1_agreement_pct"],
+    "reported_not_gated": ["median_kld", "p999_kld"]
+  }
+}

@@ -54,6 +54,9 @@ fn tokenizer_error(message: impl Into<String>) -> OcelotlError {
 }
 
 #[cfg(test)]
+mod kld;
+
+#[cfg(test)]
 mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -1279,6 +1282,201 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             o_kind,
             Some(&Gemma4NativeProjectionKind::Q4K),
             "selected Gemma4 Q4_K_M artifact should expose blk.0.attn_output.weight as native Q4_K"
+        );
+    }
+
+    fn load_q4_k_m_noise_floor() -> serde_json::Value {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join("gemma4")
+            .join("noise_floor_q4_k_m.json");
+        serde_json::from_str(&fs::read_to_string(&path).expect("noise floor fixture must read"))
+            .expect("noise floor fixture must parse")
+    }
+
+    fn fixture_f64(value: &serde_json::Value, pointer: &str) -> f64 {
+        value
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or_else(|| panic!("noise floor fixture must have number {pointer}"))
+    }
+
+    fn local_gemma4_kld_base_path() -> PathBuf {
+        std::env::var("OCELOTL_GEMMA4_KLD_BASE_PATH")
+            .map(PathBuf::from)
+            .expect("set OCELOTL_GEMMA4_KLD_BASE_PATH to the llama.cpp CPU --kl-divergence-base file; see docs/artifact-preparation.md")
+    }
+
+    #[test]
+    fn q4_k_m_noise_floor_fixture_names_its_gate_metrics() {
+        let floor = load_q4_k_m_noise_floor();
+        assert_eq!(floor["scored_tokens"], 16 * (1024 - 1 - 512));
+        for metric in ["mean_kld", "p99_kld", "max_kld", "top1_agreement_pct"] {
+            let cuda = fixture_f64(&floor, &format!("/cuda_vs_cpu/{metric}"));
+            let control = fixture_f64(&floor, &format!("/cpu_vs_cpu_control/{metric}"));
+            if metric == "top1_agreement_pct" {
+                assert!(
+                    cuda < control,
+                    "{metric}: noise pair must be worse than the control"
+                );
+            } else {
+                assert!(
+                    cuda > control,
+                    "{metric}: noise pair must be worse than the control"
+                );
+            }
+        }
+    }
+
+    /// The decoder reads llama.cpp's base file the way llama.cpp does: the
+    /// perplexity it decodes from the stored log-probs equals the
+    /// `Mean PPL(base)` llama.cpp printed for the same file.
+    #[test]
+    #[ignore = "requires OCELOTL_GEMMA4_KLD_BASE_PATH (4.3 GB, from tools/gemma4-noise-floor.ps1)"]
+    fn local_kld_base_decodes_to_llama_cpp_mean_ppl_base() {
+        let floor = load_q4_k_m_noise_floor();
+        let mut reader = kld::KldBaseReader::open(&local_gemma4_kld_base_path())
+            .expect("kld base file must open");
+        let header = reader.header().clone();
+        assert_eq!(header.n_ctx, 1024);
+        assert_eq!(header.n_chunk, 16);
+        let first = header.first_scored_position();
+        let record_len = header.record_len();
+        let mut nll_sum = 0.0_f64;
+        let mut count = 0_usize;
+        let mut chunk = 0;
+        while let Some(records) = reader.next_chunk().expect("kld chunk must read") {
+            let tokens = header.chunk_tokens(chunk);
+            for (row, record) in records.chunks_exact(record_len).enumerate() {
+                let target = tokens[first + row + 1] as usize;
+                nll_sum += kld::base_nll(record, target);
+                count += 1;
+            }
+            chunk += 1;
+        }
+        assert_eq!(count, floor["scored_tokens"].as_u64().unwrap() as usize);
+        let ppl_base = (nll_sum / count as f64).exp();
+        let expected = fixture_f64(&floor, "/base_file/mean_ppl_base");
+        assert!(
+            (ppl_base - expected).abs() < 5.0e-6 * expected,
+            "decoded Mean PPL(base) {ppl_base} != llama.cpp {expected}"
+        );
+    }
+
+    /// Ocelotl's logits on the corpus, scored against llama.cpp CPU, must be
+    /// no further from it than llama.cpp CUDA is (the noise pair).
+    #[test]
+    #[ignore = "requires Gemma4 Q4_K_M GGUF plus OCELOTL_GEMMA4_KLD_BASE_PATH; see docs/artifact-preparation.md"]
+    fn local_gemma4_q4_k_m_kld_against_llama_cpp_cpu_is_within_the_cuda_noise_floor() {
+        let floor = load_q4_k_m_noise_floor();
+        let model_path = local_gemma4_gguf_path();
+        let metadata = inspect_gguf_tokenizer(&model_path).expect("tokenizer metadata must read");
+        let bos = metadata.bos_token_id.expect("Gemma4 declares a BOS token");
+        assert_eq!(
+            metadata.add_bos_token,
+            Some(true),
+            "llama.cpp replaces each chunk's first token with BOS only when add_bos is set"
+        );
+
+        let mut reader = kld::KldBaseReader::open(&local_gemma4_kld_base_path())
+            .expect("kld base file must open");
+        let header = reader.header().clone();
+        assert_eq!(
+            header.tokens[0], bos,
+            "llama.cpp tokenized the corpus with BOS"
+        );
+        let (config, model) = load_text_projected_gemma4_model_with_native_attention(&model_path);
+        assert_eq!(config.tokenizer_token_count, header.n_vocab);
+
+        let first = header.first_scored_position();
+        let scored = header.scored_per_chunk();
+        let record_len = header.record_len();
+        let vocab = header.n_vocab;
+        let chunk_limit = std::env::var("OCELOTL_GEMMA4_KLD_CHUNKS")
+            .ok()
+            .map(|v| {
+                v.parse::<usize>()
+                    .expect("OCELOTL_GEMMA4_KLD_CHUNKS must be a count")
+            })
+            .unwrap_or(header.n_chunk);
+        let mut scores = Vec::with_capacity(header.n_chunk * scored);
+        let mut chunk = 0;
+        while chunk < chunk_limit {
+            let Some(records) = reader.next_chunk().expect("kld chunk must read") else {
+                break;
+            };
+            let started = std::time::Instant::now();
+            let chunk_tokens = header.chunk_tokens(chunk);
+            let mut tokens: Vec<TokenId> = chunk_tokens.iter().map(|&t| TokenId(t)).collect();
+            tokens[0] = TokenId(bos);
+            let logits = model
+                .prefill_logits_from(&tokens, first)
+                .expect("Gemma4 prefill over the chunk must run");
+            for (row, record) in records.chunks_exact(record_len).enumerate() {
+                let target = chunk_tokens[first + row + 1] as usize;
+                scores.push(kld::score_token(
+                    &logits[row * vocab..(row + 1) * vocab],
+                    record,
+                    target,
+                ));
+            }
+            let so_far = kld::summarize(&scores);
+            eprintln!(
+                "chunk {:2}/{}: {:.1}s  mean KLD {:.6}  max KLD {:.6}  top-1 {:.3}%  PPL {:.4}",
+                chunk + 1,
+                header.n_chunk,
+                started.elapsed().as_secs_f64(),
+                so_far.mean_kld,
+                so_far.max_kld,
+                100.0 * so_far.same_top,
+                so_far.ppl
+            );
+            chunk += 1;
+        }
+
+        let s = kld::summarize(&scores);
+        let report = serde_json::json!({
+            "chunks": chunk,
+            "scored_tokens": s.count,
+            "mean_kld": s.mean_kld,
+            "median_kld": s.median_kld,
+            "p99_kld": s.p99_kld,
+            "p999_kld": s.p999_kld,
+            "max_kld": s.max_kld,
+            "top1_agreement_pct": 100.0 * s.same_top,
+            "mean_ppl": s.ppl,
+            "mean_ppl_base": s.ppl_base,
+        });
+        eprintln!("{}", serde_json::to_string_pretty(&report).unwrap());
+        if let Ok(path) = std::env::var("OCELOTL_GEMMA4_KLD_REPORT") {
+            fs::write(&path, serde_json::to_string_pretty(&report).unwrap())
+                .expect("KLD report must write");
+        }
+
+        assert_eq!(
+            s.count,
+            floor["scored_tokens"].as_u64().unwrap() as usize,
+            "the gate is defined on the whole corpus; OCELOTL_GEMMA4_KLD_CHUNKS is for diagnosis only"
+        );
+        let mut failures = Vec::new();
+        for (metric, value) in [
+            ("mean_kld", s.mean_kld),
+            ("p99_kld", s.p99_kld),
+            ("max_kld", s.max_kld),
+        ] {
+            let cuda = fixture_f64(&floor, &format!("/cuda_vs_cpu/{metric}"));
+            if value > cuda {
+                failures.push(format!("{metric} {value:.6} > noise pair {cuda:.6}"));
+            }
+        }
+        let top1 = 100.0 * s.same_top;
+        let cuda_top1 = fixture_f64(&floor, "/cuda_vs_cpu/top1_agreement_pct");
+        if top1 < cuda_top1 {
+            failures.push(format!("top-1 {top1:.3}% < noise pair {cuda_top1:.3}%"));
+        }
+        assert!(
+            failures.is_empty(),
+            "outside the llama.cpp noise floor: {failures:?}"
         );
     }
 
