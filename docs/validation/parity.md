@@ -236,6 +236,98 @@ earlier than CUDA's for that prompt, and a prompt CUDA never diverges on must
 not diverge for ocelotl within its 128 tokens. Q8_0 gets its own noise floor,
 measured the same way, before ocelotl is judged on it.
 
+**Result, Q4_K_M KL divergence** (measured 2026-12-14, release build, CPU path,
+`local_gemma4_q4_k_m_kld_against_llama_cpp_cpu_is_within_the_cuda_noise_floor`,
+all 16 chunks, 8,176 scored tokens; report in
+`bench-results/gemma4-q4-k-m-kld.json`): **the KL-divergence half passes on
+every gated metric. The greedy half fails (4 of 8 prompts); see below. The
+gate as a whole has not passed.**
+
+| per-token metric vs llama.cpp CPU | ocelotl | llama.cpp CUDA (noise pair) | gated |
+|---|---|---|---|
+| mean KL divergence | 0.013163 | 0.021078 | yes, pass |
+| median KL divergence | 0.005289 | 0.008015 | no |
+| p99 KL divergence | 0.125803 | 0.199631 | yes, pass |
+| p99.9 KL divergence | 0.757124 | 1.111262 | no |
+| max KL divergence | 1.847646 | 4.097429 | yes, pass |
+| top-1 agreement | 94.924% | 93.652% | yes, pass |
+| mean perplexity | 77.2826 | 77.1729 (CPU's own) | no |
+
+**What this gate cannot see.** The gate was sabotaged by scaling one layer's
+attention contribution to the residual stream (layer 20's post-attention-norm
+output, before the residual add) by a constant, in a local build that is not
+committed, and scoring chunk 1
+only (511 tokens, against the 16-chunk thresholds). Measured:
+
+| layer 20 scale | mean KLD | p99 KLD | max KLD | top-1 | verdict |
+|---|---|---|---|---|---|
+| 1.00 (clean) | 0.009411 | 0.054756 | 0.207903 | 94.912% | pass |
+| 1.02 | 0.009605 | 0.073405 | 0.118358 | 94.716% | pass |
+| 1.10 | 0.012226 | 0.081461 | 0.332531 | 94.129% | **pass** |
+| 1.50 | 0.085654 | 0.744031 | 2.215742 | 85.519% | fail on mean, p99, top-1 |
+| 0.00 | 0.584230 | 7.900969 | 13.766059 | 70.841% | fail on all four |
+
+A 10% error in one of 42 layers passes; a 50% error fails. The detection limit
+lies between those two and has not been narrowed further. The gate is relative
+to llama.cpp's own CPU-against-CUDA disagreement, which is larger than a 10%
+one-layer error, so the gate proves ocelotl is as close to llama.cpp CPU as
+llama.cpp CUDA is, and no closer. (Inferred, not measured: the 16-chunk numbers
+of the sabotaged runs; chunk 1 is an easier stretch, with perplexity 42.4
+against 77.3 over the whole corpus.)
+
+**Result, Q4_K_M greedy** (measured 2026-12-14, three runs with identical
+reports, `local_gemma4_q4_k_m_greedy_diverges_no_earlier_than_llama_cpp_cuda`,
+llama.cpp's prompt ids, teacher-forced; report in
+`bench-results/gemma4-q4-k-m-greedy.json`): **fails on 4 of 8 prompts.** First
+token where each stream leaves llama.cpp CPU's:
+
+| prompt | tokens | llama.cpp CUDA | ocelotl | verdict |
+|---|---|---|---|---|
+| 0 | 14 | none | 2 | fail |
+| 1 | 128 | 60 | 42 | fail |
+| 2 | 128 | none | none | pass |
+| 3 | 128 | 38 | 38 | pass |
+| 4 | 128 | 26 | 10 | fail |
+| 5 | 128 | 41 | none | pass |
+| 6 | 128 | none | 122 | fail |
+| 7 | 128 | none | none | pass |
+
+At every position where ocelotl's pick differs (9 in all), llama.cpp's token
+is ocelotl's 2nd or 3rd choice and ocelotl's lead over it is at most 0.36 nats.
+
+**Why the greedy half fails, measured** (local diagnostics, 2026-12-14):
+
+- *Not a bad weight.* Rows 106 (`<turn|>`, the end-of-turn token prompt 0
+  flips to), 107, 108, 2 and 9079 of `token_embd.weight` dequantize
+  bit-identically through ocelotl and through ggml's own Q4_K `to_float`
+  (built from the pinned source).
+- *No per-token bias.* Over the 567 positions where llama.cpp CUDA and CPU
+  share a context, ocelotl's log-probability minus CPU's, for tokens in both
+  top-40 lists, spans 0.995 nats from p05 to p95; CUDA's minus CPU's spans
+  0.928 (21,131 and 21,268 samples). Token 106's mean delta is about zero on
+  both.
+- *The reference and ocelotl are computed differently.* llama.cpp CPU made
+  its greedy reference one token at a time (incremental decode). Ocelotl has
+  no KV-cache decode for Gemma4: `ocelotl_runtime::gemma::decode_one_token`
+  re-runs a full prefill, so the shipping path is prefill, and that is what
+  the gate scores. At prompt 0 token 2, llama.cpp CPU's own lead of `\n\n`
+  over `<turn|>` is 0.607 nats in decode and 0.280 nats when the same release
+  binary prefills the 8 tokens in one batch; a local MSVC build of the pinned
+  source gives 0.061. Ocelotl's prefill puts `<turn|>` ahead by 0.202.
+  CUDA against CPU was decode against decode, so the CUDA floor is a fair
+  floor for a decode-mode reference only.
+- *The greedy threshold is thin.* The "no earlier than CUDA" rule rests on
+  four CUDA divergences. The largest llama.cpp CPU margin that CUDA's noise
+  overturned there is 0.45 nats (taking CUDA's token as CPU's runner-up, which
+was not recorded), a sample maximum of n = 4, not a bound.
+
+Nothing in the gate is relaxed by this record. The greedy rule stands as
+written and fails; the redesign (one averaged check with a confident
+disagreement count whose thresholds come from llama.cpp CUDA against CPU, a
+llama.cpp CPU-against-CPU floor alongside, greedy demoted to a non-gating
+smoke test, and a decode-mode check once Gemma4 has KV-cache decode) is the
+next gate change, not this one.
+
 **Reproducing it**: the corpus, prompts, pin and script are in the repository;
 the release assets and artifacts are fetched separately and verified by hash
 (`docs/artifact-preparation.md`).
