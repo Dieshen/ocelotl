@@ -130,6 +130,14 @@ pub(crate) fn record_header(record: &[u16]) -> (f32, f32) {
     (scale, min_log_prob)
 }
 
+/// The one decoding of a stored entry: llama.cpp's base writer keeps
+/// `(log_prob - min_log_prob) / scale` as a u16, so this is its log-probability
+/// (the floor, `min_log_prob`, for a clipped entry `q == 0`). Every reader of a
+/// base record goes through here.
+pub(crate) fn base_log_prob(scale: f32, min_log_prob: f32, q: u16) -> f32 {
+    scale * f32::from(q) + min_log_prob
+}
+
 /// A base record's stored log-probabilities as f32, one per vocabulary entry,
 /// for use as logits. llama.cpp's writer clips everything more than 16 nats
 /// below the top token to the floor (`q == 0`); decoded at the floor, the
@@ -145,7 +153,7 @@ pub(crate) fn decode_base_record(record: &[u16], n_vocab: usize) -> Vec<f32> {
             if q == 0 {
                 min_log_prob - FLOOR_DROP
             } else {
-                scale * f32::from(q) + min_log_prob
+                base_log_prob(scale, min_log_prob, q)
             }
         })
         .collect()
@@ -154,7 +162,7 @@ pub(crate) fn decode_base_record(record: &[u16], n_vocab: usize) -> Vec<f32> {
 /// Negative log-likelihood of `target` under a decoded base record.
 pub(crate) fn base_nll(record: &[u16], target: usize) -> f64 {
     let (scale, min_log_prob) = record_header(record);
-    f64::from(-(scale * f32::from(record[4 + target]) + min_log_prob))
+    f64::from(-base_log_prob(scale, min_log_prob, record[4 + target]))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -193,7 +201,7 @@ pub(crate) fn score_token(logits: &[f32], record: &[u16], target: usize) -> Toke
     let mut imax_base = 0;
     let mut p_log_base_max = 0.0_f32;
     for i in 0..n_vocab {
-        let p_log_base = scale * f32::from(log_probs[i]) + min_log_prob;
+        let p_log_base = base_log_prob(scale, min_log_prob, log_probs[i]);
         if i == 0 || p_log_base > p_log_base_max {
             p_log_base_max = p_log_base;
             imax_base = i;
