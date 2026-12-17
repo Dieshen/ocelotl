@@ -5702,7 +5702,16 @@ mod tests {
         write_tiny_gemma4_gguf_typed(&path, &cfg, [8, 8, 8, 8], 8, 7, true);
         let lean = load_gemma4_text_model_from_gguf(&path, cfg.clone(), default_kernel_backend())
             .expect("Q8_0 GGUF text model must load");
+        let (_, all_tensors) =
+            load_gemma4_dequantized_tensors_from_gguf(&path).expect("full dequantized load");
         let _ = std::fs::remove_file(path);
+        let stored = |name: &str| -> &[f32] {
+            &all_tensors
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{name} is in the file"))
+                .values
+        };
 
         for (layer, l) in lean.weights.layers.iter().enumerate() {
             for (name, w) in [("attn_q", &l.attn_q_w), ("ffn_down", &l.ffn_down_w)] {
@@ -5715,18 +5724,40 @@ mod tests {
         assert!(lean.weights.lm_head_w.is_empty(), "lm_head runs natively");
 
         let native = &lean.native_text;
-        let mut checked = 0;
-        for (name, projection) in native
-            .attention
-            .attn_q
-            .iter()
-            .chain(&native.attention.attn_o)
-            .chain(&native.ffn_down)
-            .map(|p| ("layer projection", p))
-            .chain(std::iter::once(("lm_head", &native.lm_head)))
-        {
-            let p = projection.as_ref().expect("Q8_0 projection is native");
+        let mut projections: Vec<(String, &Option<Gemma4NativeProjection>)> = Vec::new();
+        for (suffix, family) in [
+            ("attn_q.weight", &native.attention.attn_q),
+            ("attn_k.weight", &native.attention.attn_k),
+            ("attn_v.weight", &native.attention.attn_v),
+            ("attn_output.weight", &native.attention.attn_o),
+            ("ffn_gate.weight", &native.ffn_gate),
+            ("ffn_up.weight", &native.ffn_up),
+            ("ffn_down.weight", &native.ffn_down),
+        ] {
+            assert_eq!(family.len(), cfg.block_count, "{suffix}: one per layer");
+            for (layer, p) in family.iter().enumerate() {
+                projections.push((format!("blk.{layer}.{suffix}"), p));
+            }
+        }
+        projections.push(("token_embd.weight".to_string(), &native.lm_head));
+
+        for (name, projection) in &projections {
+            let p = projection
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} is native"));
             assert_eq!(p.kind, Gemma4NativeProjectionKind::Q8_0, "{name}");
+            let matrix = Q8_0MatrixRef {
+                input_features: p.input_features,
+                output_features: p.output_features,
+                data: &p.data,
+            };
+            // The projection holds this tensor's weights, in its layout.
+            let w = ocelotl_kernels::q8_0::dequantize(matrix);
+            assert!(
+                w == stored(name),
+                "{name}: native weights differ from its GGUF tensor"
+            );
+
             let rows = 3;
             let x: Vec<f32> = (0..rows * p.input_features)
                 .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013)
@@ -5734,12 +5765,6 @@ mod tests {
             let mut got = vec![f32::NAN; rows * p.output_features];
             p.project(lean.kernels.as_ref(), &x, rows, &mut got)
                 .expect("native project");
-
-            let matrix = Q8_0MatrixRef {
-                input_features: p.input_features,
-                output_features: p.output_features,
-                data: &p.data,
-            };
             let mut ggml = vec![f32::NAN; got.len()];
             ocelotl_kernels::linear_q8_0(
                 &x,
@@ -5761,7 +5786,6 @@ mod tests {
             // activation becomes d * q with d = amax/127 rounded to f16 and q
             // rounded from x * 127/amax, so it moves by at most
             // d * (1/2 + 127 * 2^-11); f32 summation adds a little more.
-            let w = ocelotl_kernels::q8_0::dequantize(matrix);
             for r in 0..rows {
                 let xr = &x[r * p.input_features..(r + 1) * p.input_features];
                 for o in 0..p.output_features {
@@ -5783,12 +5807,11 @@ mod tests {
                     );
                 }
             }
-            checked += 1;
         }
         assert_eq!(
-            checked,
-            3 * cfg.block_count + 1,
-            "every checked projection ran"
+            projections.len(),
+            7 * cfg.block_count + 1,
+            "every projection checked"
         );
 
         let tokens: Vec<TokenId> = (0..12)

@@ -144,7 +144,9 @@ pub enum Q8_0Activations {
     /// Activations quantized to Q8_0 and integer dot products, as llama.cpp's
     /// x86 CPU backend computes Q8_0 matrix products: ggml's
     /// `quantize_row_q8_0` and `ggml_vec_dot_q8_0_q8_0` (AVX2 order), pinned
-    /// bit for bit to the b11606 release.
+    /// bit for bit to the b11606 release. The release's `ggml_mul_mat` runs
+    /// llamafile's `tinyBLAS_Q0_AVX` for this product instead, with the same
+    /// bits (`tools/ggml-q8-0-pin`).
     QuantizedQ8_0,
 }
 
