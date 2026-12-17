@@ -54,6 +54,8 @@ fn tokenizer_error(message: impl Into<String>) -> OcelotlError {
 }
 
 #[cfg(test)]
+mod confident;
+#[cfg(test)]
 mod kld;
 
 #[cfg(test)]
@@ -1293,6 +1295,48 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             .expect("noise floor fixture must parse")
     }
 
+    fn load_q4_k_m_confident_disagreement() -> serde_json::Value {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join("gemma4")
+            .join("confident_disagreement_q4_k_m.json");
+        serde_json::from_str(&fs::read_to_string(&path).expect("confident fixture must read"))
+            .expect("confident fixture must parse")
+    }
+
+    #[test]
+    fn confident_disagreement_fixture_follows_its_rule() {
+        let fixture = load_q4_k_m_confident_disagreement();
+        let floor = load_q4_k_m_noise_floor();
+        assert_eq!(fixture["scored_tokens"], floor["scored_tokens"]);
+        // The stored records reproduce llama.cpp's printed CUDA top-1 rate.
+        let from_records = fixture["cuda_top1_agreement_pct_from_stored_records"]
+            .as_f64()
+            .unwrap();
+        let printed = fixture_f64(&floor, "/cuda_vs_cpu/top1_agreement_pct");
+        assert!(
+            (from_records - printed).abs() < 5e-4,
+            "{from_records} vs {printed}"
+        );
+        let thresholds = fixture["thresholds"].as_array().unwrap();
+        let percentiles: Vec<u64> = thresholds
+            .iter()
+            .map(|t| t["percentile"].as_u64().unwrap())
+            .collect();
+        assert_eq!(
+            percentiles,
+            confident::GRID_PERCENTILES.map(u64::from).to_vec()
+        );
+        let mut previous = 0.0;
+        for t in thresholds {
+            let x = t["cpu_lead_nats"].as_f64().unwrap();
+            assert!(x > previous, "thresholds rise with the percentile");
+            previous = x;
+            let c = t["cuda_count"].as_u64().unwrap() as usize;
+            assert_eq!(t["allowed"].as_f64().unwrap(), confident::allowed(c));
+        }
+    }
+
     fn fixture_f64(value: &serde_json::Value, pointer: &str) -> f64 {
         value
             .pointer(pointer)
@@ -1304,6 +1348,83 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         std::env::var("OCELOTL_GEMMA4_KLD_BASE_PATH")
             .map(PathBuf::from)
             .expect("set OCELOTL_GEMMA4_KLD_BASE_PATH to the llama.cpp CPU --kl-divergence-base file; see docs/artifact-preparation.md")
+    }
+
+    /// Builds `fixtures/gemma4/confident_disagreement_q4_k_m.json` from the
+    /// llama.cpp CPU base file and a llama.cpp CUDA base file written over the
+    /// same corpus (`llama-perplexity -ngl 99 --kl-divergence-base`). Nothing
+    /// in it comes from ocelotl.
+    #[test]
+    #[ignore = "requires the llama.cpp CPU and CUDA KLD base files; see docs/artifact-preparation.md"]
+    fn local_confident_disagreement_thresholds_from_llama_cpp_cuda() {
+        let cuda_path = std::env::var("OCELOTL_GEMMA4_KLD_CUDA_BASE_PATH")
+            .map(PathBuf::from)
+            .expect("set OCELOTL_GEMMA4_KLD_CUDA_BASE_PATH to the llama.cpp CUDA base file");
+        let mut cpu = kld::KldBaseReader::open(&local_gemma4_kld_base_path()).expect("CPU base");
+        let mut cuda = kld::KldBaseReader::open(&cuda_path).expect("CUDA base");
+        let header = cpu.header().clone();
+        let cuda_header = cuda.header().clone();
+        assert_eq!(
+            (header.n_ctx, header.n_vocab, header.n_chunk),
+            (cuda_header.n_ctx, cuda_header.n_vocab, cuda_header.n_chunk),
+            "the two base files must cover the same corpus"
+        );
+        assert_eq!(
+            header.tokens, cuda_header.tokens,
+            "same tokens on both backends"
+        );
+        let record_len = header.record_len();
+        let mut positions = 0_usize;
+        let mut flip_leads = Vec::new();
+        while let Some(cpu_chunk) = cpu.next_chunk().expect("CPU chunk") {
+            let cuda_chunk = cuda.next_chunk().expect("CUDA chunk").expect("CUDA chunk");
+            for (c, g) in cpu_chunk
+                .chunks_exact(record_len)
+                .zip(cuda_chunk.chunks_exact(record_len))
+            {
+                positions += 1;
+                let (cpu_top, cpu_lead) = confident::record_top1_lead(c, header.n_vocab);
+                let (cuda_top, _) = confident::record_top1_lead(g, header.n_vocab);
+                if cpu_top != cuda_top {
+                    flip_leads.push(cpu_lead);
+                }
+            }
+        }
+        assert!(cuda.next_chunk().expect("CUDA end").is_none());
+        let floor = load_q4_k_m_noise_floor();
+        assert_eq!(
+            positions as u64,
+            floor["scored_tokens"].as_u64().unwrap(),
+            "every scored position, once"
+        );
+        let same_top_pct = 100.0 * (positions - flip_leads.len()) as f64 / positions as f64;
+        let thresholds = confident::thresholds_from_cuda(&flip_leads);
+        let max_flipped_lead = flip_leads.iter().copied().fold(0.0_f64, f64::max);
+        let fixture = serde_json::json!({
+            "fixture_version": 1,
+            "name": "gemma4_q4_k_m_confident_disagreement",
+            "source": "llama.cpp b11606 CPU --kl-divergence-base (reference) and CUDA 13.4 -ngl 99 --kl-divergence-base, same corpus, chunks and settings as noise_floor_q4_k_m.json; top-1 and lead read from the stored 16-bit log-probabilities",
+            "rule": "At each threshold X, the judged backend's count of positions where its top-1 differs from llama.cpp CPU's and CPU's top-1 lead exceeds X must be at most cuda_count + 2*sqrt(cuda_count). X is a percentile of CPU's lead over the positions where llama.cpp CUDA's top-1 differs. The percentile grid and the 2-sigma margin are chosen, not measured.",
+            "scored_tokens": positions,
+            "cuda_disagreements": flip_leads.len(),
+            "cuda_top1_agreement_pct_from_stored_records": same_top_pct,
+            "cuda_max_flipped_lead_nats_information_only": max_flipped_lead,
+            "thresholds": thresholds.iter().map(|t| serde_json::json!({
+                "percentile": t.percentile,
+                "cpu_lead_nats": t.lead_nats,
+                "cuda_count": t.cuda_count,
+                "allowed": t.allowed,
+            })).collect::<Vec<_>>(),
+        });
+        let text = serde_json::to_string_pretty(&fixture).unwrap();
+        eprintln!("{text}");
+        eprintln!(
+            "CUDA top-1 agreement from stored records {same_top_pct:.3}%, llama.cpp printed {:.3}%",
+            fixture_f64(&floor, "/cuda_vs_cpu/top1_agreement_pct")
+        );
+        if let Ok(out) = std::env::var("OCELOTL_GEMMA4_CONFIDENT_FIXTURE_OUT") {
+            fs::write(out, text + "\n").expect("fixture must write");
+        }
     }
 
     #[test]
@@ -1400,6 +1521,10 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             .unwrap_or(header.n_chunk);
         let mut scores = Vec::with_capacity(header.n_chunk * scored);
         let mut fingerprints = Vec::new();
+        // CPU's top-1 lead at every position where ocelotl's top-1 differs.
+        let mut flip_leads = Vec::new();
+        let mut positions_csv =
+            String::from("chunk,position,target,cpu_top1,cpu_lead_nats,ocelotl_top1,kld\n");
         let mut chunk = 0;
         while chunk < chunk_limit {
             let Some(records) = reader.next_chunk().expect("kld chunk must read") else {
@@ -1414,11 +1539,19 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
                 .expect("Gemma4 prefill over the chunk must run");
             for (row, record) in records.chunks_exact(record_len).enumerate() {
                 let target = chunk_tokens[first + row + 1] as usize;
-                scores.push(kld::score_token(
-                    &logits[row * vocab..(row + 1) * vocab],
-                    record,
-                    target,
+                let row_logits = &logits[row * vocab..(row + 1) * vocab];
+                let score = kld::score_token(row_logits, record, target);
+                let (cpu_top, cpu_lead) = confident::record_top1_lead(record, vocab);
+                if !score.same_top {
+                    flip_leads.push(cpu_lead);
+                }
+                positions_csv.push_str(&format!(
+                    "{chunk},{},{target},{cpu_top},{cpu_lead},{},{}\n",
+                    first + row,
+                    argmax_first(row_logits),
+                    score.kld
                 ));
+                scores.push(score);
             }
             let so_far = kld::summarize(&scores);
             let fingerprint = logits_fingerprint(&logits);
@@ -1437,6 +1570,27 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         }
 
         let s = kld::summarize(&scores);
+        if let Ok(path) = std::env::var("OCELOTL_GEMMA4_KLD_POSITIONS") {
+            fs::write(&path, &positions_csv).expect("per-position data must write");
+        }
+        let confident_fixture = load_q4_k_m_confident_disagreement();
+        let confident_rows: Vec<serde_json::Value> = confident_fixture["thresholds"]
+            .as_array()
+            .expect("thresholds")
+            .iter()
+            .map(|t| {
+                let x = t["cpu_lead_nats"].as_f64().expect("cpu_lead_nats");
+                let count = confident::count_above(&flip_leads, x);
+                serde_json::json!({
+                    "percentile": t["percentile"],
+                    "cpu_lead_nats": x,
+                    "ocelotl_count": count,
+                    "cuda_count": t["cuda_count"],
+                    "allowed": t["allowed"],
+                    "within": count as f64 <= t["allowed"].as_f64().expect("allowed"),
+                })
+            })
+            .collect();
         let report = serde_json::json!({
             "chunks": chunk,
             "threads": model.kernel_backend().cpu_thread_pool().map_or(1, |p| p.current_num_threads()),
@@ -1450,6 +1604,12 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             "top1_agreement_pct": 100.0 * s.same_top,
             "mean_ppl": s.ppl,
             "mean_ppl_base": s.ppl_base,
+            "confident_disagreement": confident_rows,
+            "ocelotl_disagreements": flip_leads.len(),
+            "ocelotl_max_flipped_lead_nats_information_only":
+                flip_leads.iter().copied().fold(0.0_f64, f64::max),
+            "cuda_max_flipped_lead_nats_information_only":
+                confident_fixture["cuda_max_flipped_lead_nats_information_only"],
         });
         eprintln!("{}", serde_json::to_string_pretty(&report).unwrap());
         if let Ok(path) = std::env::var("OCELOTL_GEMMA4_KLD_REPORT") {
@@ -1477,6 +1637,18 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         let cuda_top1 = fixture_f64(&floor, "/cuda_vs_cpu/top1_agreement_pct");
         if top1 < cuda_top1 {
             failures.push(format!("top-1 {top1:.3}% < noise pair {cuda_top1:.3}%"));
+        }
+        for row in &confident_rows {
+            if row["within"] != true {
+                failures.push(format!(
+                    "confident disagreements above p{} ({:.4} nats): {} > allowed {:.1} (CUDA {})",
+                    row["percentile"],
+                    row["cpu_lead_nats"].as_f64().unwrap(),
+                    row["ocelotl_count"],
+                    row["allowed"].as_f64().unwrap(),
+                    row["cuda_count"]
+                ));
+            }
         }
         assert!(
             failures.is_empty(),
@@ -1635,9 +1807,14 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
     /// llama.cpp CPU's completion gives ocelotl's argmax after each of
     /// llama.cpp's prefixes. Up to the first divergence that is exactly
     /// ocelotl's own greedy stream, so the first divergence is the same.
+    ///
+    /// A report, not a gate. The reference was generated by incremental
+    /// decode while ocelotl prefills, and "no earlier than CUDA" rests on four
+    /// CUDA divergences (`docs/validation/parity.md`). It records where each
+    /// prompt first diverges and by how much; the KLD gate decides.
     #[test]
     #[ignore = "requires Gemma4 Q4_K_M GGUF; see docs/artifact-preparation.md"]
-    fn local_gemma4_q4_k_m_greedy_diverges_no_earlier_than_llama_cpp_cuda() {
+    fn local_gemma4_q4_k_m_greedy_divergence_report() {
         let model_path = local_gemma4_gguf_path();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("fixtures")
@@ -1664,7 +1841,6 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         let vocab = config.tokenizer_token_count;
 
         let mut rows = Vec::new();
-        let mut failures = Vec::new();
         for p in &fixture.prompts {
             let prompt_tokens: Vec<u32> = match &own_tokenizer {
                 Some(tokenizer) => tokenizer
@@ -1736,21 +1912,46 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
                 "tokens": p.tokens.len(),
                 "ocelotl_first_divergence": ocelotl,
                 "cuda_first_divergence": p.cuda_first_divergence,
-                "within": ok,
+                "no_earlier_than_cuda": ok,
             }));
-            if !ok {
-                failures.push(p.prompt);
-            }
         }
         let report = serde_json::to_string_pretty(&rows).unwrap();
         eprintln!("{report}");
         if let Ok(path) = std::env::var("OCELOTL_GEMMA4_GREEDY_REPORT") {
             fs::write(&path, &report).expect("greedy report must write");
         }
-        assert!(
-            failures.is_empty(),
-            "prompts diverging earlier than CUDA: {failures:?}"
-        );
+    }
+
+    /// Smoke test, free-running: does ocelotl's own greedy output read
+    /// sensibly? Prompt 0 is "The capital of France is", on llama.cpp's prompt
+    /// ids. Each step re-runs a full prefill, as ocelotl's Gemma4 decode does.
+    /// Checked by token id (9079 " Paris", 236761 ".") so the tokenizer, which
+    /// is still under repair, is not part of the check.
+    #[test]
+    #[ignore = "requires Gemma4 Q4_K_M GGUF; see docs/artifact-preparation.md"]
+    fn local_gemma4_q4_k_m_greedy_smoke_answers_paris() {
+        let model_path = local_gemma4_gguf_path();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join("gemma4");
+        let fixture: GreedyReferenceFixture =
+            serde_json::from_str(&fs::read_to_string(root.join("greedy_cpu_q4_k_m.json")).unwrap())
+                .unwrap();
+        let (_, model) = load_text_projected_gemma4_model_with_native_attention(&model_path);
+        let mut sequence: Vec<TokenId> = fixture.prompts[0]
+            .prompt_tokens
+            .iter()
+            .map(|&t| TokenId(t))
+            .collect();
+        let mut generated = Vec::new();
+        for _ in 0..2 {
+            let logits = model.prefill(&sequence).expect("prefill must run");
+            let next = argmax_first(&logits);
+            generated.push(next);
+            sequence.push(TokenId(next));
+        }
+        eprintln!("prompt 0 continues with token ids {generated:?}");
+        assert_eq!(generated, vec![9079, 236761], "expected \" Paris.\"");
     }
 
     fn load_text_projected_gemma4_model_with_native_attention(

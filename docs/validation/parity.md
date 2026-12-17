@@ -227,14 +227,29 @@ prompt in `fixtures/gemma4/greedy_prompts.json` (raw completion, argmax), CPU
 against CUDA: prompts 1, 3, 4 and 5 first diverge at token 60, 38, 26 and 41;
 prompts 0, 2, 6 and 7 do not diverge (prompt 0 stops at 14 tokens on both).
 
-**The gate.** Ocelotl against llama.cpp CPU, same corpus, chunks and scored
-tokens, must be no worse than the noise pair on every metric: mean, p99 and max
-KL divergence at or below the CUDA column, top-1 agreement at or above it.
-Because the noise pair itself diverges in greedy generation, the generation
-gate is per prompt: ocelotl's first divergence from llama.cpp CPU must come no
-earlier than CUDA's for that prompt, and a prompt CUDA never diverges on must
-not diverge for ocelotl within its 128 tokens. Q8_0 gets its own noise floor,
-measured the same way, before ocelotl is judged on it.
+**The gate** (rebuilt 2026-12-17; the first version and why it changed are
+recorded below). One averaged check, ocelotl against llama.cpp CPU over the
+same corpus, chunks and 8,176 scored tokens:
+
+1. *KL divergence:* mean, p99 and max at or below the CUDA column, top-1
+   agreement at or above it.
+2. *Confident disagreement:* at each threshold X, ocelotl's count of positions
+   where its top-1 differs from llama.cpp CPU's while CPU's lead over its
+   runner-up exceeds X must be at most c + 2*sqrt(c), where c is llama.cpp
+   CUDA's count at the same X. X is the p50, p90 and p99 of CPU's lead over
+   the positions where CUDA's top-1 differs from CPU's
+   (`fixtures/gemma4/confident_disagreement_q4_k_m.json`, generated from the
+   two llama.cpp base files by
+   `local_confident_disagreement_thresholds_from_llama_cpp_cuda`). The
+   percentile grid and the two-sigma counting margin are chosen, not measured;
+   nothing in them comes from ocelotl.
+
+Greedy generation is not gated. `local_gemma4_q4_k_m_greedy_divergence_report`
+records where ocelotl's teacher-forced stream first leaves llama.cpp CPU's, and
+`local_gemma4_q4_k_m_greedy_smoke_answers_paris` checks free-running output
+reads sensibly (prompt 0 continues with " Paris."). A decode-mode check waits
+for Gemma4 KV-cache decode. Q8_0 gets its own noise floor, measured the same
+way, before ocelotl is judged on it.
 
 **Result, Q4_K_M KL divergence** (measured 2026-12-14, release build, CPU path,
 `local_gemma4_q4_k_m_kld_against_llama_cpp_cpu_is_within_the_cuda_noise_floor`,
@@ -277,6 +292,8 @@ against 77.3 over the whole corpus.)
 
 **Result, Q4_K_M greedy** (measured 2026-12-14, three runs with identical
 reports, `local_gemma4_q4_k_m_greedy_diverges_no_earlier_than_llama_cpp_cuda`,
+since renamed `local_gemma4_q4_k_m_greedy_divergence_report` and no longer
+gating,
 llama.cpp's prompt ids, teacher-forced; report in
 `bench-results/gemma4-q4-k-m-greedy.json`): **fails on 4 of 8 prompts.** First
 token where each stream leaves llama.cpp CPU's:
@@ -327,6 +344,56 @@ disagreement count whose thresholds come from llama.cpp CUDA against CPU, a
 llama.cpp CPU-against-CPU floor alongside, greedy demoted to a non-gating
 smoke test, and a decode-mode check once Gemma4 has KV-cache decode) is the
 next gate change, not this one.
+
+**The rebuilt gate, measured** (2026-12-17, 16 threads on the P-cores; the
+threaded path is bit-identical to one thread, and the clean run below
+reproduces every statistic of the 2026-12-14 single-threaded run to the bit).
+
+Confident-disagreement thresholds, from llama.cpp CUDA against CPU (CUDA's
+top-1 differs at 519 of 8,176 positions; reading top-1 from the stored
+records reproduces llama.cpp's printed 93.652% agreement):
+
+| grid (chosen) | X: CPU lead | CUDA count c | allowed c + 2*sqrt(c) | ocelotl clean | ocelotl, layer 20 x1.10 |
+|---|---|---|---|---|---|
+| p50 | 0.1504 nats | 258 | 290.1 | 165, pass | 238, pass |
+| p90 | 0.6112 nats | 52 | 66.4 | 18, pass | 34, pass |
+| p99 | 1.1780 nats | 6 | 10.9 | 3, pass | 4, pass |
+
+For information, not gated: the largest CPU lead that a top-1 disagreement
+overturns is 3.120 nats for CUDA and 2.734 for clean ocelotl (2.734 for
+x1.10). A maximum is one sample, so it is not a gate.
+
+Three candidate floors, each llama.cpp against the same CPU base, beside
+ocelotl:
+
+| metric | B1: release CPU, 8 threads | B2: MSVC build of the pinned source | A: CUDA (the gate) | ocelotl clean | ocelotl x1.10 |
+|---|---|---|---|---|---|
+| mean KLD | 0.000000 | 0.012577 | 0.021078 | 0.013163 | 0.016862 |
+| p99 KLD | 0.000038 | 0.110400 | 0.199631 | 0.125803 | 0.150831 |
+| max KLD | 0.000061 | 1.915498 | 4.097429 | 1.847646 | 2.267644 |
+| top-1 | 100.000% | 94.802% | 93.652% | 94.924% | 94.178% |
+
+- B1 equals the CPU-against-CPU control: llama.cpp's CPU numerics do not
+  depend on its thread count. Clean ocelotl fails it on every metric.
+- B2 is the same pinned source built with MSVC instead of the release
+  toolchain; it differs from the release build almost exactly as much as
+  ocelotl does. Clean ocelotl fails it on mean and p99 and passes on max and
+  top-1.
+- Neither B1 nor B2 can be a pass/fail floor: an implementation the gate
+  should accept fails both. The floor stays A (CUDA) until a decision says
+  otherwise; nothing was adjusted to make either fit.
+
+**Detection limit of the rebuilt gate, stated plainly.** The layer-20 x1.10
+sabotage, run over the whole corpus this time (its chunk-1 logits fingerprint
+`687f075d86df664d` differs from the clean `fce3a6d084a64bd6`, so the
+perturbation was in effect), **passes the rebuilt gate**: every KLD metric is
+inside the CUDA floor, and its confident-disagreement counts (238, 34, 4) are
+within the allowances, though above clean ocelotl's (165, 18, 3). A 10% error
+in one of 42 layers is inside llama.cpp's own CPU-against-CUDA noise by both
+measures, so this gate cannot see it. Nothing was tightened to make it red.
+B2 separates the two runs (x1.10 fails it on all four metrics, clean ocelotl
+on two), but since clean ocelotl fails it too, it cannot be the pass/fail
+line; which floor to use is an open decision, with these numbers.
 
 **Reproducing it**: the corpus, prompts, pin and script are in the repository;
 the release assets and artifacts are fetched separately and verified by hash

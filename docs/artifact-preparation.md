@@ -438,10 +438,28 @@ CPU base file the script saves (`<WorkDir>/<model>.cpu-base.kld`):
 $env:OCELOTL_GEMMA4_GGUF_PATH="D:\path\to\gemma-4-E4B-it-Q4_K_M.gguf"
 $env:OCELOTL_GEMMA4_KLD_BASE_PATH="D:\scratch\gemma-kld\gemma-4-E4B-it-Q4_K_M.gguf.cpu-base.kld"
 $env:OCELOTL_GEMMA4_KLD_REPORT="ocelotl-kld.json"        # optional
+$env:OCELOTL_GEMMA4_KLD_POSITIONS="ocelotl-positions.csv" # optional, per position
+$env:OCELOTL_GEMMA4_THREADS="16"                          # optional, see below
 cargo test --release -p ocelotl --lib -- --ignored --nocapture local_kld_base_decodes
 cargo test --release -p ocelotl --lib -- --ignored --nocapture local_gemma4_q4_k_m_kld
 cargo test --release -p ocelotl --lib -- --ignored --nocapture local_gemma4_q4_k_m_greedy
 ```
+
+The KLD gate includes the confident-disagreement check, whose thresholds are
+committed in `fixtures/gemma4/confident_disagreement_q4_k_m.json`. To
+regenerate them, write llama.cpp CUDA's own base file over the same corpus
+(`llama-perplexity` from the CUDA assets with `-ngl 99` and
+`--kl-divergence-base <file>`, otherwise the script's arguments) and run:
+
+```powershell
+$env:OCELOTL_GEMMA4_KLD_CUDA_BASE_PATH="D:\scratch\gemma-kld\cuda-base.kld"
+$env:OCELOTL_GEMMA4_CONFIDENT_FIXTURE_OUT="fixtures\gemma4\confident_disagreement_q4_k_m.json"
+cargo test --release -p ocelotl --lib -- --ignored --nocapture local_confident_disagreement
+```
+
+It reads only the two llama.cpp base files, and checks that the CUDA top-1
+agreement it reads from the stored records matches the one llama.cpp printed.
+The greedy tests are a report and a smoke test, not gates.
 
 The first checks the decoder against llama.cpp's own `Mean PPL(base)` and takes
 seconds. The second scores all 16 chunks (8,176 tokens) and gates them on
