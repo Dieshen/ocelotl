@@ -33,9 +33,35 @@ function Invoke-CheckedCommand {
 # exit 0 alone is not a receipt (a filter that matches nothing also exits 0).
 function Assert-RanOneTest {
     param([Parameter(Mandatory)] [string]$Output, [Parameter(Mandatory)] [string]$Label)
-    if ($Output -notmatch 'test result: ok\. 1 passed; 0 failed') {
-        throw "$Label did not run exactly one passing test."
+    Assert-RanTests -Output $Output -Label $Label -Count 1
+}
+
+function Assert-RanTests {
+    param([Parameter(Mandatory)] [string]$Output, [Parameter(Mandatory)] [string]$Label, [Parameter(Mandatory)] [int]$Count)
+    if ($Output -notmatch "test result: ok\. $Count passed; 0 failed") {
+        throw "$Label did not run exactly $Count passing tests."
     }
+}
+
+# Run opt-in tests by name prefix and require exactly $Count to pass.
+function Invoke-OptInTests {
+    param([Parameter(Mandatory)] [string]$Filter, [Parameter(Mandatory)] [int]$Count, [Parameter(Mandatory)] [string]$Label)
+    Write-Host "==> $Label" -ForegroundColor Cyan
+    $output = & cargo test --release --locked -p ocelotl --lib -- --ignored $Filter 2>&1 | Out-String
+    $exit = $LASTEXITCODE
+    Write-Host $output
+    if ($exit -ne 0) {
+        throw "$Label failed with exit code $exit."
+    }
+    Assert-RanTests -Output $output -Label $Label -Count $Count
+}
+
+function Write-Skipped {
+    param([Parameter(Mandatory)] [string]$Label, [Parameter(Mandatory)] [string]$Why)
+    $banner = '!' * 78
+    Write-Host $banner -ForegroundColor Yellow
+    Write-Host "SKIPPED: $Label. $Why This run did NOT check it." -ForegroundColor Yellow
+    Write-Host $banner -ForegroundColor Yellow
 }
 
 Push-Location $RepoRoot
@@ -151,6 +177,18 @@ try {
                 throw 'Gemma4 regression lock passed without printing the pinned fingerprint.'
             }
             $lockState = 'ran and matched'
+
+            # Gemma4 tokenizer against the pinned llama-tokenize fixture, and
+            # the same vocabulary through the wrong scheme (must fail).
+            $previousModel = $env:OCELOTL_GEMMA4_GGUF_PATH
+            $env:OCELOTL_GEMMA4_GGUF_PATH = $lockModel
+            try {
+                Invoke-OptInTests -Filter 'tokenizer_fixtures::local_gemma4_' -Count 2 -Label 'Gemma4 tokenizer fixtures'
+            }
+            finally {
+                $env:OCELOTL_GEMMA4_GGUF_PATH = $previousModel
+            }
+            $gemmaTokenizerState = 'ran and matched'
         }
         else {
             $banner = '!' * 78
@@ -159,12 +197,30 @@ try {
             Write-Host 'Set OCELOTL_GEMMA4_GGUF_PATH to the pinned Q4_K_M to run it. This run did NOT check it.' -ForegroundColor Yellow
             Write-Host $banner -ForegroundColor Yellow
             $lockState = 'SKIPPED (no model file)'
+            Write-Skipped -Label 'Gemma4 tokenizer fixtures' -Why "No model file at $lockModel."
+            $gemmaTokenizerState = 'SKIPPED (no model file)'
+        }
+
+        # Qwen2 tokenizer against its llama-tokenize fixture: needs llama.cpp's
+        # models/ggml-vocab-qwen2.gguf at the pinned commit.
+        if ($env:OCELOTL_QWEN2_VOCAB_GGUF_PATH -and (Test-Path -LiteralPath $env:OCELOTL_QWEN2_VOCAB_GGUF_PATH)) {
+            Invoke-OptInTests -Filter 'tokenizer_fixtures::local_qwen2_' -Count 2 -Label 'Qwen2 tokenizer fixtures'
+            $qwenTokenizerState = 'ran and matched'
+        }
+        else {
+            Write-Skipped -Label 'Qwen2 tokenizer fixtures' -Why 'Set OCELOTL_QWEN2_VOCAB_GGUF_PATH to llama.cpp b11606 models/ggml-vocab-qwen2.gguf to run it.'
+            $qwenTokenizerState = 'SKIPPED (no vocabulary file)'
         }
     }
 
     Write-Host "Verification mode '$Mode' passed." -ForegroundColor Green
     if ($Mode -eq 'Full') {
-        Write-Host "Gemma4 regression lock: $lockState." -ForegroundColor $(if ($lockState -like 'SKIPPED*') { 'Yellow' } else { 'Green' })
+        foreach ($line in @(
+                @('Gemma4 regression lock', $lockState),
+                @('Gemma4 tokenizer fixtures', $gemmaTokenizerState),
+                @('Qwen2 tokenizer fixtures', $qwenTokenizerState))) {
+            Write-Host "$($line[0]): $($line[1])." -ForegroundColor $(if ($line[1] -like 'SKIPPED*') { 'Yellow' } else { 'Green' })
+        }
     }
 }
 finally {
