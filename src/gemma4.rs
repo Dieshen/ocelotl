@@ -1485,6 +1485,56 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         }
     }
 
+    /// Opt-in layer trace: prefill the token ids in `OCELOTL_GEMMA4_TRACE_TOKENS`
+    /// (little-endian u32) and write every traced tensor to
+    /// `OCELOTL_GEMMA4_TRACE_DIR/<name>.f32` as `int64 ne[4]` then f32 values,
+    /// row-major `[token][width]` (ne0 = width), the layout of the llama.cpp
+    /// side's dump so the two compare element by element.
+    #[test]
+    #[ignore = "requires a Gemma4 GGUF, OCELOTL_GEMMA4_TRACE_TOKENS and OCELOTL_GEMMA4_TRACE_DIR"]
+    fn local_gemma4_trace_dump() {
+        let tokens_path = std::env::var("OCELOTL_GEMMA4_TRACE_TOKENS").expect("trace tokens");
+        let dir = PathBuf::from(std::env::var("OCELOTL_GEMMA4_TRACE_DIR").expect("trace dir"));
+        std::fs::create_dir_all(&dir).expect("trace dir");
+        let raw = std::fs::read(tokens_path).expect("token file");
+        let tokens: Vec<TokenId> = raw
+            .chunks_exact(4)
+            .map(|b| TokenId(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+            .collect();
+        let (_, model) =
+            load_text_projected_gemma4_model_with_native_attention(&local_gemma4_gguf_path());
+        let trace = model.prefill_with_trace(&tokens).expect("traced prefill");
+        let write = |name: &str, values: &[f32]| {
+            let width = values.len() / tokens.len();
+            assert_eq!(
+                width * tokens.len(),
+                values.len(),
+                "{name}: not [token][width]"
+            );
+            let mut bytes = Vec::with_capacity(32 + values.len() * 4);
+            for ne in [width as i64, tokens.len() as i64, 1, 1] {
+                bytes.extend_from_slice(&ne.to_le_bytes());
+            }
+            for v in values {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(dir.join(format!("{name}.f32")), bytes).expect("write tensor");
+        };
+        for (name, values) in &trace.named_tensors {
+            write(name, values);
+        }
+        for (layer, values) in trace.layer_outputs.iter().enumerate() {
+            write(&format!("layer_output-{layer}"), values);
+        }
+        write("result_norm", &trace.result_norm);
+        println!(
+            "trace: {} tokens, {} named tensors, {} layer outputs",
+            tokens.len(),
+            trace.named_tensors.len(),
+            trace.layer_outputs.len()
+        );
+    }
+
     /// The decoder reads llama.cpp's base file the way llama.cpp does: the
     /// perplexity it decodes from the stored log-probs equals the
     /// `Mean PPL(base)` llama.cpp printed for the same file.

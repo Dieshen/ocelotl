@@ -106,7 +106,7 @@ fn tiny_weights(cfg: &Gemma4Config) -> Gemma4TextWeights {
     Gemma4TextWeights {
         token_embd,
         per_layer_token_embd: vec![0.0; v * per_layer_width],
-        per_layer_model_proj_w: vec![0.0; h * per_layer_width],
+        per_layer_model_proj_bf16: vec![0; h * per_layer_width],
         per_layer_proj_norm_w: vec![1.0; epl],
         rope_freqs: vec![1.0; cfg.rope_dimension_count / 2],
         layers,
