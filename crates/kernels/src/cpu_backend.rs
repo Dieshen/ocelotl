@@ -441,6 +441,17 @@ impl KernelBackend for CpuKernelBackend {
         }
     }
 
+    fn linear_bf16(
+        &self,
+        x: &[f32],
+        rows: usize,
+        matrix: Bf16MatrixRef<'_>,
+        activations: Bf16Activations,
+        out: &mut [f32],
+    ) -> Result<()> {
+        linear_bf16_backend(self.pool.as_deref(), x, rows, matrix, activations, out)
+    }
+
     fn linear_q8_k_k_quant(
         &self,
         x: &[f32],

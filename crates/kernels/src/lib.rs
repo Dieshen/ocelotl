@@ -56,6 +56,8 @@ pub use cubecl_backend::{
 pub use cubecl_backend::{CubeClKernelBackend, linear_out_by_in_cubecl, rope_apply_inplace_cubecl};
 pub mod k_quant;
 pub use k_quant::{GgmlKQuantKind, GgmlKQuantMatrixRef, linear_q8_k_k_quant};
+pub mod bf16;
+pub use bf16::{Bf16Activations, Bf16MatrixRef, linear_bf16};
 pub mod q8_0;
 pub mod weight;
 pub use q8_0::{
@@ -134,6 +136,20 @@ pub trait KernelBackend: Debug + Send + Sync {
         bias: Option<&[f32]>,
         out: &mut [f32],
     ) -> Result<()>;
+
+    /// `linear_out_by_in` with raw BF16 weights; `activations` says whether
+    /// the activations stay f32 or are rounded to BF16 as ggml does. The
+    /// default is the single-threaded reference (`bf16.rs`).
+    fn linear_bf16(
+        &self,
+        x: &[f32],
+        rows: usize,
+        matrix: Bf16MatrixRef<'_>,
+        activations: Bf16Activations,
+        out: &mut [f32],
+    ) -> Result<()> {
+        bf16::linear_bf16(x, rows, matrix, activations, out)
+    }
 
     /// `linear_out_by_in` with `block_q8_0` weights; `activations` says
     /// whether the activations stay f32 or are quantized to Q8_0 as ggml does.
@@ -3271,6 +3287,44 @@ fn linear_q8_0_quantized_backend(
             });
         }
         _ => q8_0::linear_q8_0_quantized_compute(x, rows, matrix, bias, out),
+    }
+    Ok(())
+}
+
+/// `linear_bf16` on a CPU backend: the same split rule as the f32 linear. The
+/// ggml reduction path is chosen once from the whole product, so a slice of
+/// one row still reduces as the whole product does, and each output stays one
+/// whole dot product: threads cannot change a bit.
+fn linear_bf16_backend(
+    pool: Option<&rayon::ThreadPool>,
+    x: &[f32],
+    rows: usize,
+    matrix: bf16::Bf16MatrixRef<'_>,
+    activations: Bf16Activations,
+    out: &mut [f32],
+) -> Result<()> {
+    bf16::validate_linear_bf16(x, rows, matrix, activations, out)?;
+    let (inp, outp) = (matrix.input_features, matrix.output_features);
+    let path = bf16::Bf16GgmlPath::for_shape(rows, outp);
+    match (pool, linear_split(rows, inp, outp)) {
+        (Some(pool), LinearSplit::Columns) => {
+            split_columns(pool, rows, outp, out, |c0, cols, block| {
+                bf16::linear_bf16_compute(x, rows, matrix.rows(c0, cols), activations, path, block);
+            });
+        }
+        (Some(pool), LinearSplit::Rows) => {
+            split_rows(pool, rows, outp, out, |r0, n, block| {
+                bf16::linear_bf16_compute(
+                    &x[r0 * inp..(r0 + n) * inp],
+                    n,
+                    matrix,
+                    activations,
+                    path,
+                    block,
+                );
+            });
+        }
+        _ => bf16::linear_bf16_compute(x, rows, matrix, activations, path, out),
     }
     Ok(())
 }

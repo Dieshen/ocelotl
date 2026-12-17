@@ -1,6 +1,6 @@
 """Write fixtures/kernels/q8_0_x_q8_0_ggml_b11606.json from the pin outputs.
 
-Usage: python -I write_fixture.py <input.bin> <vec_dot output.bin> <fixture.json>
+Usage: python -I write_q8_0_fixture.py <input.bin> <vec_dot output.bin> <fixture.json>
 """
 import json
 import struct
@@ -23,7 +23,7 @@ fixture = {
         "8c0f4f2a1b808eebe00e738edf027cceea1aa9e6c883618bd37151666093f1b4), "
         "ggml-cpu-alderlake.dll loaded directly: its own Q8_0 from_float "
         "(quantize_row_q8_0) and vec_dot (ggml_vec_dot_q8_0_q8_0), weights as the "
-        "first operand. tools/ggml-q8-0-pin regenerates it."
+        "first operand. tools/ggml-pin regenerates it."
     ),
     "mul_mat_crosscheck": (
         "ggml_mul_mat through the same release DLLs (which runs the llamafile "

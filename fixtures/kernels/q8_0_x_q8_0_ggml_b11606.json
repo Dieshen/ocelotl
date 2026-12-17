@@ -1,7 +1,7 @@
 {
  "fixture_version": 1,
  "name": "q8_0_x_q8_0_ggml_b11606",
- "source": "llama.cpp b11606 official CPU release (zip SHA-256 8c0f4f2a1b808eebe00e738edf027cceea1aa9e6c883618bd37151666093f1b4), ggml-cpu-alderlake.dll loaded directly: its own Q8_0 from_float (quantize_row_q8_0) and vec_dot (ggml_vec_dot_q8_0_q8_0), weights as the first operand. tools/ggml-q8-0-pin regenerates it.",
+ "source": "llama.cpp b11606 official CPU release (zip SHA-256 8c0f4f2a1b808eebe00e738edf027cceea1aa9e6c883618bd37151666093f1b4), ggml-cpu-alderlake.dll loaded directly: its own Q8_0 from_float (quantize_row_q8_0) and vec_dot (ggml_vec_dot_q8_0_q8_0), weights as the first operand. tools/ggml-pin regenerates it.",
  "mul_mat_crosscheck": "ggml_mul_mat through the same release DLLs (which runs the llamafile tinyBLAS_Q0_AVX kernel for Q8_0 x Q8_0) gave bit-identical outputs to vec_dot on 5 shapes (in x out x act: 256x4x3, 256x9x7, 256x9x1, 1024x13x6, 2560x17x11) at 1 and 4 threads; ggml-cpu-haswell.dll gave the same bits as alderlake",
  "input_features": 256,
  "output_features": 4,

@@ -146,7 +146,7 @@ pub enum Q8_0Activations {
     /// `quantize_row_q8_0` and `ggml_vec_dot_q8_0_q8_0` (AVX2 order), pinned
     /// bit for bit to the b11606 release. The release's `ggml_mul_mat` runs
     /// llamafile's `tinyBLAS_Q0_AVX` for this product instead, with the same
-    /// bits (`tools/ggml-q8-0-pin`).
+    /// bits (`tools/ggml-pin`).
     QuantizedQ8_0,
 }
 
