@@ -3,6 +3,33 @@
 Measurements kept with the branch that produced them. Each entry says what was
 measured, on what, and whether it is a gate result or a diagnosis.
 
+## Gemma4 CPU path on threads: chunk 1, bit-identical (gate result)
+
+**Date:** 2026-12-17. **Branch:** `gemma4/cpu-threads`. **Verdict:** pass.
+The threaded CPU path gives the same logits, bit for bit, at every thread
+count, and the same chunk-1 KLD numbers as the single-threaded runs recorded
+earlier.
+
+| threads | P-core placement (affinity) | chunk-1 time | speedup | logits FNV-1a 64 |
+|---|---|---|---|---|
+| 1 | one core (`0x4`) | 1,357.5 s | 1.00x | `fce3a6d084a64bd6` |
+| 4 | four physical cores (`0x55`) | 340.3 s | 3.99x | `fce3a6d084a64bd6` |
+| 8 | eight physical cores (`0x5555`) | 183.9 s | 7.38x | `fce3a6d084a64bd6` |
+| 16 | eight cores, both hyperthreads (`0xFFFF`) | 174.4 s | 7.78x | `fce3a6d084a64bd6` |
+
+- **Bit-identity:** one fingerprint over all 511 x 262,144 chunk-1 logits at
+  every thread count, and every chunk-1 KLD statistic (mean, median, p99,
+  p99.9, max, top-1, both perplexities) equal to the bit across the four runs.
+- **Tied to the earlier record:** the 1-thread numbers equal the
+  full-precision chunk-1 run made before this branch (mean KLD
+  0.009411377636824618, p99 0.05475572124123573, max 0.20790261030197144, top-1
+  94.9119373776908%), and the chunk-1 line of the merged 16-chunk gate run at
+  the 6 decimals it printed.
+- **Hyperthreading:** 16 threads beat 8 by 5% (174.4 s against 183.9 s), one
+  run each. The harness recommends 16 on the P-cores for long runs; 8 is within
+  that margin.
+- **Not covered:** E-cores (excluded on purpose), and anything above chunk 1.
+
 ## Gemma4 Q4_K_M against llama.cpp CPU: the noise-floor gate (gate result)
 
 **Date:** 2026-12-14. **Branch:** `gemma4/evaluate-against-noise-floor`.

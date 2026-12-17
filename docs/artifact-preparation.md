@@ -445,11 +445,26 @@ cargo test --release -p ocelotl --lib -- --ignored --nocapture local_gemma4_q4_k
 
 The first checks the decoder against llama.cpp's own `Mean PPL(base)` and takes
 seconds. The second scores all 16 chunks (8,176 tokens) and gates them on
-`fixtures/gemma4/noise_floor_q4_k_m.json`. The CPU forward pass is
-single-threaded and holds about 6 GB; a 1024-token chunk takes around 20 to 40
-minutes depending on whether Windows runs it on a P-core or an E-core (2.3x
-apart on an i9-14900KF), so pin it to a P-core for the full run, for example
-`Start-Process ... -PassThru` then set `ProcessorAffinity` on the test binary.
+`fixtures/gemma4/noise_floor_q4_k_m.json`. It holds about 6 GB. By default the
+CPU forward pass is single-threaded; `OCELOTL_GEMMA4_THREADS=<n>` runs the
+scalar kernels on `n` threads, which split outputs only, so the logits are
+bit-identical to the single-threaded run (each chunk's report carries an
+FNV-1a fingerprint of its logits to check that). Measured on an i9-14900KF,
+chunk 1, P-cores only (2026-12-17):
+
+| threads | placement (affinity) | chunk-1 time |
+|---|---|---|
+| 1 | one P-core (`0x4`) | 1,357 s |
+| 4 | four physical P-cores (`0x55`) | 340 s |
+| 8 | all eight physical P-cores (`0x5555`) | 184 s |
+| 16 | eight P-cores, both hyperthreads (`0xFFFF`) | 174 s |
+
+Use 16 threads pinned to the P-cores (`0xFFFF`) for the full run: the 16-chunk
+gate then takes about 47 minutes instead of about 6 hours. Hyperthreading gave
+5% over 8 threads in one run of each, which is small enough that 8 would do as
+well. Keep E-cores out: a single-threaded chunk ran 2.3x slower on an E-core
+than on a P-core. Pin with `Start-Process ... -PassThru` and then set
+`ProcessorAffinity` on the test binary.
 `OCELOTL_GEMMA4_KLD_CHUNKS=<n>` scores only the first
 `n` chunks for diagnosis and then fails on purpose, since the gate is defined
 on the whole corpus.
