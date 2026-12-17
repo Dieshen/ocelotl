@@ -124,7 +124,7 @@ fn invalid_data(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_string())
 }
 
-fn record_header(record: &[u16]) -> (f32, f32) {
+pub(crate) fn record_header(record: &[u16]) -> (f32, f32) {
     let scale = f32::from_bits(u32::from(record[0]) | (u32::from(record[1]) << 16));
     let min_log_prob = f32::from_bits(u32::from(record[2]) | (u32::from(record[3]) << 16));
     (scale, min_log_prob)
