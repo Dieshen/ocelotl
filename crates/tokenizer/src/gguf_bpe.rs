@@ -2,12 +2,57 @@ use std::collections::HashSet;
 
 use ocelotl_core::{OcelotlError, Result, TokenId, TokenizerError};
 use tokenizers::{
-    AddedToken,
+    AddedToken, SplitDelimiterBehavior,
     models::bpe::{BPE, Vocab},
-    pre_tokenizers::byte_level::ByteLevel,
+    pre_tokenizers::{
+        byte_level::ByteLevel,
+        sequence::Sequence,
+        split::{Split, SplitPattern},
+    },
 };
 
-use crate::Tokenizer;
+use crate::{Tokenizer, spm_bpe::SpmBpe};
+
+/// How a GGUF tokenizer splits text before BPE, chosen from
+/// `tokenizer.ggml.model` and `tokenizer.ggml.pre` the way llama.cpp chooses
+/// (`src/llama-vocab.cpp` at the pinned tag). An unknown pair is an error:
+/// there is no fallback to another scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GgufPreTokenizer {
+    /// GPT-2 byte-level BPE with the GPT-2 split (`model = "gpt2"`,
+    /// `pre = "gpt2"`).
+    Gpt2,
+    /// GPT-2 byte-level BPE with Qwen2's split: digits one at a time, among
+    /// other differences (`model = "gpt2"`, `pre = "qwen2"`).
+    Qwen2,
+    /// SentencePiece-style BPE over raw UTF-8 with `▁` for spaces
+    /// (`model = "gemma4"`; llama.cpp sets `pre = "gemma4"` itself).
+    SentencePieceBpe,
+}
+
+/// Qwen2's split, as llama.cpp writes it for `LLAMA_VOCAB_PRE_TYPE_QWEN2`.
+const QWEN2_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+impl GgufPreTokenizer {
+    pub fn select(model: Option<&str>, pre: Option<&str>) -> Result<Self> {
+        match (model, pre) {
+            (Some("gemma4"), None | Some("gemma4")) => Ok(Self::SentencePieceBpe),
+            (Some("gemma4"), Some(other)) => Err(tokenizer_error(format!(
+                "tokenizer.ggml.pre = {other:?} conflicts with tokenizer.ggml.model = \"gemma4\", \
+                 which implies pre = \"gemma4\""
+            ))),
+            (Some("gpt2"), Some("gpt2")) => Ok(Self::Gpt2),
+            (Some("gpt2"), Some("qwen2")) => Ok(Self::Qwen2),
+            (Some("gpt2"), pre) => Err(tokenizer_error(format!(
+                "unsupported GGUF pre-tokenizer {pre:?} for tokenizer.ggml.model = \"gpt2\"; \
+                 supported: \"gpt2\", \"qwen2\""
+            ))),
+            (model, _) => Err(tokenizer_error(format!(
+                "unsupported GGUF tokenizer.ggml.model {model:?}; supported: \"gemma4\", \"gpt2\""
+            ))),
+        }
+    }
+}
 
 /// Special-token IDs carried by GGUF tokenizer metadata.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -56,6 +101,7 @@ impl GgufTokenType {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GgufBpeTokenizerSpec {
     pub model: Option<String>,
+    pub pre: Option<String>,
     pub tokens: Vec<String>,
     pub token_types: Vec<GgufTokenType>,
     pub merges: Vec<String>,
@@ -69,6 +115,7 @@ impl GgufBpeTokenizerSpec {
     pub fn new(tokens: Vec<String>, merges: Vec<String>) -> Self {
         Self {
             model: None,
+            pre: None,
             tokens,
             token_types: vec![],
             merges,
@@ -82,7 +129,8 @@ impl GgufBpeTokenizerSpec {
 
 /// Concrete tokenizer backed by GGUF embedded byte-level BPE metadata.
 pub struct GgufBpeTokenizer {
-    inner: tokenizers::Tokenizer,
+    inner: Inner,
+    pre_tokenizer: GgufPreTokenizer,
     special_tokens: GgufSpecialTokens,
     add_bos_token: bool,
     add_space_prefix: bool,
@@ -91,6 +139,7 @@ pub struct GgufBpeTokenizer {
 impl std::fmt::Debug for GgufBpeTokenizer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GgufBpeTokenizer")
+            .field("pre_tokenizer", &self.pre_tokenizer)
             .field("special_tokens", &self.special_tokens)
             .field("add_bos_token", &self.add_bos_token)
             .field("add_space_prefix", &self.add_space_prefix)
@@ -109,6 +158,35 @@ impl GgufBpeTokenizer {
             .transpose()?;
         let vocab = vocab_from_tokens(&spec.tokens)?;
         let merges = parse_merges(&spec.merges)?;
+        let added =
+            added_tokens_from_metadata(&spec.tokens, &spec.token_types, spec.special_tokens)?;
+        let pre_tokenizer = GgufPreTokenizer::select(spec.model.as_deref(), spec.pre.as_deref())?;
+
+        if pre_tokenizer == GgufPreTokenizer::SentencePieceBpe {
+            let specials = added
+                .ids
+                .iter()
+                .map(|&id| (spec.tokens[id as usize].clone(), id))
+                .collect();
+            let mut skip_on_decode = vec![false; spec.tokens.len()];
+            for &id in &added.skip_on_decode {
+                skip_on_decode[id as usize] = true;
+            }
+            // llama.cpp turns BOS on for this scheme even when the GGUF says
+            // otherwise (ggml-org/llama.cpp PR 21500).
+            return Ok(Self {
+                inner: Inner::SentencePiece(Box::new(SpmBpe::new(
+                    &spec.tokens,
+                    &merges,
+                    specials,
+                    skip_on_decode,
+                ))),
+                pre_tokenizer,
+                special_tokens: spec.special_tokens,
+                add_bos_token: true,
+                add_space_prefix: spec.add_space_prefix,
+            });
+        }
 
         let mut builder = BPE::builder()
             .vocab_and_merges(vocab, merges)
@@ -122,12 +200,29 @@ impl GgufBpeTokenizer {
         })?;
         let byte_level = ByteLevel::default().add_prefix_space(spec.add_space_prefix);
         let mut inner = tokenizers::Tokenizer::new(model);
-        inner.with_pre_tokenizer(Some(byte_level));
+        match pre_tokenizer {
+            GgufPreTokenizer::Gpt2 => {
+                inner.with_pre_tokenizer(Some(byte_level));
+            }
+            GgufPreTokenizer::Qwen2 => {
+                let split = Split::new(
+                    SplitPattern::Regex(QWEN2_SPLIT.to_string()),
+                    SplitDelimiterBehavior::Isolated,
+                    false,
+                )
+                .map_err(|source| {
+                    tokenizer_error_with_source("failed to build the Qwen2 split", source)
+                })?;
+                inner.with_pre_tokenizer(Some(Sequence::new(vec![
+                    split.into(),
+                    byte_level.use_regex(false).into(),
+                ])));
+            }
+            GgufPreTokenizer::SentencePieceBpe => unreachable!("handled above"),
+        }
         inner.with_post_processor(Some(ByteLevel::default()));
         inner.with_decoder(Some(ByteLevel::default()));
 
-        let added =
-            added_tokens_from_metadata(&spec.tokens, &spec.token_types, spec.special_tokens)?;
         if !added.normal_tokens.is_empty() {
             inner.add_tokens(added.normal_tokens).map_err(|source| {
                 tokenizer_error_with_source("failed to register GGUF added tokens", source)
@@ -141,11 +236,16 @@ impl GgufBpeTokenizer {
         }
 
         Ok(Self {
-            inner,
+            inner: Inner::HuggingFace(Box::new(inner)),
+            pre_tokenizer,
             special_tokens: spec.special_tokens,
             add_bos_token: spec.add_bos_token,
             add_space_prefix: spec.add_space_prefix,
         })
+    }
+
+    pub fn pre_tokenizer(&self) -> GgufPreTokenizer {
+        self.pre_tokenizer
     }
 
     pub fn special_tokens(&self) -> GgufSpecialTokens {
@@ -181,18 +281,25 @@ impl GgufBpeTokenizer {
 
 impl Tokenizer for GgufBpeTokenizer {
     fn encode(&self, text: &str) -> Result<Vec<TokenId>> {
-        let encoding = self
-            .inner
-            .encode(text, false)
-            .map_err(|source| tokenizer_error_with_source("GGUF BPE encode failed", source))?;
-        Ok(encoding.get_ids().iter().copied().map(TokenId).collect())
+        match &self.inner {
+            Inner::HuggingFace(inner) => {
+                let encoding = inner.encode(text, false).map_err(|source| {
+                    tokenizer_error_with_source("GGUF BPE encode failed", source)
+                })?;
+                Ok(encoding.get_ids().iter().copied().map(TokenId).collect())
+            }
+            Inner::SentencePiece(spm) => Ok(spm.encode(text).into_iter().map(TokenId).collect()),
+        }
     }
 
     fn decode(&self, tokens: &[TokenId]) -> Result<String> {
         let raw: Vec<u32> = tokens.iter().map(|t| t.0).collect();
-        self.inner
-            .decode(&raw, true)
-            .map_err(|source| tokenizer_error_with_source("GGUF BPE decode failed", source))
+        match &self.inner {
+            Inner::HuggingFace(inner) => inner
+                .decode(&raw, true)
+                .map_err(|source| tokenizer_error_with_source("GGUF BPE decode failed", source)),
+            Inner::SentencePiece(spm) => Ok(spm.decode(&raw)),
+        }
     }
 }
 
@@ -249,10 +356,49 @@ fn parse_merges(raw_merges: &[String]) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
+enum Inner {
+    HuggingFace(Box<tokenizers::Tokenizer>),
+    SentencePiece(Box<SpmBpe>),
+}
+
 struct AddedTokensFromMetadata {
     normal_tokens: Vec<AddedToken>,
     special_tokens: Vec<AddedToken>,
+    /// Every id matched literally in text, special or user-defined.
+    ids: Vec<u32>,
+    /// Ids left out of decoded text (the special ones).
+    skip_on_decode: Vec<u32>,
 }
+
+/// Token names llama.cpp treats as end-of-generation and promotes to control
+/// tokens whatever the GGUF says (`src/llama-vocab.cpp` lines 3013-3045 at the
+/// pinned tag). As control tokens they are matched literally in text and left
+/// out of decoded text.
+const END_OF_GENERATION_NAMES: [&str; 23] = [
+    "<|eot_id|>",
+    "<|im_end|>",
+    "<|end|>",
+    "<|return|>",
+    "<|call|>",
+    "<|flush|>",
+    "<|calls|>",
+    "<end_of_turn>",
+    "<|endoftext|>",
+    "</s>",
+    "<|eom_id|>",
+    "<EOT>",
+    "_<EOT>",
+    "[EOT]",
+    "[EOS]",
+    "<|end_of_text|>",
+    "<end_of_utterance>",
+    "<eos>",
+    "<turn|>",
+    "<|tool_response>",
+    "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
+    "[e~[",
+    "<|ifm|im_end|>",
+];
 
 fn added_tokens_from_metadata(
     tokens: &[String],
@@ -261,6 +407,8 @@ fn added_tokens_from_metadata(
 ) -> Result<AddedTokensFromMetadata> {
     let mut seen = HashSet::new();
     let mut added_special = Vec::new();
+    let mut ids = Vec::new();
+    let mut skip_on_decode = Vec::new();
     for (label, id) in [
         ("bos_token_id", special_tokens.bos_token_id),
         ("eos_token_id", special_tokens.eos_token_id),
@@ -272,6 +420,8 @@ fn added_tokens_from_metadata(
             let token = token_for_id(tokens, id, label)?;
             if seen.insert(id) {
                 added_special.push(AddedToken::from(token, true));
+                ids.push(id.0);
+                skip_on_decode.push(id.0);
             }
         }
     }
@@ -282,14 +432,22 @@ fn added_tokens_from_metadata(
         if seen.contains(&id) {
             continue;
         }
+        let token_type = if END_OF_GENERATION_NAMES.contains(&tokens[index].as_str()) {
+            &GgufTokenType::Control
+        } else {
+            token_type
+        };
         match token_type {
             GgufTokenType::Unknown | GgufTokenType::Control => {
                 seen.insert(id);
                 added_special.push(AddedToken::from(tokens[index].clone(), true));
+                ids.push(id.0);
+                skip_on_decode.push(id.0);
             }
             GgufTokenType::UserDefined => {
                 seen.insert(id);
                 added_normal.push(AddedToken::from(tokens[index].clone(), false));
+                ids.push(id.0);
             }
             GgufTokenType::Undefined
             | GgufTokenType::Normal
@@ -301,6 +459,8 @@ fn added_tokens_from_metadata(
     Ok(AddedTokensFromMetadata {
         normal_tokens: added_normal,
         special_tokens: added_special,
+        ids,
+        skip_on_decode,
     })
 }
 
@@ -346,7 +506,8 @@ mod tests {
                 .map(String::from)
                 .collect(),
         );
-        spec.model = Some("gemma4".to_string());
+        spec.model = Some("gpt2".to_string());
+        spec.pre = Some("gpt2".to_string());
         spec.special_tokens = GgufSpecialTokens {
             bos_token_id: Some(TokenId(2)),
             eos_token_id: Some(TokenId(1)),
@@ -421,6 +582,61 @@ mod tests {
 
         assert_eq!(tokenizer.encode("<tool_call>").unwrap(), vec![TokenId(15)]);
         assert_eq!(tokenizer.decode(&[TokenId(15)]).unwrap(), "<tool_call>");
+    }
+
+    #[test]
+    fn end_of_generation_names_are_control_tokens_whatever_their_gguf_type() {
+        // llama.cpp promotes these names to control tokens, so a GGUF that
+        // marks one normal still has it matched as a special token in text.
+        let mut spec = tiny_spec(false, false);
+        spec.tokens.push("<eos>".to_string());
+        spec.token_types = vec![GgufTokenType::Normal; spec.tokens.len()];
+        let tokenizer = GgufBpeTokenizer::from_spec(spec).expect("spec must build");
+        assert_eq!(
+            tokenizer.encode("Hello<eos>").unwrap(),
+            vec![TokenId(12), TokenId(15)]
+        );
+        assert_eq!(
+            tokenizer.decode(&[TokenId(12), TokenId(15)]).unwrap(),
+            "Hello"
+        );
+    }
+
+    #[test]
+    fn pre_tokenizer_follows_llama_cpp_and_refuses_what_it_does_not_know() {
+        use GgufPreTokenizer as P;
+        assert_eq!(
+            P::select(Some("gemma4"), None).unwrap(),
+            P::SentencePieceBpe
+        );
+        assert_eq!(
+            P::select(Some("gemma4"), Some("gemma4")).unwrap(),
+            P::SentencePieceBpe
+        );
+        assert_eq!(P::select(Some("gpt2"), Some("gpt2")).unwrap(), P::Gpt2);
+        assert_eq!(P::select(Some("gpt2"), Some("qwen2")).unwrap(), P::Qwen2);
+        for (model, pre) in [
+            (Some("gemma4"), Some("qwen2")),
+            (Some("gpt2"), None),
+            (Some("gpt2"), Some("llama3")),
+            (Some("llama"), None),
+            (None, None),
+            (None, Some("gpt2")),
+        ] {
+            let err = P::select(model, pre).expect_err("unknown pair must be refused");
+            assert!(
+                matches!(err, OcelotlError::Tokenizer(_)),
+                "{model:?}/{pre:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gguf_tokenizer_without_a_known_scheme_does_not_build() {
+        let mut spec = tiny_spec(false, false);
+        spec.pre = None;
+        let err = GgufBpeTokenizer::from_spec(spec).expect_err("gpt2 without pre must fail");
+        assert!(format!("{err}").contains("pre-tokenizer"), "{err}");
     }
 
     #[test]

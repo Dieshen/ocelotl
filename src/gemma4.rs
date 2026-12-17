@@ -125,6 +125,7 @@ mod tests {
     fn tiny_metadata() -> GgufTokenizerMetadata {
         GgufTokenizerMetadata {
             model: Some("gemma4".to_string()),
+            pre: None,
             tokens: [
                 "<pad>",
                 "</s>",

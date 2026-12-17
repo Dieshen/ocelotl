@@ -7,9 +7,12 @@ use ocelotl_core::{OcelotlError, Result, TokenizerError, UnsupportedError};
 
 mod chat_template;
 mod gguf_bpe;
+mod spm_bpe;
 mod whisper;
 pub use chat_template::{ChatMessage, ChatTemplate, ChatTemplateOptions};
-pub use gguf_bpe::{GgufBpeTokenizer, GgufBpeTokenizerSpec, GgufSpecialTokens, GgufTokenType};
+pub use gguf_bpe::{
+    GgufBpeTokenizer, GgufBpeTokenizerSpec, GgufPreTokenizer, GgufSpecialTokens, GgufTokenType,
+};
 pub use whisper::{
     WHISPER_TIMESTAMP_STEP_SECONDS, WhisperDecodeMask, WhisperStartupTokens, WhisperTimestampMode,
     WhisperTimestampedSegment, WhisperTokenMaskDecision, WhisperTokenRole,

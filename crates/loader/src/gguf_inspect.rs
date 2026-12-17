@@ -129,6 +129,9 @@ pub struct GgufTensorEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GgufTokenizerMetadata {
     pub model: Option<String>,
+    /// `tokenizer.ggml.pre`: the pre-tokenizer llama.cpp applies. Absent for
+    /// models whose `model` value implies one (gemma4).
+    pub pre: Option<String>,
     pub tokens: Vec<String>,
     pub scores: Vec<f32>,
     pub token_types: Vec<i32>,
@@ -594,6 +597,7 @@ pub fn inspect_gguf_tokenizer_with_limits(
 
     let mut metadata = GgufTokenizerMetadata {
         model: None,
+        pre: None,
         tokens: Vec::new(),
         scores: Vec::new(),
         token_types: Vec::new(),
@@ -628,6 +632,13 @@ pub fn inspect_gguf_tokenizer_with_limits(
             }
             "tokenizer.ggml.model" => {
                 metadata.model = Some(expect_metadata_string(
+                    path,
+                    &key,
+                    reader.read_metadata_value(value_type, 0)?,
+                )?);
+            }
+            "tokenizer.ggml.pre" => {
+                metadata.pre = Some(expect_metadata_string(
                     path,
                     &key,
                     reader.read_metadata_value(value_type, 0)?,
@@ -1378,10 +1389,11 @@ mod tests {
         bytes.extend_from_slice(GGUF_MAGIC);
         write_u32(&mut bytes, SUPPORTED_GGUF_VERSION);
         write_u64(&mut bytes, 0);
-        write_u64(&mut bytes, 14);
+        write_u64(&mut bytes, 15);
 
         write_string_metadata(&mut bytes, "general.architecture", "gemma4");
         write_string_metadata(&mut bytes, "tokenizer.ggml.model", "gemma4");
+        write_string_metadata(&mut bytes, "tokenizer.ggml.pre", "gemma4");
         write_string_array_metadata(
             &mut bytes,
             "tokenizer.ggml.tokens",
@@ -1845,6 +1857,7 @@ mod tests {
             inspect_gguf_tokenizer(&path).expect("tiny tokenizer metadata must inspect");
 
         assert_eq!(tokenizer.model.as_deref(), Some("gemma4"));
+        assert_eq!(tokenizer.pre.as_deref(), Some("gemma4"));
         assert_eq!(
             tokenizer.tokens,
             vec!["<pad>", "<eos>", "<bos>", "<unk>", "<mask>", "Hello"]

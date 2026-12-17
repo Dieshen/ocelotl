@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use ocelotl_core::{Result, TokenId};
 use ocelotl_tokenizer::GgufBpeTokenizer;
 
-use crate::load_gguf_tokenizer;
+use crate::{gguf_tokenizer_spec_from_metadata, load_gguf_tokenizer};
+use ocelotl_loader::inspect_gguf_tokenizer;
 
 struct Case {
     category: String,
@@ -108,5 +109,63 @@ fn local_qwen2_gguf_tokenizer_matches_llama_tokenize() {
         "llama_tokenize_b11606_qwen2_ggml_vocab.json",
         "OCELOTL_QWEN2_VOCAB_GGUF_PATH",
         "llama.cpp b11606 models/ggml-vocab-qwen2.gguf",
+    );
+}
+
+/// The dispatch itself: a vocabulary pushed through the other family's scheme
+/// must get the strings where the schemes differ wrong (or refuse to build).
+fn assert_wrong_scheme_fails(fixture: &str, var: &str, what: &str, model: &str, pre: &str) {
+    let (_, cases) = load_fixture(fixture);
+    let differing: Vec<Case> = cases
+        .into_iter()
+        .filter(|c| c.category == "scheme-differs")
+        .collect();
+    assert!(
+        differing.len() >= 10,
+        "fixture keeps its scheme-differs cases"
+    );
+    let metadata = inspect_gguf_tokenizer(&env_path(var, what)).expect("metadata");
+    let mut spec = gguf_tokenizer_spec_from_metadata(&metadata).expect("spec");
+    spec.model = Some(model.to_string());
+    spec.pre = Some(pre.to_string());
+    match GgufBpeTokenizer::from_spec(spec) {
+        Err(err) => eprintln!("{model}/{pre} on this vocabulary refuses to build: {err}"),
+        Ok(tokenizer) => {
+            let bad = mismatches(&tokenizer, &differing);
+            eprintln!(
+                "{model}/{pre} on this vocabulary: {} of {} scheme-differs cases wrong",
+                bad.len(),
+                differing.len()
+            );
+            assert!(
+                !bad.is_empty(),
+                "the wrong scheme reproduced llama.cpp on every scheme-differs case: \
+                 the fixture cannot tell the schemes apart"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires llama.cpp's models/ggml-vocab-qwen2.gguf at the pinned commit"]
+fn local_qwen2_vocabulary_through_the_sentencepiece_scheme_fails() {
+    assert_wrong_scheme_fails(
+        "llama_tokenize_b11606_qwen2_ggml_vocab.json",
+        "OCELOTL_QWEN2_VOCAB_GGUF_PATH",
+        "llama.cpp b11606 models/ggml-vocab-qwen2.gguf",
+        "gemma4",
+        "gemma4",
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned Gemma4 GGUF; see docs/artifact-preparation.md"]
+fn local_gemma4_vocabulary_through_the_qwen2_scheme_fails() {
+    assert_wrong_scheme_fails(
+        "llama_tokenize_b11606_gemma4_unsloth_q4_k_m.json",
+        "OCELOTL_GEMMA4_GGUF_PATH",
+        "the pinned gemma-4-E4B-it-Q4_K_M.gguf",
+        "gpt2",
+        "qwen2",
     );
 }

@@ -3138,6 +3138,416 @@
         43758,
         237389
       ]
+    },
+    {
+      "category": "merge-order",
+      "text": "~~~~~",
+      "ids": [
+        2,
+        40100,
+        236995
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "~~~~~~~~~~~",
+      "ids": [
+        2,
+        76455,
+        103117
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "!!!!!!!!!",
+      "ids": [
+        2,
+        21693,
+        73211
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "x!!!!!!!!!!!!y",
+      "ids": [
+        2,
+        236781,
+        75176,
+        21693,
+        236762
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "??????",
+      "ids": [
+        2,
+        38950,
+        10371
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "x???????????y",
+      "ids": [
+        2,
+        236781,
+        123918,
+        31237,
+        236762
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "+++++",
+      "ids": [
+        2,
+        12568,
+        236862
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "+++++++++++",
+      "ids": [
+        2,
+        21247,
+        24523
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "\\\\\\\\\\",
+      "ids": [
+        2,
+        4084,
+        97292
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "x\\\\\\\\\\\\\\\\\\\\y",
+      "ids": [
+        2,
+        236781,
+        201422,
+        201422,
+        4084,
+        236762
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "|||",
+      "ids": [
+        2,
+        16836,
+        236909
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "x|||||||||y",
+      "ids": [
+        2,
+        236781,
+        16836,
+        16836,
+        16836,
+        16836,
+        236909,
+        236762
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xaaaay",
+      "ids": [
+        2,
+        236781,
+        72004,
+        571
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xababababy",
+      "ids": [
+        2,
+        236781,
+        111507,
+        596,
+        5316
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xbbbby",
+      "ids": [
+        2,
+        236781,
+        187852,
+        2003
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xbbbbbbbbbby",
+      "ids": [
+        2,
+        236781,
+        9579,
+        9579,
+        9579,
+        187852,
+        2003
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xcccy",
+      "ids": [
+        2,
+        236781,
+        767,
+        3281
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "ccccccccccc",
+      "ids": [
+        2,
+        99554,
+        13749
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xxxxxx",
+      "ids": [
+        2,
+        56936,
+        12351
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xxxxxxxxxxxxy",
+      "ids": [
+        2,
+        130987,
+        41128,
+        4228
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "yyy",
+      "ids": [
+        2,
+        13828,
+        236762
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xyyyyyyyyyyy",
+      "ids": [
+        2,
+        4228,
+        183109,
+        13828
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xzzzzy",
+      "ids": [
+        2,
+        236781,
+        231064,
+        2946
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xzzzzzzzzzzy",
+      "ids": [
+        2,
+        236781,
+        9961,
+        9961,
+        9961,
+        231064,
+        2946
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xAAAy",
+      "ids": [
+        2,
+        236781,
+        8686,
+        43320
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xAAAAAAAAAAy",
+      "ids": [
+        2,
+        236781,
+        77836,
+        8686,
+        236762
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "EEEEE",
+      "ids": [
+        2,
+        10421,
+        27114
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xEEEEEEEEEEy",
+      "ids": [
+        2,
+        236781,
+        142457,
+        142457,
+        10421,
+        236762
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "IIIII",
+      "ids": [
+        2,
+        4490,
+        10121
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "IIIIIIIIIII",
+      "ids": [
+        2,
+        4490,
+        4490,
+        4490,
+        4490,
+        10121
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "OOO",
+      "ids": [
+        2,
+        36825,
+        236806
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "OOOOOOOOOO",
+      "ids": [
+        2,
+        140697,
+        140697,
+        36825
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "UUU",
+      "ids": [
+        2,
+        58565,
+        236836
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xUUUUUUUUUy",
+      "ids": [
+        2,
+        236781,
+        58565,
+        58565,
+        58565,
+        58565,
+        153021
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "üüü",
+      "ids": [
+        2,
+        145456,
+        236959
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "xüüüüüüüüüüy",
+      "ids": [
+        2,
+        236781,
+        145456,
+        145456,
+        145456,
+        145456,
+        236959,
+        22409
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+      "ids": [
+        2,
+        137,
+        107
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n ",
+      "ids": [
+        2,
+        137,
+        111,
+        236743
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": " \n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+      "ids": [
+        2,
+        236743,
+        137,
+        107
+      ]
+    },
+    {
+      "category": "merge-order",
+      "text": " \n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+      "ids": [
+        2,
+        236743,
+        137,
+        111
+      ]
     }
   ]
 }

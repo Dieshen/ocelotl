@@ -23,6 +23,7 @@ pub fn gguf_tokenizer_spec_from_metadata(
     }
     let mut spec = GgufBpeTokenizerSpec::new(metadata.tokens.clone(), metadata.merges.clone());
     spec.model = metadata.model.clone();
+    spec.pre = metadata.pre.clone();
     spec.token_types = metadata
         .token_types
         .iter()
