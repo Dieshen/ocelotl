@@ -2,7 +2,9 @@ use std::path::Path;
 
 use ocelotl_core::{OcelotlError, Result, TokenId, TokenizerError};
 use ocelotl_loader::{GgufTokenizerMetadata, inspect_gguf_tokenizer};
-use ocelotl_tokenizer::{GgufBpeTokenizer, GgufBpeTokenizerSpec, GgufSpecialTokens, GgufTokenType};
+use ocelotl_tokenizer::{GgufBpeTokenizer, GgufBpeTokenizerSpec};
+
+use crate::gguf_tokenizer::gguf_tokenizer_spec_from_metadata;
 
 pub fn gemma4_gguf_tokenizer_spec_from_metadata(
     metadata: &GgufTokenizerMetadata,
@@ -13,31 +15,7 @@ pub fn gemma4_gguf_tokenizer_spec_from_metadata(
             metadata.model
         )));
     }
-    if metadata.token_types.len() != metadata.tokens.len() {
-        return Err(tokenizer_error(format!(
-            "Gemma4 GGUF tokenizer requires token_type length {} to match token length {}",
-            metadata.token_types.len(),
-            metadata.tokens.len()
-        )));
-    }
-
-    let mut spec = GgufBpeTokenizerSpec::new(metadata.tokens.clone(), metadata.merges.clone());
-    spec.model = metadata.model.clone();
-    spec.token_types = metadata
-        .token_types
-        .iter()
-        .map(|raw| GgufTokenType::from_gguf_i32(*raw))
-        .collect::<Result<Vec<_>>>()?;
-    spec.special_tokens = GgufSpecialTokens {
-        bos_token_id: metadata.bos_token_id.map(TokenId),
-        eos_token_id: metadata.eos_token_id.map(TokenId),
-        unknown_token_id: metadata.unknown_token_id.map(TokenId),
-        padding_token_id: metadata.padding_token_id.map(TokenId),
-        mask_token_id: metadata.mask_token_id.map(TokenId),
-    };
-    spec.add_bos_token = metadata.add_bos_token.unwrap_or(false);
-    spec.add_space_prefix = metadata.add_space_prefix.unwrap_or(false);
-    Ok(spec)
+    gguf_tokenizer_spec_from_metadata(metadata)
 }
 
 pub fn load_gemma4_gguf_tokenizer(path: impl AsRef<Path>) -> Result<GgufBpeTokenizer> {
@@ -76,7 +54,7 @@ mod tests {
         load_gemma4_native_attn_q_projections_from_gguf, load_gemma4_text_model_from_gguf,
     };
     use ocelotl_runtime::gemma::prefill;
-    use ocelotl_tokenizer::Tokenizer;
+    use ocelotl_tokenizer::{GgufTokenType, Tokenizer};
     use serde::Deserialize;
 
     use super::*;
