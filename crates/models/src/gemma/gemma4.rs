@@ -10,7 +10,8 @@ use ocelotl_core::{
 };
 use ocelotl_kernels::{
     Bf16Activations, Bf16MatrixRef, GgmlKQuantKind, GgmlKQuantMatrixRef, KernelBackend,
-    Q8_0_BLOCK_BYTES, Q8_0Activations, Q8_0MatrixRef, QK8_0, default_kernel_backend,
+    Q8_0_BLOCK_BYTES, Q8_0Activations, Q8_0MatrixRef, QK8_0, RopeArithmetic,
+    default_kernel_backend,
 };
 use ocelotl_loader::{
     GgmlTensorType, GgufManifest, GgufMetadataType, GgufMetadataValue, GgufQuantizedRows,
@@ -1711,22 +1712,15 @@ impl Gemma4TextModel {
 
             for pos in 0..seq {
                 let q_start = pos * q_out;
-                if is_global_attention {
-                    self.kernels.rope_apply_inplace_with_factors(
-                        &mut q_norm_buf[q_start..q_start + q_out],
-                        head_dim,
-                        pos,
-                        theta,
-                        &self.weights.rope_freqs,
-                    )?;
-                } else {
-                    self.kernels.rope_apply_inplace(
-                        &mut q_norm_buf[q_start..q_start + q_out],
-                        head_dim,
-                        pos,
-                        theta,
-                    )?;
-                }
+                // Global layers use rope_freqs, SWA layers none, as llama.cpp does.
+                self.kernels.rope_apply_inplace_with_arithmetic(
+                    &mut q_norm_buf[q_start..q_start + q_out],
+                    head_dim,
+                    pos,
+                    theta,
+                    is_global_attention.then_some(self.weights.rope_freqs.as_slice()),
+                    RopeArithmetic::GgmlX86,
+                )?;
             }
             trace_named_tensor(
                 &mut named_tensors,
@@ -1815,22 +1809,15 @@ impl Gemma4TextModel {
                 );
                 for pos in 0..seq {
                     let k_start = pos * k_out;
-                    if is_global_attention {
-                        self.kernels.rope_apply_inplace_with_factors(
-                            &mut k_norm_buf[k_start..k_start + k_out],
-                            head_dim,
-                            pos,
-                            theta,
-                            &self.weights.rope_freqs,
-                        )?;
-                    } else {
-                        self.kernels.rope_apply_inplace(
-                            &mut k_norm_buf[k_start..k_start + k_out],
-                            head_dim,
-                            pos,
-                            theta,
-                        )?;
-                    }
+                    // Global layers use rope_freqs, SWA layers none, as llama.cpp does.
+                    self.kernels.rope_apply_inplace_with_arithmetic(
+                        &mut k_norm_buf[k_start..k_start + k_out],
+                        head_dim,
+                        pos,
+                        theta,
+                        is_global_attention.then_some(self.weights.rope_freqs.as_slice()),
+                        RopeArithmetic::GgmlX86,
+                    )?;
                 }
                 trace_named_tensor(
                     &mut named_tensors,
@@ -3817,6 +3804,8 @@ mod tests {
         plain: usize,
         factored: usize,
         first_factors: Option<Vec<f32>>,
+        /// Calls that asked for llama.cpp's arithmetic.
+        ggml_x86: usize,
     }
 
     #[derive(Debug)]
@@ -3976,6 +3965,39 @@ mod tests {
             drop(calls);
             self.cpu
                 .rope_apply_inplace_with_factors(x, head_dim, position, theta, freq_factors)
+        }
+
+        fn rope_apply_inplace_with_arithmetic(
+            &self,
+            x: &mut [f32],
+            head_dim: usize,
+            position: usize,
+            theta: f32,
+            freq_factors: Option<&[f32]>,
+            arithmetic: RopeArithmetic,
+        ) -> Result<()> {
+            let mut calls = self.rope_calls.lock().unwrap();
+            match freq_factors {
+                Some(factors) => {
+                    calls.factored += 1;
+                    if calls.first_factors.is_none() {
+                        calls.first_factors = Some(factors[..head_dim / 2].to_vec());
+                    }
+                }
+                None => calls.plain += 1,
+            }
+            if arithmetic == RopeArithmetic::GgmlX86 {
+                calls.ggml_x86 += 1;
+            }
+            drop(calls);
+            self.cpu.rope_apply_inplace_with_arithmetic(
+                x,
+                head_dim,
+                position,
+                theta,
+                freq_factors,
+                arithmetic,
+            )
         }
 
         fn rmsnorm(
@@ -5598,6 +5620,10 @@ mod tests {
         assert_eq!(rope_calls.plain, 0);
         assert_eq!(rope_calls.factored, 6);
         assert_eq!(rope_calls.first_factors, Some(vec![2.0]));
+        assert_eq!(
+            rope_calls.ggml_x86, 6,
+            "every RoPE uses llama.cpp's arithmetic"
+        );
     }
 
     #[test]
@@ -5630,6 +5656,10 @@ mod tests {
         assert_eq!(rope_calls.plain, 6);
         assert_eq!(rope_calls.factored, 0);
         assert_eq!(rope_calls.first_factors, None);
+        assert_eq!(
+            rope_calls.ggml_x86, 6,
+            "every RoPE uses llama.cpp's arithmetic"
+        );
     }
 
     #[test]

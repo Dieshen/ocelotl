@@ -90,7 +90,6 @@ pub(crate) fn validate_linear_bf16(
     x: &[f32],
     rows: usize,
     matrix: Bf16MatrixRef<'_>,
-    activations: Bf16Activations,
     out: &[f32],
 ) -> Result<()> {
     let (inp, outp) = (matrix.input_features, matrix.output_features);
@@ -219,7 +218,7 @@ pub fn linear_bf16(
     activations: Bf16Activations,
     out: &mut [f32],
 ) -> Result<()> {
-    validate_linear_bf16(x, rows, matrix, activations, out)?;
+    validate_linear_bf16(x, rows, matrix, out)?;
     let path = Bf16GgmlPath::for_shape(rows, matrix.output_features);
     linear_bf16_compute(x, rows, matrix, activations, path, out);
     Ok(())

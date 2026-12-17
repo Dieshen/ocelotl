@@ -31,7 +31,10 @@ use std::{fmt::Debug, sync::Arc};
 pub mod recurrent;
 pub mod relpos;
 pub mod rope;
-pub use rope::{rope_apply_inplace, rope_apply_inplace_with_factors};
+pub use rope::{
+    RopeArithmetic, rope_apply_inplace, rope_apply_inplace_with_arithmetic,
+    rope_apply_inplace_with_factors,
+};
 
 use ocelotl_core::{Device, KernelError, OcelotlError, Result, UnsupportedError};
 
@@ -313,6 +316,20 @@ pub trait KernelBackend: Debug + Send + Sync {
         freq_factors: &[f32],
     ) -> Result<()> {
         rope_apply_inplace_with_factors(x, head_dim, position, theta, freq_factors)
+    }
+
+    /// RoPE with an explicit [`RopeArithmetic`]. The default runs the CPU
+    /// kernel on host memory for every backend.
+    fn rope_apply_inplace_with_arithmetic(
+        &self,
+        x: &mut [f32],
+        head_dim: usize,
+        position: usize,
+        theta: f32,
+        freq_factors: Option<&[f32]>,
+        arithmetic: RopeArithmetic,
+    ) -> Result<()> {
+        rope_apply_inplace_with_arithmetic(x, head_dim, position, theta, freq_factors, arithmetic)
     }
 
     fn rmsnorm(
@@ -3303,7 +3320,7 @@ fn linear_bf16_backend(
     activations: Bf16Activations,
     out: &mut [f32],
 ) -> Result<()> {
-    bf16::validate_linear_bf16(x, rows, matrix, activations, out)?;
+    bf16::validate_linear_bf16(x, rows, matrix, out)?;
     let (inp, outp) = (matrix.input_features, matrix.output_features);
     let path = bf16::Bf16GgmlPath::for_shape(rows, outp);
     match (pool, linear_split(rows, inp, outp)) {

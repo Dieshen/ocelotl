@@ -39,3 +39,17 @@ llamafile's `tinyBLAS_Q0_AVX`. Both give the same bits.
 least 2 rows and the output count is a multiple of 4, and `ggml_vec_dot_bf16` otherwise.
 `bf16_model.py` reproduces both orders. The committed fixture covers both paths, the
 tinyBLAS partial last vector, and the vec_dot tail.
+
+## NEOX RoPE (`rope_neox_ggml_b11606.json`)
+
+| step | command |
+|---|---|
+| inputs | `python -I make_rope_inputs.py rope-swa.bin 256 1 10000 0` and `python -I make_rope_inputs.py rope-global.bin 512 1 1000000 1` |
+| run | `ggml_rope_pin.exe cpu ggml-cpu-alderlake.dll rope-<tag>.bin <threads> ropeo-<tag>.bin` |
+| fixture | `python -I write_rope_fixture.py <fixture.json> rope-swa.bin ropeo-swa.bin rope-global.bin ropeo-global.bin` |
+
+`ggml_rope_pin` runs a real `ggml_rope_ext` graph with Gemma4's settings (NEOX, freq_scale 1,
+ext_factor 0, attn_factor 1). Two facts the fixture pins: ggml builds each angle by repeated
+multiplication (`theta *= theta_scale`), and the MSVC release contracts each rotation line to a
+fused multiply-add. The angles go through the C runtime's `cosf`/`sinf`, so the bit-exact test
+runs on Windows MSVC only.
