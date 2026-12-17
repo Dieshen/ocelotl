@@ -3,6 +3,24 @@
 Measurements kept with the branch that produced them. Each entry says what was
 measured, on what, and whether it is a gate result or a diagnosis.
 
+## Gemma4 Q4_K_M: the rebuilt gate (gate result)
+
+**Date:** 2026-12-17. **Branch:** `gemma4/gate-rebuild`. **Verdict:** clean
+ocelotl passes; the layer-20 x1.10 sabotage also passes, which is this gate's
+detection limit. Definition and discussion: `docs/validation/parity.md`,
+Gemma4 Logit Contract.
+
+- `gemma4-q4-k-m-gate.json`: clean, all 16 chunks on 16 P-core threads, 46 min.
+  Every KLD statistic equals the 2026-12-14 single-threaded run to the bit.
+  Confident disagreements 165 / 18 / 3 at the p50 / p90 / p99 thresholds,
+  allowed 290.1 / 66.4 / 10.9.
+- `gemma4-q4-k-m-gate-positions.csv`: the clean run per position: llama.cpp
+  CPU's top-1 and its lead in nats, ocelotl's top-1, and the KL divergence.
+- `gemma4-q4-k-m-gate-layer20-x1.10.json`: the same run with layer 20's
+  attention output scaled by 1.10 in a local build that is not committed.
+  Mean KLD 0.016862, p99 0.150831, max 2.267644, top-1 94.178%; confident
+  disagreements 238 / 34 / 4. Inside the CUDA floor on every measure.
+
 ## Gemma4 CPU path on threads: chunk 1, bit-identical (gate result)
 
 **Date:** 2026-12-17. **Branch:** `gemma4/cpu-threads`. **Verdict:** pass.
