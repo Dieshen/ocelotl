@@ -57,7 +57,12 @@ impl SpmBpe {
                 .position(|t| *t == format!("<0x{byte:02X}>"))
                 .map(|i| i as u32);
         }
-        let mut specials = specials;
+        // An empty special token would match everywhere and never advance:
+        // a GGUF that carries one gets it ignored, not an endless loop.
+        let mut specials: Vec<(String, u32)> = specials
+            .into_iter()
+            .filter(|(text, _)| !text.is_empty())
+            .collect();
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
         Self {
             token_to_id,
@@ -309,6 +314,13 @@ mod tests {
     #[test]
     fn special_tokens_split_the_text_before_escaping() {
         assert_eq!(tiny().encode("<|t> ab<bos>c"), vec![12, 10, 0, 13]);
+    }
+
+    #[test]
+    fn an_empty_special_token_is_ignored_not_looped_on() {
+        let t = tokens(&["", "a", "b"]);
+        let spm = SpmBpe::new(&t, &[], vec![(String::new(), 0)], vec![true, false, false]);
+        assert_eq!(spm.encode("ab"), vec![1, 2]);
     }
 
     #[test]

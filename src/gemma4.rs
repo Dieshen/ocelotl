@@ -1917,11 +1917,28 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             serde_json::from_str(&fs::read_to_string(root.join("greedy_cpu_q4_k_m.json")).unwrap())
                 .unwrap();
         let (_, model) = load_text_projected_gemma4_model_with_native_attention(&model_path);
-        let mut sequence: Vec<TokenId> = fixture.prompts[0]
-            .prompt_tokens
-            .iter()
-            .map(|&t| TokenId(t))
-            .collect();
+        // llama.cpp's prompt ids by default; OCELOTL_GEMMA4_GREEDY_PROMPT_IDS=
+        // ocelotl tokenizes the prompt with ocelotl's own tokenizer, end to end.
+        let mut sequence: Vec<TokenId> =
+            match std::env::var("OCELOTL_GEMMA4_GREEDY_PROMPT_IDS").as_deref() {
+                Ok("ocelotl") => {
+                    let prompts: serde_json::Value = serde_json::from_str(
+                        &fs::read_to_string(root.join("greedy_prompts.json")).unwrap(),
+                    )
+                    .unwrap();
+                    let ids = load_gemma4_gguf_tokenizer(&model_path)
+                        .expect("tokenizer must build")
+                        .encode_with_configured_bos(prompts["prompts"][0].as_str().unwrap())
+                        .expect("prompt must encode");
+                    eprintln!("prompt 0 ids from ocelotl's tokenizer: {ids:?}");
+                    ids
+                }
+                _ => fixture.prompts[0]
+                    .prompt_tokens
+                    .iter()
+                    .map(|&t| TokenId(t))
+                    .collect(),
+            };
         let mut generated = Vec::new();
         for _ in 0..2 {
             let logits = model.prefill(&sequence).expect("prefill must run");
