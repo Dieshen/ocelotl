@@ -260,6 +260,23 @@ impl CpuKernelBackend {
         scale: f32,
         out: &mut [f32],
     ) -> Result<()> {
+        if let Some(pool) = &self.pool {
+            if seq_len >= PARALLEL_SDPA_MIN_SEQ {
+                return attention::scaled_dot_product_attention_with_scale_parallel(
+                    pool,
+                    self.mode,
+                    q,
+                    k,
+                    v,
+                    seq_len,
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    scale,
+                    out,
+                );
+            }
+        }
         match self.mode {
             CpuKernelMode::Scalar => attention::scaled_dot_product_attention_with_scale(
                 q,
@@ -343,6 +360,24 @@ impl CpuKernelBackend {
         scale: f32,
         out: &mut [f32],
     ) -> Result<()> {
+        if let Some(pool) = &self.pool {
+            if seq_len >= PARALLEL_SDPA_MIN_SEQ {
+                return attention::scaled_dot_product_attention_windowed_with_scale_parallel(
+                    pool,
+                    self.mode,
+                    q,
+                    k,
+                    v,
+                    seq_len,
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    sliding_window,
+                    scale,
+                    out,
+                );
+            }
+        }
         match self.mode {
             CpuKernelMode::Scalar => attention::scaled_dot_product_attention_windowed_with_scale(
                 q,
@@ -396,6 +431,16 @@ impl KernelBackend for CpuKernelBackend {
         out: &mut [f32],
     ) -> Result<()> {
         linear_q8_0_backend(self.pool.as_deref(), self.mode, x, rows, matrix, bias, out)
+    }
+
+    fn linear_q8_k_k_quant(
+        &self,
+        x: &[f32],
+        rows: usize,
+        matrix: GgmlKQuantMatrixRef<'_>,
+        out: &mut [f32],
+    ) -> Result<()> {
+        linear_q8_k_k_quant_backend(self.pool.as_deref(), x, rows, matrix, out)
     }
 
     fn matmul(

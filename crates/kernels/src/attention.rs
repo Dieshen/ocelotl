@@ -904,6 +904,162 @@ pub(crate) fn scaled_dot_product_attention_parallel(
     Ok(())
 }
 
+/// Split the query-row axis of an attention call across the pool. Each task
+/// runs `compute(i_start, i_end, scores, out_chunk)` on its own rows with its
+/// own score scratch; KV is read-only. A query row is never split, so every
+/// output value is accumulated in the serial order and the result is
+/// bit-identical to the serial kernel. Chunks are small (about eight per
+/// thread) because causal rows get longer down the sequence, and work
+/// stealing evens that out.
+fn attention_rows_parallel<F>(
+    pool: &rayon::ThreadPool,
+    seq_len: usize,
+    row_len: usize,
+    scores_len: usize,
+    out: &mut [f32],
+    compute: F,
+) where
+    F: Fn(usize, usize, &mut [f32], &mut [f32]) + Sync,
+{
+    use rayon::prelude::*;
+
+    if seq_len == 0 || row_len == 0 {
+        return;
+    }
+    let threads = pool.current_num_threads().max(1);
+    let rows_per_chunk = seq_len.div_ceil(threads * 8).max(1);
+    pool.install(|| {
+        out.par_chunks_mut(rows_per_chunk * row_len)
+            .enumerate()
+            .for_each(|(idx, out_chunk)| {
+                let i_start = idx * rows_per_chunk;
+                let i_end = i_start + out_chunk.len() / row_len;
+                let mut scores = vec![0.0_f32; scores_len];
+                compute(i_start, i_end, &mut scores, out_chunk);
+            });
+    });
+}
+
+/// `scaled_dot_product_attention_with_scale` on the pool, query rows split.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scaled_dot_product_attention_with_scale_parallel(
+    pool: &rayon::ThreadPool,
+    mode: crate::CpuKernelMode,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    seq_len: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    out: &mut [f32],
+) -> Result<()> {
+    let group_size = validate_scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        out,
+    )?;
+    validate_attention_scale("scaled_dot_product_attention_with_scale", scale)?;
+    let compute = match mode {
+        crate::CpuKernelMode::Scalar => scaled_dot_product_attention_compute,
+        crate::CpuKernelMode::Optimized | crate::CpuKernelMode::Avx2 => {
+            scaled_dot_product_attention_optimized_compute
+        }
+    };
+    attention_rows_parallel(
+        pool,
+        seq_len,
+        num_q_heads * head_dim,
+        seq_len,
+        out,
+        |i_start, i_end, scores, out_chunk| {
+            compute(
+                q,
+                k,
+                v,
+                i_start,
+                i_end,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                group_size,
+                scale,
+                scores,
+                out_chunk,
+            )
+        },
+    );
+    Ok(())
+}
+
+/// `scaled_dot_product_attention_windowed_with_scale` on the pool, query rows
+/// split.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scaled_dot_product_attention_windowed_with_scale_parallel(
+    pool: &rayon::ThreadPool,
+    mode: crate::CpuKernelMode,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    seq_len: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    sliding_window: usize,
+    scale: f32,
+    out: &mut [f32],
+) -> Result<()> {
+    let group_size = validate_scaled_dot_product_attention_windowed(
+        q,
+        k,
+        v,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        sliding_window,
+        out,
+    )?;
+    validate_attention_scale("scaled_dot_product_attention_windowed_with_scale", scale)?;
+    let compute = match mode {
+        crate::CpuKernelMode::Scalar => scaled_dot_product_attention_windowed_compute,
+        crate::CpuKernelMode::Optimized | crate::CpuKernelMode::Avx2 => {
+            scaled_dot_product_attention_windowed_optimized_compute
+        }
+    };
+    attention_rows_parallel(
+        pool,
+        seq_len,
+        num_q_heads * head_dim,
+        sliding_window.min(seq_len),
+        out,
+        |i_start, i_end, scores, out_chunk| {
+            compute(
+                q,
+                k,
+                v,
+                i_start,
+                i_end,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                group_size,
+                sliding_window,
+                scale,
+                scores,
+                out_chunk,
+            )
+        },
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_scaled_dot_product_attention(
     q: &[f32],
@@ -1043,6 +1199,106 @@ fn validate_attention_scale(kernel: &str, scale: f32) -> Result<()> {
 mod tests {
     use super::*;
     use ocelotl_core::{KernelError, OcelotlError};
+
+    fn lcg_values(len: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn threaded_scaled_attention_matches_serial_bit_for_bit() {
+        use crate::{CpuKernelBackend, CpuKernelMode, KernelBackend};
+        // Gemma4-like grouping (8 query heads on 2 KV heads); 97 query rows so
+        // the row split is uneven; window 40 so some rows see a partial window.
+        let (seq, q_heads, kv_heads, head_dim, window, scale) = (97, 8, 2, 64, 40, 1.0_f32);
+        let q = lcg_values(seq * q_heads * head_dim, 31);
+        let k = lcg_values(seq * kv_heads * head_dim, 32);
+        let v = lcg_values(seq * kv_heads * head_dim, 33);
+        let len = seq * q_heads * head_dim;
+        for mode in [CpuKernelMode::Scalar, CpuKernelMode::Optimized] {
+            let serial = CpuKernelBackend::with_mode_checked(mode).expect("serial");
+            let mut want_full = vec![0.0_f32; len];
+            serial
+                .scaled_dot_product_attention_with_scale(
+                    &q,
+                    &k,
+                    &v,
+                    seq,
+                    q_heads,
+                    kv_heads,
+                    head_dim,
+                    scale,
+                    &mut want_full,
+                )
+                .expect("serial full");
+            let mut want_window = vec![0.0_f32; len];
+            serial
+                .scaled_dot_product_attention_windowed_with_scale(
+                    &q,
+                    &k,
+                    &v,
+                    seq,
+                    q_heads,
+                    kv_heads,
+                    head_dim,
+                    window,
+                    scale,
+                    &mut want_window,
+                )
+                .expect("serial windowed");
+            for threads in [2, 7, 16] {
+                let backend =
+                    CpuKernelBackend::with_mode_and_threads(mode, threads).expect("threaded");
+                let pool = backend.cpu_thread_pool().expect("pool");
+                let mut runs: Vec<(&str, Vec<f32>, &Vec<f32>)> = Vec::new();
+                let mut out = vec![f32::NAN; len];
+                backend
+                    .scaled_dot_product_attention_with_scale(
+                        &q, &k, &v, seq, q_heads, kv_heads, head_dim, scale, &mut out,
+                    )
+                    .expect("backend full");
+                runs.push(("backend full", out, &want_full));
+                let mut out = vec![f32::NAN; len];
+                backend
+                    .scaled_dot_product_attention_windowed_with_scale(
+                        &q, &k, &v, seq, q_heads, kv_heads, head_dim, window, scale, &mut out,
+                    )
+                    .expect("backend windowed");
+                runs.push(("backend windowed", out, &want_window));
+                let mut out = vec![f32::NAN; len];
+                scaled_dot_product_attention_with_scale_parallel(
+                    pool, mode, &q, &k, &v, seq, q_heads, kv_heads, head_dim, scale, &mut out,
+                )
+                .expect("pool full");
+                runs.push(("pool full", out, &want_full));
+                let mut out = vec![f32::NAN; len];
+                scaled_dot_product_attention_windowed_with_scale_parallel(
+                    pool, mode, &q, &k, &v, seq, q_heads, kv_heads, head_dim, window, scale,
+                    &mut out,
+                )
+                .expect("pool windowed");
+                runs.push(("pool windowed", out, &want_window));
+                for (label, got, want) in runs {
+                    let differing = got
+                        .iter()
+                        .zip(want.iter())
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    assert_eq!(
+                        differing, 0,
+                        "{mode:?} {label} on {threads} threads: {differing} values differ"
+                    );
+                }
+            }
+        }
+    }
 
     // --- Test 1: single-head causal attention, hand-checked ---
     //

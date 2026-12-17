@@ -5572,6 +5572,48 @@ mod tests {
     }
 
     #[test]
+    fn threaded_cpu_backend_gives_bit_identical_prefill_logits() {
+        // 48 tokens: past the 32-row threshold for threaded attention and the
+        // MAC threshold for threaded K-quant linears, so both parallel paths
+        // run. Logits for every position must match the serial backend bit
+        // for bit: the threads split outputs, never a single reduction.
+        let mut cfg = row_valid_tiny_real_shaped_gguf_config();
+        cfg.multimodal = false;
+        cfg.context_length = 64;
+        let path = tmp_path("threaded_prefill");
+        write_tiny_gemma4_gguf_payloads(&path, &cfg, [14, 0, 14, 0], true);
+        let serial = load_gemma4_text_model_from_gguf(&path, cfg.clone(), default_kernel_backend())
+            .expect("serial model must load");
+        let threaded_backend: Arc<dyn KernelBackend> = Arc::new(
+            ocelotl_kernels::CpuKernelBackend::with_mode_and_threads(
+                ocelotl_kernels::CpuKernelMode::Scalar,
+                8,
+            )
+            .expect("threaded backend"),
+        );
+        let threaded = load_gemma4_text_model_from_gguf(&path, cfg.clone(), threaded_backend)
+            .expect("threaded model must load");
+        let _ = std::fs::remove_file(path);
+
+        let tokens: Vec<TokenId> = (0..48)
+            .map(|i| TokenId(((i * 7 + 3) % cfg.tokenizer_token_count) as u32))
+            .collect();
+        let want = serial
+            .prefill_logits_from(&tokens, 0)
+            .expect("serial prefill");
+        let got = threaded
+            .prefill_logits_from(&tokens, 0)
+            .expect("threaded prefill");
+        assert_eq!(want.len(), got.len());
+        let differing = want
+            .iter()
+            .zip(&got)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(differing, 0, "{differing} of {} logits differ", want.len());
+    }
+
+    #[test]
     fn gguf_text_model_holds_no_dense_copy_of_a_native_projection() {
         // Q and V stored Q6_K, K and O stored F32, every other projection and
         // both embedding tables Q4_K (the writer's default). Native
