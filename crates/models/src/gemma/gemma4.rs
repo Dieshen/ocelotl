@@ -9,8 +9,8 @@ use ocelotl_core::{
     InvalidModelError, InvalidRequestError, OcelotlError, Result, TokenId, UnsupportedError,
 };
 use ocelotl_kernels::{
-    GgmlKQuantKind, GgmlKQuantMatrixRef, KernelBackend, Q8_0_BLOCK_BYTES, Q8_0MatrixRef, QK8_0,
-    default_kernel_backend,
+    GgmlKQuantKind, GgmlKQuantMatrixRef, KernelBackend, Q8_0_BLOCK_BYTES, Q8_0Activations,
+    Q8_0MatrixRef, QK8_0, default_kernel_backend,
 };
 use ocelotl_loader::{
     GgmlTensorType, GgufManifest, GgufMetadataType, GgufMetadataValue, GgufQuantizedRows,
@@ -1022,6 +1022,7 @@ impl Gemma4NativeProjection {
                     output_features: self.output_features,
                     data: &self.data,
                 },
+                Q8_0Activations::QuantizedQ8_0,
                 None,
                 out,
             ),
@@ -5688,11 +5689,12 @@ mod tests {
     }
 
     #[test]
-    fn q8_0_gguf_runs_natively_and_matches_the_dequantized_model() {
+    fn q8_0_gguf_projections_are_ggml_q8_0_products_of_the_stored_weights() {
         // Every projection and both embedding tables Q8_0, file type 7 (the
         // unsloth Q8_0 upload's layout). The lean model must hold no dense
-        // copy of a Q8_0 projection and give the dense model's logits up to
-        // float summation order.
+        // copy of a Q8_0 projection, and every native projection must be the
+        // ggml quantized-activation product (bit for bit) of the right
+        // weights (within the error activation quantization can introduce).
         let mut cfg = row_valid_tiny_real_shaped_gguf_config();
         cfg.multimodal = false;
         cfg.quantization = Gemma4Quantization::Q8_0;
@@ -5700,15 +5702,6 @@ mod tests {
         write_tiny_gemma4_gguf_typed(&path, &cfg, [8, 8, 8, 8], 8, 7, true);
         let lean = load_gemma4_text_model_from_gguf(&path, cfg.clone(), default_kernel_backend())
             .expect("Q8_0 GGUF text model must load");
-        let (_, all_tensors) =
-            load_gemma4_dequantized_tensors_from_gguf(&path).expect("full dequantized load");
-        let dense = Gemma4TextModel::with_kernel_backend(
-            cfg.clone(),
-            Gemma4TextWeights::from_loaded_tensors(&cfg, all_tensors)
-                .expect("dense weights must build"),
-            default_kernel_backend(),
-        )
-        .expect("dense model must build");
         let _ = std::fs::remove_file(path);
 
         for (layer, l) in lean.weights.layers.iter().enumerate() {
@@ -5721,23 +5714,88 @@ mod tests {
         }
         assert!(lean.weights.lm_head_w.is_empty(), "lm_head runs natively");
 
+        let native = &lean.native_text;
+        let mut checked = 0;
+        for (name, projection) in native
+            .attention
+            .attn_q
+            .iter()
+            .chain(&native.attention.attn_o)
+            .chain(&native.ffn_down)
+            .map(|p| ("layer projection", p))
+            .chain(std::iter::once(("lm_head", &native.lm_head)))
+        {
+            let p = projection.as_ref().expect("Q8_0 projection is native");
+            assert_eq!(p.kind, Gemma4NativeProjectionKind::Q8_0, "{name}");
+            let rows = 3;
+            let x: Vec<f32> = (0..rows * p.input_features)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013)
+                .collect();
+            let mut got = vec![f32::NAN; rows * p.output_features];
+            p.project(lean.kernels.as_ref(), &x, rows, &mut got)
+                .expect("native project");
+
+            let matrix = Q8_0MatrixRef {
+                input_features: p.input_features,
+                output_features: p.output_features,
+                data: &p.data,
+            };
+            let mut ggml = vec![f32::NAN; got.len()];
+            ocelotl_kernels::linear_q8_0(
+                &x,
+                rows,
+                matrix,
+                Q8_0Activations::QuantizedQ8_0,
+                None,
+                &mut ggml,
+            )
+            .expect("reference");
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            assert_eq!(
+                bits(&got),
+                bits(&ggml),
+                "{name}: not the ggml Q8_0 x Q8_0 product"
+            );
+
+            // Against the exact product with the dequantized weights. One
+            // activation becomes d * q with d = amax/127 rounded to f16 and q
+            // rounded from x * 127/amax, so it moves by at most
+            // d * (1/2 + 127 * 2^-11); f32 summation adds a little more.
+            let w = ocelotl_kernels::q8_0::dequantize(matrix);
+            for r in 0..rows {
+                let xr = &x[r * p.input_features..(r + 1) * p.input_features];
+                for o in 0..p.output_features {
+                    let wo = &w[o * p.input_features..(o + 1) * p.input_features];
+                    let (mut exact, mut bound, mut magnitude) = (0.0_f64, 0.0_f64, 0.0_f64);
+                    for (xb, wb) in xr.chunks_exact(QK8_0).zip(wo.chunks_exact(QK8_0)) {
+                        let amax = xb.iter().fold(0.0_f32, |m, v| m.max(v.abs())) as f64;
+                        let step = amax / 127.0 * (0.5 + 127.0 / 2048.0);
+                        for (a, b) in xb.iter().zip(wb) {
+                            exact += f64::from(*a) * f64::from(*b);
+                            bound += step * f64::from(b.abs());
+                            magnitude += f64::from((a * b).abs());
+                        }
+                    }
+                    let err = (f64::from(got[r * p.output_features + o]) - exact).abs();
+                    assert!(
+                        err <= bound + 1.0e-5 * magnitude,
+                        "{name} row {r} out {o}: {err} from the dequantized product, bound {bound}"
+                    );
+                }
+            }
+            checked += 1;
+        }
+        assert_eq!(
+            checked,
+            3 * cfg.block_count + 1,
+            "every checked projection ran"
+        );
+
         let tokens: Vec<TokenId> = (0..12)
             .map(|i| TokenId(((i * 5 + 1) % cfg.tokenizer_token_count) as u32))
             .collect();
-        let want = dense
-            .prefill_logits_from(&tokens, 0)
-            .expect("dense prefill");
-        let got = lean.prefill_logits_from(&tokens, 0).expect("lean prefill");
-        let scale = want.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
-        let worst = want
-            .iter()
-            .zip(&got)
-            .fold(0.0_f32, |m, (a, b)| m.max((a - b).abs()));
-        assert!(scale > 0.0, "test is blind: all logits zero");
-        assert!(
-            worst <= 1.0e-4 * scale,
-            "native Q8_0 logits differ from dense by {worst} (scale {scale})"
-        );
+        let logits = lean.prefill_logits_from(&tokens, 0).expect("lean prefill");
+        assert!(logits.iter().all(|v| v.is_finite()), "lean logits finite");
     }
 
     #[test]

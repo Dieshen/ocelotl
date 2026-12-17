@@ -134,6 +134,86 @@ pub(crate) fn linear_q8_0_compute(
     }
 }
 
+/// How activations meet Q8_0 weights. Chosen by each caller; there is no
+/// default and no global setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Q8_0Activations {
+    /// f32 activations against widened int8 weights, summed in f32 per block
+    /// (the path Parakeet is validated on).
+    F32,
+    /// Activations quantized to Q8_0 and integer dot products, as llama.cpp's
+    /// x86 CPU backend computes Q8_0 matrix products: ggml's
+    /// `quantize_row_q8_0` and `ggml_vec_dot_q8_0_q8_0` (AVX2 order), pinned
+    /// bit for bit to the b11606 release.
+    QuantizedQ8_0,
+}
+
+/// One row of activations as ggml `block_q8_0` bytes: per 32 values, the f16
+/// scale `d = amax / 127` then 32 int8 quants of `x * 127 / amax` rounded half
+/// to even (x86 `_mm256_round_ps(_MM_ROUND_NEAREST)`), saturated to int8.
+pub fn quantize_activations_q8_0(x: &[f32]) -> Vec<u8> {
+    debug_assert_eq!(x.len() % QK8_0, 0);
+    let mut out = Vec::with_capacity(x.len() / QK8_0 * Q8_0_BLOCK_BYTES);
+    for block in x.chunks_exact(QK8_0) {
+        let amax = block.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        out.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+        let id = if amax != 0.0 { 127.0 / amax } else { 0.0 };
+        out.extend(
+            block
+                .iter()
+                .map(|v| ((v * id).round_ties_even().clamp(-128.0, 127.0) as i8) as u8),
+        );
+    }
+    out
+}
+
+/// ggml `ggml_vec_dot_q8_0_q8_0` in its x86 AVX2 order: per block, eight
+/// lanes each sum four int8 products exactly; each lane accumulates
+/// `fma(d_weight * d_activation, lane_sum, acc)` across blocks; the eight
+/// lanes are then summed in `hsum_float_8` order.
+fn vec_dot_q8_0_q8_0(weights: &[u8], activations: &[u8]) -> f32 {
+    let mut acc = [0.0_f32; 8];
+    for (w, a) in weights
+        .chunks_exact(Q8_0_BLOCK_BYTES)
+        .zip(activations.chunks_exact(Q8_0_BLOCK_BYTES))
+    {
+        let d = block_scale(w) * block_scale(a);
+        for (lane, acc) in acc.iter_mut().enumerate() {
+            let isum: i32 = (0..4)
+                .map(|j| {
+                    let k = 2 + lane * 4 + j;
+                    i32::from(w[k] as i8) * i32::from(a[k] as i8)
+                })
+                .sum();
+            *acc = d.mul_add(isum as f32, *acc);
+        }
+    }
+    crate::k_quant::hsum_float_8_avx(acc)
+}
+
+/// [`Q8_0Activations::QuantizedQ8_0`] compute body, no validation.
+pub(crate) fn linear_q8_0_quantized_compute(
+    x: &[f32],
+    rows: usize,
+    matrix: Q8_0MatrixRef<'_>,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    let (inp, outp, rb) = (
+        matrix.input_features,
+        matrix.output_features,
+        matrix.row_bytes(),
+    );
+    for r in 0..rows {
+        let activations = quantize_activations_q8_0(&x[r * inp..(r + 1) * inp]);
+        for o in 0..outp {
+            let dot = vec_dot_q8_0_q8_0(&matrix.data[o * rb..(o + 1) * rb], &activations);
+            out[r * outp + o] = dot + bias.map_or(0.0, |b| b[o]);
+        }
+    }
+}
+
 /// The matrix as f32 `[output_features][input_features]`: every weight is `d * q`.
 pub fn dequantize(matrix: Q8_0MatrixRef<'_>) -> Vec<f32> {
     let mut w = vec![0.0_f32; matrix.output_features * matrix.input_features];
@@ -161,11 +241,15 @@ pub fn linear_q8_0(
     x: &[f32],
     rows: usize,
     matrix: Q8_0MatrixRef<'_>,
+    activations: Q8_0Activations,
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) -> Result<()> {
     validate_linear_q8_0(x, rows, matrix, bias, out)?;
-    linear_q8_0_compute(x, rows, matrix, bias, out);
+    match activations {
+        Q8_0Activations::F32 => linear_q8_0_compute(x, rows, matrix, bias, out),
+        Q8_0Activations::QuantizedQ8_0 => linear_q8_0_quantized_compute(x, rows, matrix, bias, out),
+    }
     Ok(())
 }
 
@@ -184,6 +268,73 @@ pub(crate) mod tests {
                 ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
             })
             .collect()
+    }
+
+    /// Pinned to the official llama.cpp b11606 CPU release: its own
+    /// quantize_row_q8_0 and ggml_vec_dot_q8_0_q8_0, run from the release DLL
+    /// (`fixtures/kernels/q8_0_x_q8_0_ggml_b11606.json`). Bit for bit, with
+    /// an all-zero block and exact rounding ties in the inputs.
+    #[test]
+    fn quantized_q8_0_activations_match_ggml_bit_for_bit() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/kernels/q8_0_x_q8_0_ggml_b11606.json");
+        let fixture: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json");
+        let n_in = fixture["input_features"].as_u64().unwrap() as usize;
+        let n_out = fixture["output_features"].as_u64().unwrap() as usize;
+        let rows = fixture["activation_rows"].as_u64().unwrap() as usize;
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let weights = hex(fixture["weights_hex"].as_str().unwrap());
+        let x: Vec<f32> = fixture["activations_f32_bits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| f32::from_bits(b.as_u64().unwrap() as u32))
+            .collect();
+        assert_eq!(x.len(), rows * n_in);
+
+        for (row, want) in fixture["expected_quantized_activations_hex"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let got = quantize_activations_q8_0(&x[row * n_in..(row + 1) * n_in]);
+            assert_eq!(
+                got,
+                hex(want.as_str().unwrap()),
+                "row {row}: quantized activation blocks differ from ggml's"
+            );
+        }
+
+        let matrix = Q8_0MatrixRef {
+            input_features: n_in,
+            output_features: n_out,
+            data: &weights,
+        };
+        let mut out = vec![f32::NAN; rows * n_out];
+        linear_q8_0(
+            &x,
+            rows,
+            matrix,
+            Q8_0Activations::QuantizedQ8_0,
+            None,
+            &mut out,
+        )
+        .expect("quantized Q8_0 linear");
+        let want: Vec<u32> = fixture["expected_outputs_f32_bits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b.as_u64().unwrap() as u32)
+            .collect();
+        let got: Vec<u32> = out.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got, want, "Q8_0 x Q8_0 outputs differ from ggml's bits");
     }
 
     /// A random Q8_0 matrix and its exact f32 dequantization (`d * q`).
@@ -224,7 +375,7 @@ pub(crate) mod tests {
             data: &data,
         };
         let mut got = vec![0.0; rows * outp];
-        linear_q8_0(&x, rows, m, Some(&bias), &mut got).expect("q8_0");
+        linear_q8_0(&x, rows, m, Q8_0Activations::F32, Some(&bias), &mut got).expect("q8_0");
         let mut want = vec![0.0; rows * outp];
         CpuKernelBackend::scalar()
             .linear_out_by_in(&x, rows, inp, &deq, outp, Some(&bias), &mut want)
@@ -246,23 +397,44 @@ pub(crate) mod tests {
             data: &data,
         };
         let mut out = vec![0.0; 2];
-        assert!(linear_q8_0(&[0.0; 64], 1, m, None, &mut out).is_ok());
+        assert!(linear_q8_0(&[0.0; 64], 1, m, Q8_0Activations::F32, None, &mut out).is_ok());
         let bad_in = Q8_0MatrixRef {
             input_features: 48,
             output_features: 2,
             data: &data,
         };
-        assert!(linear_q8_0(&[0.0; 48], 1, bad_in, None, &mut out).is_err());
+        assert!(linear_q8_0(&[0.0; 48], 1, bad_in, Q8_0Activations::F32, None, &mut out).is_err());
         let short = Q8_0MatrixRef {
             input_features: 64,
             output_features: 2,
             data: &data[..60],
         };
-        assert!(linear_q8_0(&[0.0; 64], 1, short, None, &mut out).is_err());
-        assert!(linear_q8_0(&[0.0; 64], 1, m, Some(&[0.0; 3]), &mut out).is_err());
+        assert!(linear_q8_0(&[0.0; 64], 1, short, Q8_0Activations::F32, None, &mut out).is_err());
+        assert!(
+            linear_q8_0(
+                &[0.0; 64],
+                1,
+                m,
+                Q8_0Activations::F32,
+                Some(&[0.0; 3]),
+                &mut out
+            )
+            .is_err()
+        );
     }
 
     fn run(mode: CpuKernelMode, threads: usize, rows: usize, inp: usize, outp: usize) -> Vec<f32> {
+        run_with(mode, threads, rows, inp, outp, Q8_0Activations::F32)
+    }
+
+    fn run_with(
+        mode: CpuKernelMode,
+        threads: usize,
+        rows: usize,
+        inp: usize,
+        outp: usize,
+        activations: Q8_0Activations,
+    ) -> Vec<f32> {
         let x = values(rows * inp, 21);
         let bias = values(outp, 22);
         let (data, _) = random_q8_0(outp, inp, 23);
@@ -278,7 +450,7 @@ pub(crate) mod tests {
         };
         let mut out = vec![0.0; rows * outp];
         backend
-            .linear_q8_0(&x, rows, m, Some(&bias), &mut out)
+            .linear_q8_0(&x, rows, m, activations, Some(&bias), &mut out)
             .expect("q8_0");
         out
     }
@@ -323,7 +495,7 @@ pub(crate) mod tests {
         for mode in modes {
             let k = CpuKernelBackend::with_mode_checked(mode).expect("backend");
             let mut got = vec![0.0; rows * outp];
-            k.linear_q8_0(&x, rows, m, Some(&bias), &mut got)
+            k.linear_q8_0(&x, rows, m, Q8_0Activations::F32, Some(&bias), &mut got)
                 .expect("q8_0");
             let mut want = vec![0.0; rows * outp];
             k.linear_out_by_in(&x, rows, inp, &deq, outp, Some(&bias), &mut want)
@@ -352,6 +524,51 @@ pub(crate) mod tests {
                     run(mode, 1, rows, inp, outp),
                     run(mode, 4, rows, inp, outp),
                     "{mode:?} {rows}x{inp}->{outp} via {split:?} drifted from serial"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn threaded_quantized_q8_0_is_bit_identical_to_the_scalar_reference() {
+        for (rows, inp, outp, split) in [
+            (1, 640, 8198, LinearSplit::Columns),
+            (8, 1024, 1031, LinearSplit::Columns),
+            (600, 1024, 64, LinearSplit::Rows),
+        ] {
+            assert_eq!(linear_split(rows, inp, outp), split, "{rows}x{inp}->{outp}");
+            let x = values(rows * inp, 21);
+            let bias = values(outp, 22);
+            let (data, _) = random_q8_0(outp, inp, 23);
+            let m = Q8_0MatrixRef {
+                input_features: inp,
+                output_features: outp,
+                data: &data,
+            };
+            let mut reference = vec![0.0; rows * outp];
+            linear_q8_0(
+                &x,
+                rows,
+                m,
+                Q8_0Activations::QuantizedQ8_0,
+                Some(&bias),
+                &mut reference,
+            )
+            .expect("reference");
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            for threads in [1, 4] {
+                let got = run_with(
+                    CpuKernelMode::Scalar,
+                    threads,
+                    rows,
+                    inp,
+                    outp,
+                    Q8_0Activations::QuantizedQ8_0,
+                );
+                assert_eq!(
+                    bits(&got),
+                    bits(&reference),
+                    "{threads} threads, {rows}x{inp}->{outp} via {split:?}: quantized Q8_0 drifted"
                 );
             }
         }

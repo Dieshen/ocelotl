@@ -385,7 +385,8 @@ fn vec_dot_q5_k_q8_k(raw_q5_k_row: &[u8], q8_blocks: &[Q8KBlock]) -> f32 {
     hsum_float_8_avx(accumulator) + min_sum
 }
 
-fn hsum_float_8_avx(values: [f32; 8]) -> f32 {
+/// ggml's `hsum_float_8`: lanes 0-3 plus 4-7, then (0+2)+(1+3).
+pub(crate) fn hsum_float_8_avx(values: [f32; 8]) -> f32 {
     let pair0 = values[4] + values[0];
     let pair1 = values[5] + values[1];
     let pair2 = values[6] + values[2];

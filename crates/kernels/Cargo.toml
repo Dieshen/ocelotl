@@ -31,6 +31,8 @@ rayon = "1.10"
 
 [dev-dependencies]
 criterion.workspace = true
+# Test-only: read the ggml-generated Q8_0 pin fixture under `fixtures/kernels/`.
+serde_json.workspace = true
 
 [[bench]]
 name = "kernel_primitives"

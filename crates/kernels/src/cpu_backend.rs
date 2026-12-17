@@ -427,10 +427,18 @@ impl KernelBackend for CpuKernelBackend {
         x: &[f32],
         rows: usize,
         matrix: Q8_0MatrixRef<'_>,
+        activations: Q8_0Activations,
         bias: Option<&[f32]>,
         out: &mut [f32],
     ) -> Result<()> {
-        linear_q8_0_backend(self.pool.as_deref(), self.mode, x, rows, matrix, bias, out)
+        match activations {
+            Q8_0Activations::F32 => {
+                linear_q8_0_backend(self.pool.as_deref(), self.mode, x, rows, matrix, bias, out)
+            }
+            Q8_0Activations::QuantizedQ8_0 => {
+                linear_q8_0_quantized_backend(self.pool.as_deref(), x, rows, matrix, bias, out)
+            }
+        }
     }
 
     fn linear_q8_k_k_quant(

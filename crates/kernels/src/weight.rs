@@ -6,7 +6,7 @@
 
 use ocelotl_core::Result;
 
-use crate::{KernelBackend, Q8_0MatrixRef, kernel_err};
+use crate::{KernelBackend, Q8_0Activations, Q8_0MatrixRef, kernel_err};
 
 /// An `[out_features][in_features]` weight matrix, `linear_out_by_in` layout.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +55,7 @@ impl LinearWeight {
                     output_features: out_features,
                     data,
                 },
+                Q8_0Activations::F32,
                 bias,
                 out,
             ),
