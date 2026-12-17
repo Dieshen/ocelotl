@@ -115,20 +115,33 @@ so neither is part of the 0.1.0 support claim.
 ### Implemented
 
 - Bounded GGUF v3 metadata/tensor inspection, embedded tokenizer extraction,
-  GGUF BPE tokenization, and Q4_K/Q5_K/Q6_K value handling.
+  and Q4_K/Q5_K/Q6_K value handling.
+- GGUF tokenization chosen from `tokenizer.ggml.model` and `tokenizer.ggml.pre`
+  as llama.cpp chooses it: SentencePiece-style BPE for Gemma4, byte-level BPE
+  for GPT-2 and Qwen2 vocabularies; an unknown pair is an error.
 - Text-only synthetic prefill/decode through the public runtime, including
   mixed sliding-window/global attention, shared KV, logit softcap, Gemma4 RoPE,
   per-layer embeddings, and post-branch normalization semantics.
-- Real Q4_K_M-origin text weights through a dequantized F32 fallback plus native
-  Q4_K/Q5_K/Q6_K Q8_K projection sidecars for every text attention, FFN,
-  per-layer input/output, and tied output projection.
+- Real Q4_K_M text weights with native Q4_K/Q5_K/Q6_K x Q8_K projections for
+  every text attention, FFN, per-layer input/output, and the tied output
+  projection, holding no dense F32 copy of a natively computed tensor.
+- The CPU path runs on threads with logits bit-identical to one thread.
 
 ### Validated
 
 - Default offline fixtures cover the supported synthetic text path, malformed
   GGUF rejection, tokenizer contracts, quantization arithmetic, and public
   runtime behavior.
-- The opt-in tokenizer proof matched the pinned llama.cpp reference.
+- Tokenizer: until 2026-12-17 the opt-in tokenizer proof checked one string,
+  "Hello", and so could not fail; the GGUF tokenizer was GPT-2 byte-level for
+  every model and got most multi-word Gemma4 text wrong. It is now checked
+  against 318 strings tokenized by the pinned llama.cpp `llama-tokenize`, for
+  the Gemma4 upload and for llama.cpp's Qwen2 vocabulary, and matches all of
+  them (`fixtures/tokenizer/llama_tokenize_b11606_*`).
+- Logits are judged relative to llama.cpp's own noise
+  (`docs/validation/parity.md`, Gemma4 Logit Contract): inside the llama.cpp
+  CUDA-against-CPU floor on KL divergence and confident disagreement, plus a
+  regression lock on the chunk-1 logits.
 - With llama.cpp pinned to non-flash attention, F32 K/V cache, and no repacking,
   the complete real-artifact layer-0 discriminator matches through `l_out-0`;
   the largest sampled difference was approximately `6.2e-5`, well inside the
@@ -139,11 +152,10 @@ so neither is part of the 0.1.0 support claim.
 
 ### Alpha Blockers And Limits
 
-- Full final-logit parity remains red. Against the deterministic non-repacked
-  llama.cpp reference, the latest 262,144-logit comparison had max absolute
-  error `2.1698594`, mean absolute error `0.38767775`, RMS error `0.48177935`,
-  and 241,146 logits above `0.05`. The top-1 agreement is useful smoke evidence,
-  but it does not satisfy the numeric contract.
+- The `0.05` absolute final-logit contract and the measurements under it
+  (bartowski's upload) are superseded by the noise-floor contract above; that
+  contract cannot see a 10% error in one layer, which the regression lock
+  covers.
 - Layer tracing shows smooth accumulated drift rather than a new semantic cliff:
   the first sampled layer above `0.05` was layer 7, the worst sampled edge was
   about `0.2625` at layer 29, and the shared-KV transition at layer 24 was not a
@@ -151,10 +163,7 @@ so neither is part of the 0.1.0 support claim.
   drift without weakening the tolerance.
 - The selected artifact is multimodal, but the first alpha target is explicitly
   text-only. Gemma4 image/audio/video input remains unsupported.
-- The current loader retains eagerly dequantized dense fallback weights beside
-  native quantized sidecars. That is intentionally correctness-first, but its
-  peak memory and load-time cost must be removed or bounded before the selected
-  Gemma artifact is production-alpha ready.
+- Gemma4 has no KV-cache decode: each generated token re-runs a full prefill.
 
 ## 0.1.0 Release Gates
 

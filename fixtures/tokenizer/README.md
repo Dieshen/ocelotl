@@ -157,3 +157,37 @@ run the ignored proof against the selected artifact and update
 regression pin with a checked llama.cpp harness. A local llama.cpp tokenizer
 binary was not available when it was captured, so the external reference proof
 must still be run before claiming full tokenizer parity with llama.cpp.
+
+## `llama_tokenize_b11606_gemma4_unsloth_q4_k_m.json` and `llama_tokenize_b11606_qwen2_ggml_vocab.json`
+
+The GGUF tokenizer contract: 318 strings, each tokenized by the pinned
+llama.cpp `b11606` `llama-tokenize` from the official CPU release asset (zip
+SHA-256 verified before it ran), one process per string, with the input read
+byte for byte from a UTF-8 file (`-f <file> --ids --no-escape`). One fixture is
+the Gemma4 upload (`gemma-4-E4B-it-Q4_K_M.gguf`, pinned in
+`fixtures/gemma4/llama_cpp_reference.json`); the other is llama.cpp's own
+`models/ggml-vocab-qwen2.gguf` at the pinned commit, a vocabulary-only Qwen2
+byte-level BPE. Neither GGUF is committed.
+
+Each fixture records the flags it was made with: special tokens parsed in the
+text, no escape processing, and BOS as the model asks (llama.cpp forces it on
+for Gemma4; the Qwen2 vocabulary adds none). The opt-in tests in
+`src/tokenizer_fixtures.rs` encode with the same behavior, so a fixture cannot
+pass for the wrong reason.
+
+Categories: multi-word text, whitespace shapes (leading, trailing, repeated
+spaces, tabs, newlines, CRLF, non-breaking spaces), punctuation, numbers and
+digit runs, Unicode (accents, combining marks, CJK, other scripts, emoji, ZWJ
+sequences, flags), chat-template special tokens, the empty string, the eight
+greedy prompts, combinations of those, `scheme-differs` (strings where
+SentencePiece-style and byte-level BPE disagree, in both fixtures so the
+dispatch itself is tested), and `merge-order` (runs of one repeated character,
+where the BPE tie-break between equal-rank pairs decides the result; added
+because none of the first 278 strings could tell it apart).
+
+### Regeneration
+
+Regenerate only when the pin changes. The generator verifies the release zip
+and model hashes, extracts the zip into a new folder, and requires the Qwen2
+vocabulary file to be unmodified at the pinned commit. Any regeneration must
+show that cases kept from the previous fixture are unchanged.
