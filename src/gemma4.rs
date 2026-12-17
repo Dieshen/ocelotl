@@ -54,6 +54,9 @@ fn tokenizer_error(message: impl Into<String>) -> OcelotlError {
 }
 
 #[cfg(test)]
+mod kld;
+
+#[cfg(test)]
 mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -68,8 +71,7 @@ mod tests {
         Gemma4Config, Gemma4NativeProjectionKind, Gemma4TextModel, Gemma4TextWeights,
         load_gemma4_dequantized_tensors_from_gguf,
         load_gemma4_native_attention_projections_from_gguf,
-        load_gemma4_native_attn_q_projections_from_gguf,
-        load_gemma4_native_text_projections_from_gguf,
+        load_gemma4_native_attn_q_projections_from_gguf, load_gemma4_text_model_from_gguf,
     };
     use ocelotl_runtime::gemma::prefill;
     use ocelotl_tokenizer::Tokenizer;
@@ -1282,27 +1284,489 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         );
     }
 
+    fn load_q4_k_m_noise_floor() -> serde_json::Value {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join("gemma4")
+            .join("noise_floor_q4_k_m.json");
+        serde_json::from_str(&fs::read_to_string(&path).expect("noise floor fixture must read"))
+            .expect("noise floor fixture must parse")
+    }
+
+    fn fixture_f64(value: &serde_json::Value, pointer: &str) -> f64 {
+        value
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or_else(|| panic!("noise floor fixture must have number {pointer}"))
+    }
+
+    fn local_gemma4_kld_base_path() -> PathBuf {
+        std::env::var("OCELOTL_GEMMA4_KLD_BASE_PATH")
+            .map(PathBuf::from)
+            .expect("set OCELOTL_GEMMA4_KLD_BASE_PATH to the llama.cpp CPU --kl-divergence-base file; see docs/artifact-preparation.md")
+    }
+
+    #[test]
+    fn q4_k_m_noise_floor_fixture_names_its_gate_metrics() {
+        let floor = load_q4_k_m_noise_floor();
+        assert_eq!(floor["scored_tokens"], 16 * (1024 - 1 - 512));
+        for metric in ["mean_kld", "p99_kld", "max_kld", "top1_agreement_pct"] {
+            let cuda = fixture_f64(&floor, &format!("/cuda_vs_cpu/{metric}"));
+            let control = fixture_f64(&floor, &format!("/cpu_vs_cpu_control/{metric}"));
+            if metric == "top1_agreement_pct" {
+                assert!(
+                    cuda < control,
+                    "{metric}: noise pair must be worse than the control"
+                );
+            } else {
+                assert!(
+                    cuda > control,
+                    "{metric}: noise pair must be worse than the control"
+                );
+            }
+        }
+    }
+
+    /// The decoder reads llama.cpp's base file the way llama.cpp does: the
+    /// perplexity it decodes from the stored log-probs equals the
+    /// `Mean PPL(base)` llama.cpp printed for the same file.
+    #[test]
+    #[ignore = "requires OCELOTL_GEMMA4_KLD_BASE_PATH (4.3 GB, from tools/gemma4-noise-floor.ps1)"]
+    fn local_kld_base_decodes_to_llama_cpp_mean_ppl_base() {
+        let floor = load_q4_k_m_noise_floor();
+        let mut reader = kld::KldBaseReader::open(&local_gemma4_kld_base_path())
+            .expect("kld base file must open");
+        let header = reader.header().clone();
+        assert_eq!(header.n_ctx, 1024);
+        assert_eq!(header.n_chunk, 16);
+        let first = header.first_scored_position();
+        let record_len = header.record_len();
+        let mut nll_sum = 0.0_f64;
+        let mut count = 0_usize;
+        let mut chunk = 0;
+        while let Some(records) = reader.next_chunk().expect("kld chunk must read") {
+            let tokens = header.chunk_tokens(chunk);
+            for (row, record) in records.chunks_exact(record_len).enumerate() {
+                let target = tokens[first + row + 1] as usize;
+                nll_sum += kld::base_nll(record, target);
+                count += 1;
+            }
+            chunk += 1;
+        }
+        assert_eq!(count, floor["scored_tokens"].as_u64().unwrap() as usize);
+        let ppl_base = (nll_sum / count as f64).exp();
+        let expected = fixture_f64(&floor, "/base_file/mean_ppl_base");
+        assert!(
+            (ppl_base - expected).abs() < 5.0e-6 * expected,
+            "decoded Mean PPL(base) {ppl_base} != llama.cpp {expected}"
+        );
+    }
+
+    /// Ocelotl's logits on the corpus, scored against llama.cpp CPU, must be
+    /// no further from it than llama.cpp CUDA is (the noise pair).
+    #[test]
+    #[ignore = "requires Gemma4 Q4_K_M GGUF plus OCELOTL_GEMMA4_KLD_BASE_PATH; see docs/artifact-preparation.md"]
+    fn local_gemma4_q4_k_m_kld_against_llama_cpp_cpu_is_within_the_cuda_noise_floor() {
+        let floor = load_q4_k_m_noise_floor();
+        let model_path = local_gemma4_gguf_path();
+        let metadata = inspect_gguf_tokenizer(&model_path).expect("tokenizer metadata must read");
+        let bos = metadata.bos_token_id.expect("Gemma4 declares a BOS token");
+        assert_eq!(
+            metadata.add_bos_token,
+            Some(true),
+            "llama.cpp replaces each chunk's first token with BOS only when add_bos is set"
+        );
+
+        let mut reader = kld::KldBaseReader::open(&local_gemma4_kld_base_path())
+            .expect("kld base file must open");
+        let header = reader.header().clone();
+        assert_eq!(
+            header.tokens[0], bos,
+            "llama.cpp tokenized the corpus with BOS"
+        );
+        let (config, model) = load_text_projected_gemma4_model_with_native_attention(&model_path);
+        assert_eq!(config.tokenizer_token_count, header.n_vocab);
+
+        let first = header.first_scored_position();
+        let scored = header.scored_per_chunk();
+        let record_len = header.record_len();
+        let vocab = header.n_vocab;
+        let chunk_limit = std::env::var("OCELOTL_GEMMA4_KLD_CHUNKS")
+            .ok()
+            .map(|v| {
+                v.parse::<usize>()
+                    .expect("OCELOTL_GEMMA4_KLD_CHUNKS must be a count")
+            })
+            .unwrap_or(header.n_chunk);
+        let mut scores = Vec::with_capacity(header.n_chunk * scored);
+        let mut chunk = 0;
+        while chunk < chunk_limit {
+            let Some(records) = reader.next_chunk().expect("kld chunk must read") else {
+                break;
+            };
+            let started = std::time::Instant::now();
+            let chunk_tokens = header.chunk_tokens(chunk);
+            let mut tokens: Vec<TokenId> = chunk_tokens.iter().map(|&t| TokenId(t)).collect();
+            tokens[0] = TokenId(bos);
+            let logits = model
+                .prefill_logits_from(&tokens, first)
+                .expect("Gemma4 prefill over the chunk must run");
+            for (row, record) in records.chunks_exact(record_len).enumerate() {
+                let target = chunk_tokens[first + row + 1] as usize;
+                scores.push(kld::score_token(
+                    &logits[row * vocab..(row + 1) * vocab],
+                    record,
+                    target,
+                ));
+            }
+            let so_far = kld::summarize(&scores);
+            eprintln!(
+                "chunk {:2}/{}: {:.1}s  mean KLD {:.6}  max KLD {:.6}  top-1 {:.3}%  PPL {:.4}",
+                chunk + 1,
+                header.n_chunk,
+                started.elapsed().as_secs_f64(),
+                so_far.mean_kld,
+                so_far.max_kld,
+                100.0 * so_far.same_top,
+                so_far.ppl
+            );
+            chunk += 1;
+        }
+
+        let s = kld::summarize(&scores);
+        let report = serde_json::json!({
+            "chunks": chunk,
+            "scored_tokens": s.count,
+            "mean_kld": s.mean_kld,
+            "median_kld": s.median_kld,
+            "p99_kld": s.p99_kld,
+            "p999_kld": s.p999_kld,
+            "max_kld": s.max_kld,
+            "top1_agreement_pct": 100.0 * s.same_top,
+            "mean_ppl": s.ppl,
+            "mean_ppl_base": s.ppl_base,
+        });
+        eprintln!("{}", serde_json::to_string_pretty(&report).unwrap());
+        if let Ok(path) = std::env::var("OCELOTL_GEMMA4_KLD_REPORT") {
+            fs::write(&path, serde_json::to_string_pretty(&report).unwrap())
+                .expect("KLD report must write");
+        }
+
+        assert_eq!(
+            s.count,
+            floor["scored_tokens"].as_u64().unwrap() as usize,
+            "the gate is defined on the whole corpus; OCELOTL_GEMMA4_KLD_CHUNKS is for diagnosis only"
+        );
+        let mut failures = Vec::new();
+        for (metric, value) in [
+            ("mean_kld", s.mean_kld),
+            ("p99_kld", s.p99_kld),
+            ("max_kld", s.max_kld),
+        ] {
+            let cuda = fixture_f64(&floor, &format!("/cuda_vs_cpu/{metric}"));
+            if value > cuda {
+                failures.push(format!("{metric} {value:.6} > noise pair {cuda:.6}"));
+            }
+        }
+        let top1 = 100.0 * s.same_top;
+        let cuda_top1 = fixture_f64(&floor, "/cuda_vs_cpu/top1_agreement_pct");
+        if top1 < cuda_top1 {
+            failures.push(format!("top-1 {top1:.3}% < noise pair {cuda_top1:.3}%"));
+        }
+        assert!(
+            failures.is_empty(),
+            "outside the llama.cpp noise floor: {failures:?}"
+        );
+    }
+
+    /// First index where the two token streams differ; a stream that ends
+    /// early differs at its end.
+    fn first_divergence(ocelotl: &[u32], reference: &[u32]) -> Option<usize> {
+        let shared = ocelotl.len().min(reference.len());
+        (0..shared)
+            .find(|&i| ocelotl[i] != reference[i])
+            .or((ocelotl.len() != reference.len()).then_some(shared))
+    }
+
+    /// Ocelotl may diverge from llama.cpp CPU no earlier than llama.cpp CUDA
+    /// does, and not at all on a prompt where CUDA does not.
+    fn greedy_within_noise_floor(ocelotl: Option<usize>, cuda: Option<usize>) -> bool {
+        match (ocelotl, cuda) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(o), Some(c)) => o >= c,
+        }
+    }
+
+    /// How far ocelotl's own pick is ahead of the reference token at one
+    /// position: the log-probability gap (equal to the logit gap), the
+    /// reference token's 1-based rank (ties with it do not count against it)
+    /// and its log-probability.
+    #[derive(Debug)]
+    struct DisagreementDetail {
+        ocelotl_token: u32,
+        gap_nats: f32,
+        reference_rank: usize,
+        reference_logprob: f32,
+    }
+
+    fn disagreement_detail(row: &[f32], reference: u32) -> DisagreementDetail {
+        let ocelotl_token = argmax_first(row);
+        let top = row[ocelotl_token as usize];
+        let reference_logit = row[reference as usize];
+        let log_sum_exp = row.iter().map(|v| (v - top).exp()).sum::<f32>().ln() + top;
+        DisagreementDetail {
+            ocelotl_token,
+            gap_nats: top - reference_logit,
+            reference_rank: 1 + row.iter().filter(|&&v| v > reference_logit).count(),
+            reference_logprob: reference_logit - log_sum_exp,
+        }
+    }
+
+    /// Ids of the `n` largest entries, largest first; ties keep the lower id.
+    fn top_ids(row: &[f32], n: usize) -> Vec<u32> {
+        let mut ids: Vec<u32> = (0..row.len() as u32).collect();
+        ids.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
+        ids.truncate(n);
+        ids
+    }
+
+    /// Log-probability of any id under a softmax of `row`.
+    fn log_softmax_lookup(row: &[f32]) -> impl Fn(u32) -> f32 + '_ {
+        let top = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let log_sum_exp = row.iter().map(|v| (v - top).exp()).sum::<f32>().ln() + top;
+        move |id| row[id as usize] - log_sum_exp
+    }
+
+    #[test]
+    fn top_ids_and_log_softmax_lookup_agree_with_hand_values() {
+        let row = [1.0_f32, 3.0, 2.5, 0.0, 2.5];
+        assert_eq!(top_ids(&row, 3), vec![1, 2, 4]);
+        let lp = log_softmax_lookup(&row);
+        let total: f32 = (0..5).map(|i| lp(i).exp()).sum();
+        assert!((total - 1.0).abs() < 1e-6);
+        assert!((lp(1) - lp(3) - 3.0).abs() < 1e-6);
+    }
+
+    fn argmax_first(row: &[f32]) -> u32 {
+        let mut best = 0;
+        for (i, &v) in row.iter().enumerate().skip(1) {
+            if v > row[best] {
+                best = i;
+            }
+        }
+        best as u32
+    }
+
+    #[test]
+    fn greedy_divergence_and_gate_follow_the_contract() {
+        assert_eq!(first_divergence(&[1, 2, 3], &[1, 2, 3]), None);
+        assert_eq!(first_divergence(&[1, 9, 3], &[1, 2, 3]), Some(1));
+        assert_eq!(first_divergence(&[1, 2], &[1, 2, 3]), Some(2));
+        assert!(greedy_within_noise_floor(None, None));
+        assert!(greedy_within_noise_floor(None, Some(4)));
+        assert!(greedy_within_noise_floor(Some(4), Some(4)));
+        assert!(greedy_within_noise_floor(Some(9), Some(4)));
+        assert!(!greedy_within_noise_floor(Some(3), Some(4)));
+        assert!(!greedy_within_noise_floor(Some(90), None));
+        assert_eq!(argmax_first(&[0.0, 2.0, 2.0, 1.0]), 1);
+    }
+
+    #[test]
+    fn disagreement_detail_reports_gap_and_rank_of_the_reference_token() {
+        // log-softmax differences equal logit differences.
+        let row = [1.0_f32, 3.0, 2.5, 0.0, 2.5];
+        let d = disagreement_detail(&row, 2);
+        assert_eq!(d.ocelotl_token, 1);
+        assert!((d.gap_nats - 0.5).abs() < 1e-6, "gap {}", d.gap_nats);
+        assert_eq!(d.reference_rank, 2, "ties do not push the reference down");
+        let lse = row.iter().map(|v| (v - 3.0).exp()).sum::<f32>().ln() + 3.0;
+        assert!((d.reference_logprob - (2.5 - lse)).abs() < 1e-6);
+        assert_eq!(disagreement_detail(&row, 3).reference_rank, 5);
+        assert_eq!(disagreement_detail(&row, 1).gap_nats, 0.0);
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct GreedyReferenceFixture {
+        n_predict: usize,
+        prompts: Vec<GreedyReferencePrompt>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct GreedyReferencePrompt {
+        prompt: usize,
+        prompt_tokens: Vec<u32>,
+        tokens: Vec<u32>,
+        cuda_first_divergence: Option<usize>,
+    }
+
+    #[test]
+    fn greedy_reference_fixture_matches_its_prompts() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join("gemma4");
+        let fixture: GreedyReferenceFixture =
+            serde_json::from_str(&fs::read_to_string(root.join("greedy_cpu_q4_k_m.json")).unwrap())
+                .unwrap();
+        let prompts: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join("greedy_prompts.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            fixture.n_predict,
+            prompts["n_predict"].as_u64().unwrap() as usize
+        );
+        assert_eq!(
+            fixture.prompts.len(),
+            prompts["prompts"].as_array().unwrap().len()
+        );
+        for (i, p) in fixture.prompts.iter().enumerate() {
+            assert_eq!(p.prompt, i);
+            assert_eq!(p.prompt_tokens[0], 2, "prompt {i} starts with BOS");
+            assert!(!p.tokens.is_empty() && p.tokens.len() <= fixture.n_predict);
+        }
+    }
+
+    /// Greedy generation, teacher-forced: one prefill over the prompt and
+    /// llama.cpp CPU's completion gives ocelotl's argmax after each of
+    /// llama.cpp's prefixes. Up to the first divergence that is exactly
+    /// ocelotl's own greedy stream, so the first divergence is the same.
+    #[test]
+    #[ignore = "requires Gemma4 Q4_K_M GGUF; see docs/artifact-preparation.md"]
+    fn local_gemma4_q4_k_m_greedy_diverges_no_earlier_than_llama_cpp_cuda() {
+        let model_path = local_gemma4_gguf_path();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join("gemma4");
+        let fixture: GreedyReferenceFixture =
+            serde_json::from_str(&fs::read_to_string(root.join("greedy_cpu_q4_k_m.json")).unwrap())
+                .unwrap();
+        let prompts: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join("greedy_prompts.json")).unwrap())
+                .unwrap();
+        // Prompt ids: llama.cpp's by default, so the verdict measures the model
+        // alone. OCELOTL_GEMMA4_GREEDY_PROMPT_IDS=ocelotl uses ocelotl's own
+        // tokenizer instead, for an end-to-end run.
+        let own_tokenizer = match std::env::var("OCELOTL_GEMMA4_GREEDY_PROMPT_IDS").as_deref() {
+            Ok("ocelotl") => {
+                Some(load_gemma4_gguf_tokenizer(&model_path).expect("tokenizer must build"))
+            }
+            Ok("llama") | Err(_) => None,
+            Ok(other) => {
+                panic!("OCELOTL_GEMMA4_GREEDY_PROMPT_IDS must be llama or ocelotl, got {other}")
+            }
+        };
+        let (config, model) = load_text_projected_gemma4_model_with_native_attention(&model_path);
+        let vocab = config.tokenizer_token_count;
+
+        let mut rows = Vec::new();
+        let mut failures = Vec::new();
+        for p in &fixture.prompts {
+            let prompt_tokens: Vec<u32> = match &own_tokenizer {
+                Some(tokenizer) => tokenizer
+                    .encode_with_configured_bos(prompts["prompts"][p.prompt].as_str().unwrap())
+                    .expect("prompt must encode")
+                    .iter()
+                    .map(|t| t.0)
+                    .collect(),
+                None => p.prompt_tokens.clone(),
+            };
+            let mut sequence: Vec<TokenId> = prompt_tokens.iter().map(|&t| TokenId(t)).collect();
+            sequence.extend(p.tokens[..p.tokens.len() - 1].iter().map(|&t| TokenId(t)));
+            let logits = model
+                .prefill_logits_from(&sequence, prompt_tokens.len() - 1)
+                .expect("teacher-forced prefill must run");
+            let argmax: Vec<u32> = logits.chunks_exact(vocab).map(argmax_first).collect();
+            assert_eq!(argmax.len(), p.tokens.len());
+            let ocelotl = first_divergence(&argmax, &p.tokens);
+            let ok = greedy_within_noise_floor(ocelotl, p.cuda_first_divergence);
+            if let Ok(path) = std::env::var("OCELOTL_GEMMA4_GREEDY_TOPK_DIR") {
+                // Diagnostic: ocelotl's top-40 log-probabilities at every
+                // position, plus the stop token and the two newline tokens,
+                // to compare per token against llama.cpp's own top-40.
+                let positions: Vec<serde_json::Value> = logits
+                    .chunks_exact(vocab)
+                    .enumerate()
+                    .map(|(position, row)| {
+                        let lp = log_softmax_lookup(row);
+                        let entry = |id: u32| serde_json::json!({"id": id, "logprob": lp(id)});
+                        let top: Vec<serde_json::Value> =
+                            top_ids(row, 40).into_iter().map(entry).collect();
+                        let probe: Vec<serde_json::Value> =
+                            [106_u32, 107, 108].into_iter().map(entry).collect();
+                        serde_json::json!({ "position": position, "top": top, "probe": probe })
+                    })
+                    .collect();
+                fs::create_dir_all(&path).expect("top-k dir must create");
+                fs::write(
+                    Path::new(&path).join(format!("prompt-{}.json", p.prompt)),
+                    serde_json::to_string(&positions).unwrap(),
+                )
+                .expect("top-k dump must write");
+            }
+            // Every teacher-forced position where ocelotl's pick differs from
+            // llama.cpp CPU's token, with how far apart the two are. Positions
+            // after the first are on llama.cpp's context, not ocelotl's own.
+            let disagreements: Vec<serde_json::Value> = logits
+                .chunks_exact(vocab)
+                .zip(&p.tokens)
+                .enumerate()
+                .filter(|(_, (row, reference))| argmax_first(row) != **reference)
+                .map(|(position, (row, &reference))| {
+                    let d = disagreement_detail(row, reference);
+                    serde_json::json!({
+                        "position": position,
+                        "llama_cpp_token": reference,
+                        "ocelotl_token": d.ocelotl_token,
+                        "gap_nats": d.gap_nats,
+                        "llama_cpp_token_rank": d.reference_rank,
+                        "llama_cpp_token_logprob": d.reference_logprob,
+                    })
+                })
+                .collect();
+            rows.push(serde_json::json!({
+                "disagreements": disagreements,
+                "prompt": p.prompt,
+                "prompt_ids": if own_tokenizer.is_some() { "ocelotl" } else { "llama.cpp" },
+                "prompt_ids_match_llama_cpp": prompt_tokens == p.prompt_tokens,
+                "tokens": p.tokens.len(),
+                "ocelotl_first_divergence": ocelotl,
+                "cuda_first_divergence": p.cuda_first_divergence,
+                "within": ok,
+            }));
+            if !ok {
+                failures.push(p.prompt);
+            }
+        }
+        let report = serde_json::to_string_pretty(&rows).unwrap();
+        eprintln!("{report}");
+        if let Ok(path) = std::env::var("OCELOTL_GEMMA4_GREEDY_REPORT") {
+            fs::write(&path, &report).expect("greedy report must write");
+        }
+        assert!(
+            failures.is_empty(),
+            "prompts diverging earlier than CUDA: {failures:?}"
+        );
+    }
+
     fn load_text_projected_gemma4_model_with_native_attention(
         model_path: &Path,
     ) -> (Gemma4Config, Gemma4TextModel) {
-        let (mut config, tensors) = load_gemma4_dequantized_tensors_from_gguf(model_path)
-            .expect("local Gemma4 GGUF tensors must load through explicit F32 dequantization");
+        let manifest = inspect_gguf(model_path).expect("local Gemma4 GGUF must inspect");
+        let mut config =
+            Gemma4Config::try_from(&manifest).expect("local Gemma4 GGUF config must parse");
         assert!(
             config.multimodal,
             "selected real Gemma4 artifact should still be recorded as multimodal"
         );
         config.multimodal = false;
-        let weights = Gemma4TextWeights::from_loaded_tensors(&config, tensors)
-            .expect("dequantized local Gemma4 tensors must map into text weights");
-        let native_text = load_gemma4_native_text_projections_from_gguf(model_path, &config)
-            .expect("local Gemma4 native text sidecars must load");
-        let model = Gemma4TextModel::with_kernel_backend_and_native_text_projections(
+        let started = std::time::Instant::now();
+        let model = load_gemma4_text_model_from_gguf(
+            model_path,
             config.clone(),
-            weights,
             ocelotl_kernels::default_kernel_backend(),
-            native_text,
         )
-        .expect("text-projected Gemma4 model with native text projections must build");
+        .expect("Gemma4 text model must load from GGUF");
+        eprintln!("model loaded in {:.1}s", started.elapsed().as_secs_f64());
         (config, model)
     }
 

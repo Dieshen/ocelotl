@@ -1454,13 +1454,36 @@ impl Gemma4TextModel {
     }
 
     pub fn prefill(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
-        let (logits, _) = self.prefill_inner(tokens, false, None)?;
+        let (logits, _) = self.prefill_inner(tokens, false, None, LogitRows::Last)?;
+        Ok(logits)
+    }
+
+    /// Logits for every position from `first_position` to the last one,
+    /// row-major `[tokens.len() - first_position, vocab]`. Row `i` is the
+    /// distribution over the token at `first_position + i + 1`. Used to score
+    /// a whole window against a reference, as llama.cpp's perplexity tool does.
+    pub fn prefill_logits_from(
+        &self,
+        tokens: &[TokenId],
+        first_position: usize,
+    ) -> Result<Vec<f32>> {
+        if first_position >= tokens.len() {
+            return Err(OcelotlError::InvalidRequest(InvalidRequestError {
+                field: "first_position".to_string(),
+                message: format!(
+                    "must be below the token count {} (got {first_position})",
+                    tokens.len()
+                ),
+            }));
+        }
+        let (logits, _) =
+            self.prefill_inner(tokens, false, None, LogitRows::From(first_position))?;
         Ok(logits)
     }
 
     #[doc(hidden)]
     pub fn prefill_with_trace(&self, tokens: &[TokenId]) -> Result<Gemma4TextPrefillTrace> {
-        let (logits, trace) = self.prefill_inner(tokens, true, None)?;
+        let (logits, trace) = self.prefill_inner(tokens, true, None, LogitRows::Last)?;
         let Some(mut trace) = trace else {
             unreachable!("trace collection was requested");
         };
@@ -1486,7 +1509,7 @@ impl Gemma4TextModel {
                 ),
             }));
         }
-        let (_, trace) = self.prefill_inner(tokens, true, Some(layer_count))?;
+        let (_, trace) = self.prefill_inner(tokens, true, Some(layer_count), LogitRows::Last)?;
         let Some(trace) = trace else {
             unreachable!("prefix trace collection was requested");
         };
@@ -1498,6 +1521,7 @@ impl Gemma4TextModel {
         tokens: &[TokenId],
         collect_trace: bool,
         layer_limit: Option<usize>,
+        logit_rows: LogitRows,
     ) -> Result<(Vec<f32>, Option<Gemma4TextPrefillTrace>)> {
         if tokens.is_empty() {
             return Err(OcelotlError::InvalidRequest(InvalidRequestError {
@@ -1998,17 +2022,20 @@ impl Gemma4TextModel {
         )?;
         let result_norm = collect_trace.then(|| norm_buf.clone());
 
-        let last_start = (seq - 1) * h;
-        let last_row = &norm_buf[last_start..last_start + h];
-        let mut logits = vec![0.0_f32; vocab];
+        let first_row = match logit_rows {
+            LogitRows::Last => seq - 1,
+            LogitRows::From(first) => first,
+        };
+        let rows = seq - first_row;
+        let mut logits = vec![0.0_f32; rows * vocab];
         self.project_linear(
             Gemma4Projection {
                 native: self.native_text.lm_head.as_ref(),
                 output_width: vocab,
                 dense_w: &self.weights.lm_head_w,
             },
-            last_row,
-            1,
+            &norm_buf[first_row * h..],
+            rows,
             h,
             &mut logits,
         )?;
@@ -2039,6 +2066,13 @@ impl Gemma4TextModel {
 
         Ok((logits, trace))
     }
+}
+
+/// Which positions `prefill_inner` projects to logits.
+#[derive(Debug, Clone, Copy)]
+enum LogitRows {
+    Last,
+    From(usize),
 }
 
 /// Token `token`'s row of an embedding table: dequantized from its quantized
@@ -5154,6 +5188,54 @@ mod tests {
                 "captured V mismatch at flat index {idx}: got {got}, want {want}"
             );
         }
+    }
+
+    #[test]
+    fn prefill_logits_from_row_i_matches_a_prefill_ending_at_position_i() {
+        let cfg = tiny_text_config();
+        let mut tensors = complete_text_loaded_tensors(&cfg);
+        // Distinct embeddings per token, so each position's logits differ and
+        // a row taken from the wrong position cannot pass.
+        let embd = tensors
+            .iter_mut()
+            .find(|tensor| tensor.name == "token_embd.weight")
+            .expect("token_embd.weight must exist");
+        for (i, value) in embd.values.iter_mut().enumerate() {
+            *value = 0.05 * ((i as f32) * 0.37).sin();
+        }
+        let weights = Gemma4TextWeights::from_loaded_tensors(&cfg, tensors)
+            .expect("Gemma4 text tensors must map into weights");
+        let model = Gemma4TextModel::new(cfg.clone(), weights).expect("model must construct");
+        let tokens = [TokenId(1), TokenId(2), TokenId(3), TokenId(4)];
+        let vocab = cfg.tokenizer_token_count;
+        let first = 1;
+
+        let rows = model
+            .prefill_logits_from(&tokens, first)
+            .expect("prefill_logits_from must execute");
+        assert_eq!(rows.len(), (tokens.len() - first) * vocab);
+        for (row, pos) in (first..tokens.len()).enumerate() {
+            let expected = model
+                .prefill(&tokens[..=pos])
+                .expect("prefill must execute");
+            let got = &rows[row * vocab..(row + 1) * vocab];
+            let max_diff = got
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 1.0e-5,
+                "row {row} (position {pos}) differs by {max_diff}"
+            );
+        }
+        let row0 = &rows[..vocab];
+        let row1 = &rows[vocab..2 * vocab];
+        assert!(
+            row0.iter().zip(row1).any(|(a, b)| (a - b).abs() > 1.0e-4),
+            "test is blind: rows for different positions must differ"
+        );
+        assert!(model.prefill_logits_from(&tokens, tokens.len()).is_err());
     }
 
     #[test]

@@ -1,0 +1,74 @@
+[
+  {
+    "cuda_first_divergence": null,
+    "ocelotl_first_divergence": 2,
+    "prompt": 0,
+    "prompt_ids": "llama.cpp",
+    "prompt_ids_match_llama_cpp": true,
+    "tokens": 14,
+    "within": false
+  },
+  {
+    "cuda_first_divergence": 60,
+    "ocelotl_first_divergence": 42,
+    "prompt": 1,
+    "prompt_ids": "llama.cpp",
+    "prompt_ids_match_llama_cpp": true,
+    "tokens": 128,
+    "within": false
+  },
+  {
+    "cuda_first_divergence": null,
+    "ocelotl_first_divergence": null,
+    "prompt": 2,
+    "prompt_ids": "llama.cpp",
+    "prompt_ids_match_llama_cpp": true,
+    "tokens": 128,
+    "within": true
+  },
+  {
+    "cuda_first_divergence": 38,
+    "ocelotl_first_divergence": 38,
+    "prompt": 3,
+    "prompt_ids": "llama.cpp",
+    "prompt_ids_match_llama_cpp": true,
+    "tokens": 128,
+    "within": true
+  },
+  {
+    "cuda_first_divergence": 26,
+    "ocelotl_first_divergence": 10,
+    "prompt": 4,
+    "prompt_ids": "llama.cpp",
+    "prompt_ids_match_llama_cpp": true,
+    "tokens": 128,
+    "within": false
+  },
+  {
+    "cuda_first_divergence": 41,
+    "ocelotl_first_divergence": null,
+    "prompt": 5,
+    "prompt_ids": "llama.cpp",
+    "prompt_ids_match_llama_cpp": true,
+    "tokens": 128,
+    "within": true
+  },
+  {
+    "cuda_first_divergence": null,
+    "ocelotl_first_divergence": 122,
+    "prompt": 6,
+    "prompt_ids": "llama.cpp",
+    "prompt_ids_match_llama_cpp": true,
+    "tokens": 128,
+    "within": false
+  },
+  {
+    "cuda_first_divergence": null,
+    "ocelotl_first_divergence": null,
+    "prompt": 7,
+    "prompt_ids": "llama.cpp",
+    "prompt_ids_match_llama_cpp": true,
+    "tokens": 128,
+    "within": true
+  }
+]

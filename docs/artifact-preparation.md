@@ -428,6 +428,32 @@ the saved base log-probabilities. `llama-debug` is not in the release assets;
 for the layer and final-logit harnesses, build `examples/debug` from the
 `b11606` tag (CMake Release).
 
+`-GreedyOnly` skips the perplexity runs and regenerates only the greedy
+reference (`fixtures/gemma4/greedy_cpu_q4_k_m.json` holds its CPU token ids).
+
+**Scoring ocelotl against it.** The opt-in tests in `src/gemma4.rs` read the
+CPU base file the script saves (`<WorkDir>/<model>.cpu-base.kld`):
+
+```powershell
+$env:OCELOTL_GEMMA4_GGUF_PATH="D:\path\to\gemma-4-E4B-it-Q4_K_M.gguf"
+$env:OCELOTL_GEMMA4_KLD_BASE_PATH="D:\scratch\gemma-kld\gemma-4-E4B-it-Q4_K_M.gguf.cpu-base.kld"
+$env:OCELOTL_GEMMA4_KLD_REPORT="ocelotl-kld.json"        # optional
+cargo test --release -p ocelotl --lib -- --ignored --nocapture local_kld_base_decodes
+cargo test --release -p ocelotl --lib -- --ignored --nocapture local_gemma4_q4_k_m_kld
+cargo test --release -p ocelotl --lib -- --ignored --nocapture local_gemma4_q4_k_m_greedy
+```
+
+The first checks the decoder against llama.cpp's own `Mean PPL(base)` and takes
+seconds. The second scores all 16 chunks (8,176 tokens) and gates them on
+`fixtures/gemma4/noise_floor_q4_k_m.json`. The CPU forward pass is
+single-threaded and holds about 6 GB; a 1024-token chunk takes around 20 to 40
+minutes depending on whether Windows runs it on a P-core or an E-core (2.3x
+apart on an i9-14900KF), so pin it to a P-core for the full run, for example
+`Start-Process ... -PassThru` then set `ProcessorAffinity` on the test binary.
+`OCELOTL_GEMMA4_KLD_CHUNKS=<n>` scores only the first
+`n` chunks for diagnosis and then fails on purpose, since the gate is defined
+on the whole corpus.
+
 ## 6. Keeping Artifacts Out Of Git
 
 `local-artifacts/` is listed in `.gitignore`. This is intentional and
