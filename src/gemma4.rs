@@ -1498,6 +1498,56 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         }
     }
 
+    /// How far ocelotl's own pick is ahead of the reference token at one
+    /// position: the log-probability gap (equal to the logit gap), the
+    /// reference token's 1-based rank (ties with it do not count against it)
+    /// and its log-probability.
+    #[derive(Debug)]
+    struct DisagreementDetail {
+        ocelotl_token: u32,
+        gap_nats: f32,
+        reference_rank: usize,
+        reference_logprob: f32,
+    }
+
+    fn disagreement_detail(row: &[f32], reference: u32) -> DisagreementDetail {
+        let ocelotl_token = argmax_first(row);
+        let top = row[ocelotl_token as usize];
+        let reference_logit = row[reference as usize];
+        let log_sum_exp = row.iter().map(|v| (v - top).exp()).sum::<f32>().ln() + top;
+        DisagreementDetail {
+            ocelotl_token,
+            gap_nats: top - reference_logit,
+            reference_rank: 1 + row.iter().filter(|&&v| v > reference_logit).count(),
+            reference_logprob: reference_logit - log_sum_exp,
+        }
+    }
+
+    /// Ids of the `n` largest entries, largest first; ties keep the lower id.
+    fn top_ids(row: &[f32], n: usize) -> Vec<u32> {
+        let mut ids: Vec<u32> = (0..row.len() as u32).collect();
+        ids.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
+        ids.truncate(n);
+        ids
+    }
+
+    /// Log-probability of any id under a softmax of `row`.
+    fn log_softmax_lookup(row: &[f32]) -> impl Fn(u32) -> f32 + '_ {
+        let top = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let log_sum_exp = row.iter().map(|v| (v - top).exp()).sum::<f32>().ln() + top;
+        move |id| row[id as usize] - log_sum_exp
+    }
+
+    #[test]
+    fn top_ids_and_log_softmax_lookup_agree_with_hand_values() {
+        let row = [1.0_f32, 3.0, 2.5, 0.0, 2.5];
+        assert_eq!(top_ids(&row, 3), vec![1, 2, 4]);
+        let lp = log_softmax_lookup(&row);
+        let total: f32 = (0..5).map(|i| lp(i).exp()).sum();
+        assert!((total - 1.0).abs() < 1e-6);
+        assert!((lp(1) - lp(3) - 3.0).abs() < 1e-6);
+    }
+
     fn argmax_first(row: &[f32]) -> u32 {
         let mut best = 0;
         for (i, &v) in row.iter().enumerate().skip(1) {
@@ -1520,6 +1570,20 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         assert!(!greedy_within_noise_floor(Some(3), Some(4)));
         assert!(!greedy_within_noise_floor(Some(90), None));
         assert_eq!(argmax_first(&[0.0, 2.0, 2.0, 1.0]), 1);
+    }
+
+    #[test]
+    fn disagreement_detail_reports_gap_and_rank_of_the_reference_token() {
+        // log-softmax differences equal logit differences.
+        let row = [1.0_f32, 3.0, 2.5, 0.0, 2.5];
+        let d = disagreement_detail(&row, 2);
+        assert_eq!(d.ocelotl_token, 1);
+        assert!((d.gap_nats - 0.5).abs() < 1e-6, "gap {}", d.gap_nats);
+        assert_eq!(d.reference_rank, 2, "ties do not push the reference down");
+        let lse = row.iter().map(|v| (v - 3.0).exp()).sum::<f32>().ln() + 3.0;
+        assert!((d.reference_logprob - (2.5 - lse)).abs() < 1e-6);
+        assert_eq!(disagreement_detail(&row, 3).reference_rank, 5);
+        assert_eq!(disagreement_detail(&row, 1).gap_nats, 0.0);
     }
 
     #[derive(Debug, Deserialize)]
@@ -1615,7 +1679,52 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             assert_eq!(argmax.len(), p.tokens.len());
             let ocelotl = first_divergence(&argmax, &p.tokens);
             let ok = greedy_within_noise_floor(ocelotl, p.cuda_first_divergence);
+            if let Ok(path) = std::env::var("OCELOTL_GEMMA4_GREEDY_TOPK_DIR") {
+                // Diagnostic: ocelotl's top-40 log-probabilities at every
+                // position, plus the stop token and the two newline tokens,
+                // to compare per token against llama.cpp's own top-40.
+                let positions: Vec<serde_json::Value> = logits
+                    .chunks_exact(vocab)
+                    .enumerate()
+                    .map(|(position, row)| {
+                        let lp = log_softmax_lookup(row);
+                        let entry = |id: u32| serde_json::json!({"id": id, "logprob": lp(id)});
+                        let top: Vec<serde_json::Value> =
+                            top_ids(row, 40).into_iter().map(entry).collect();
+                        let probe: Vec<serde_json::Value> =
+                            [106_u32, 107, 108].into_iter().map(entry).collect();
+                        serde_json::json!({ "position": position, "top": top, "probe": probe })
+                    })
+                    .collect();
+                fs::create_dir_all(&path).expect("top-k dir must create");
+                fs::write(
+                    Path::new(&path).join(format!("prompt-{}.json", p.prompt)),
+                    serde_json::to_string(&positions).unwrap(),
+                )
+                .expect("top-k dump must write");
+            }
+            // Every teacher-forced position where ocelotl's pick differs from
+            // llama.cpp CPU's token, with how far apart the two are. Positions
+            // after the first are on llama.cpp's context, not ocelotl's own.
+            let disagreements: Vec<serde_json::Value> = logits
+                .chunks_exact(vocab)
+                .zip(&p.tokens)
+                .enumerate()
+                .filter(|(_, (row, reference))| argmax_first(row) != **reference)
+                .map(|(position, (row, &reference))| {
+                    let d = disagreement_detail(row, reference);
+                    serde_json::json!({
+                        "position": position,
+                        "llama_cpp_token": reference,
+                        "ocelotl_token": d.ocelotl_token,
+                        "gap_nats": d.gap_nats,
+                        "llama_cpp_token_rank": d.reference_rank,
+                        "llama_cpp_token_logprob": d.reference_logprob,
+                    })
+                })
+                .collect();
             rows.push(serde_json::json!({
+                "disagreements": disagreements,
                 "prompt": p.prompt,
                 "prompt_ids": if own_tokenizer.is_some() { "ocelotl" } else { "llama.cpp" },
                 "prompt_ids_match_llama_cpp": prompt_tokens == p.prompt_tokens,
