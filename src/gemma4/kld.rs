@@ -130,6 +130,27 @@ pub(crate) fn record_header(record: &[u16]) -> (f32, f32) {
     (scale, min_log_prob)
 }
 
+/// A base record's stored log-probabilities as f32, one per vocabulary entry,
+/// for use as logits. llama.cpp's writer clips everything more than 16 nats
+/// below the top token to the floor (`q == 0`); decoded at the floor, the
+/// ~262k clipped entries would carry about `262144 * e^-16 = 0.03` of
+/// spurious probability and inflate every divergence scored against them, so
+/// they decode to `FLOOR_DROP` nats below the floor instead.
+pub(crate) fn decode_base_record(record: &[u16], n_vocab: usize) -> Vec<f32> {
+    const FLOOR_DROP: f32 = 30.0;
+    let (scale, min_log_prob) = record_header(record);
+    record[4..4 + n_vocab]
+        .iter()
+        .map(|&q| {
+            if q == 0 {
+                min_log_prob - FLOOR_DROP
+            } else {
+                scale * f32::from(q) + min_log_prob
+            }
+        })
+        .collect()
+}
+
 /// Negative log-likelihood of `target` under a decoded base record.
 pub(crate) fn base_nll(record: &[u16], target: usize) -> f64 {
     let (scale, min_log_prob) = record_header(record);
@@ -325,6 +346,36 @@ mod tests {
             (score.kld - exact).abs() < 1.0e-3 * exact.max(1.0),
             "kld {} vs exact {exact}",
             score.kld
+        );
+    }
+
+    #[test]
+    fn decoded_record_round_trips_log_probabilities_within_one_step() {
+        let logits = sample_logits(0.7, 97);
+        let record = encode_base_record(&logits);
+        let decoded = decode_base_record(&record, logits.len());
+        let exact = log_softmax(&logits);
+        let (scale, min_log_prob) = record_header(&record);
+        let mut clipped = 0;
+        for (i, (&d, &e)) in decoded.iter().zip(&exact).enumerate() {
+            if record[4 + i] == 0 {
+                // At the writer's floor: dropped far below it, so the clipped
+                // tail carries no probability.
+                clipped += 1;
+                assert!(
+                    d < min_log_prob - 20.0,
+                    "entry {i}: clipped entry decoded {d}"
+                );
+            } else {
+                assert!(
+                    (f64::from(d) - e).abs() <= f64::from(scale),
+                    "entry {i}: decoded {d}, exact {e}, step {scale}"
+                );
+            }
+        }
+        assert!(
+            clipped >= 1 && clipped < logits.len(),
+            "both kinds of entry checked"
         );
     }
 

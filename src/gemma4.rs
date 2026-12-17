@@ -1407,6 +1407,63 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         }
     }
 
+    /// llama.cpp CUDA scored against llama.cpp CPU with the same scoring code
+    /// ocelotl is judged by, per chunk: CUDA's stored log-probabilities stand
+    /// in for its logits. Gives a like-for-like noise reference for a partial
+    /// run (chunk 1 is an easier stretch than the whole corpus), and its
+    /// all-chunk numbers check the method against llama.cpp's printed ones.
+    #[test]
+    #[ignore = "requires the llama.cpp CPU and CUDA KLD base files; see docs/artifact-preparation.md"]
+    fn local_llama_cpp_cuda_kld_per_chunk_from_base_files() {
+        let cuda_path = std::env::var("OCELOTL_GEMMA4_KLD_CUDA_BASE_PATH")
+            .map(PathBuf::from)
+            .expect("set OCELOTL_GEMMA4_KLD_CUDA_BASE_PATH to the llama.cpp CUDA base file");
+        let mut cpu = kld::KldBaseReader::open(&local_gemma4_kld_base_path()).expect("CPU base");
+        let mut cuda = kld::KldBaseReader::open(&cuda_path).expect("CUDA base");
+        let header = cpu.header().clone();
+        assert_eq!(header.tokens, cuda.header().tokens, "same corpus");
+        let (record_len, vocab, first) = (
+            header.record_len(),
+            header.n_vocab,
+            header.first_scored_position(),
+        );
+        let mut all = Vec::new();
+        let mut chunk = 0;
+        while let Some(cpu_chunk) = cpu.next_chunk().expect("CPU chunk") {
+            let cuda_chunk = cuda.next_chunk().expect("CUDA chunk").expect("CUDA chunk");
+            let tokens = header.chunk_tokens(chunk);
+            let mut scores = Vec::new();
+            for (row, (c, g)) in cpu_chunk
+                .chunks_exact(record_len)
+                .zip(cuda_chunk.chunks_exact(record_len))
+                .enumerate()
+            {
+                let logprobs = kld::decode_base_record(g, vocab);
+                let target = tokens[first + row + 1] as usize;
+                scores.push(kld::score_token(&logprobs, c, target));
+            }
+            let s = kld::summarize(&scores);
+            eprintln!(
+                "CUDA chunk {:2}: mean KLD {:.6}  p99 {:.6}  max {:.6}  top-1 {:.3}%",
+                chunk + 1,
+                s.mean_kld,
+                s.p99_kld,
+                s.max_kld,
+                100.0 * s.same_top
+            );
+            all.extend(scores);
+            chunk += 1;
+        }
+        let s = kld::summarize(&all);
+        eprintln!(
+            "CUDA all {chunk} chunks: mean KLD {:.6}  p99 {:.6}  max {:.6}  top-1 {:.3}%",
+            s.mean_kld,
+            s.p99_kld,
+            s.max_kld,
+            100.0 * s.same_top
+        );
+    }
+
     #[test]
     fn q4_k_m_noise_floor_fixture_names_its_gate_metrics() {
         let floor = load_q4_k_m_noise_floor();

@@ -8,7 +8,10 @@
 use ocelotl_core::{
     InvalidModelError, InvalidRequestError, OcelotlError, Result, TokenId, UnsupportedError,
 };
-use ocelotl_kernels::{GgmlKQuantKind, GgmlKQuantMatrixRef, KernelBackend, default_kernel_backend};
+use ocelotl_kernels::{
+    GgmlKQuantKind, GgmlKQuantMatrixRef, KernelBackend, Q8_0_BLOCK_BYTES, Q8_0MatrixRef, QK8_0,
+    default_kernel_backend,
+};
 use ocelotl_loader::{
     GgmlTensorType, GgufManifest, GgufMetadataType, GgufMetadataValue, GgufQuantizedRows,
     GgufTensorEntry, LoadedGgufKQuantTensorBytes, LoadedTensor, SupportedDtype, inspect_gguf,
@@ -23,6 +26,8 @@ use std::{
 const GEMMA4_ARCHITECTURE: &str = "gemma4";
 const GEMMA4_TEXT_ATTENTION_SCALE: f32 = 1.0;
 const GGUF_FILE_TYPE_Q4_K_M: u32 = 15;
+/// llama.cpp `LLAMA_FTYPE_MOSTLY_Q8_0`.
+const GGUF_FILE_TYPE_Q8_0: u32 = 7;
 const GGML_K_QUANT_BLOCK_ELEMENTS: usize = 256;
 const GGML_Q4_K_BLOCK_BYTES: usize = 144;
 const GGML_Q5_K_BLOCK_BYTES: usize = 176;
@@ -32,6 +37,7 @@ const GGML_Q6_K_BLOCK_BYTES: usize = 210;
 pub enum Gemma4Quantization {
     Unquantized,
     Q4KM,
+    Q8_0,
     FileType(u32),
 }
 
@@ -40,6 +46,7 @@ impl Gemma4Quantization {
         match file_type {
             0 => Self::Unquantized,
             GGUF_FILE_TYPE_Q4_K_M => Self::Q4KM,
+            GGUF_FILE_TYPE_Q8_0 => Self::Q8_0,
             other => Self::FileType(other),
         }
     }
@@ -48,6 +55,7 @@ impl Gemma4Quantization {
         match self {
             Self::Unquantized => "unquantized".to_string(),
             Self::Q4KM => "q4_k_m".to_string(),
+            Self::Q8_0 => "q8_0".to_string(),
             Self::FileType(file_type) => format!("gguf_file_type_{file_type}"),
         }
     }
@@ -87,7 +95,7 @@ impl Gemma4Config {
     pub fn requires_dequant_policy(&self) -> bool {
         matches!(
             self.quantization,
-            Gemma4Quantization::Q4KM | Gemma4Quantization::FileType(_)
+            Gemma4Quantization::Q4KM | Gemma4Quantization::Q8_0 | Gemma4Quantization::FileType(_)
         ) || self.has_quantized_tensors
     }
 
@@ -101,7 +109,9 @@ impl Gemma4Config {
             requested.push("multimodal".to_string());
         }
         match (&self.quantization, self.has_quantized_tensors) {
-            (Gemma4Quantization::Unquantized, false) | (Gemma4Quantization::Q4KM, true) => {}
+            (Gemma4Quantization::Unquantized, false)
+            | (Gemma4Quantization::Q4KM, true)
+            | (Gemma4Quantization::Q8_0, true) => {}
             (Gemma4Quantization::Unquantized, true) => {
                 requested
                     .push("quantization_metadata=unquantized_with_quantized_tensors".to_string());
@@ -109,6 +119,9 @@ impl Gemma4Config {
             (Gemma4Quantization::Q4KM, false) => {
                 requested
                     .push("quantization_metadata=q4_k_m_without_quantized_tensors".to_string());
+            }
+            (Gemma4Quantization::Q8_0, false) => {
+                requested.push("quantization_metadata=q8_0_without_quantized_tensors".to_string());
             }
             (Gemma4Quantization::FileType(_), _) => {
                 requested.push(format!("quantization={}", self.quantization.label()));
@@ -894,6 +907,8 @@ pub enum Gemma4NativeProjectionKind {
     Q4K,
     Q5K,
     Q6K,
+    /// ggml `block_q8_0`: 32 int8 quants and an f16 scale per block.
+    Q8_0,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -903,7 +918,7 @@ pub struct Gemma4NativeProjection {
     pub input_features: usize,
     /// GGUF logical output width.
     pub output_features: usize,
-    /// Raw GGUF K-quant bytes in output-row order.
+    /// Raw GGUF quantized bytes (K-quant or Q8_0) in output-row order.
     pub data: Vec<u8>,
 }
 
@@ -974,16 +989,42 @@ impl Gemma4NativeTextProjections {
 }
 
 impl Gemma4NativeProjection {
-    fn kernel_matrix(&self) -> GgmlKQuantMatrixRef<'_> {
-        GgmlKQuantMatrixRef {
+    /// `out = x W` with the weights kept quantized: K-quants against Q8_K
+    /// activations, Q8_0 through the backend's Q8_0 linear.
+    fn project(
+        &self,
+        kernels: &dyn KernelBackend,
+        x: &[f32],
+        rows: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let k_quant = |kind| GgmlKQuantMatrixRef {
             input_features: self.input_features,
             output_features: self.output_features,
-            kind: match self.kind {
-                Gemma4NativeProjectionKind::Q4K => GgmlKQuantKind::Q4K,
-                Gemma4NativeProjectionKind::Q5K => GgmlKQuantKind::Q5K,
-                Gemma4NativeProjectionKind::Q6K => GgmlKQuantKind::Q6K,
-            },
+            kind,
             data: &self.data,
+        };
+        match self.kind {
+            Gemma4NativeProjectionKind::Q4K => {
+                kernels.linear_q8_k_k_quant(x, rows, k_quant(GgmlKQuantKind::Q4K), out)
+            }
+            Gemma4NativeProjectionKind::Q5K => {
+                kernels.linear_q8_k_k_quant(x, rows, k_quant(GgmlKQuantKind::Q5K), out)
+            }
+            Gemma4NativeProjectionKind::Q6K => {
+                kernels.linear_q8_k_k_quant(x, rows, k_quant(GgmlKQuantKind::Q6K), out)
+            }
+            Gemma4NativeProjectionKind::Q8_0 => kernels.linear_q8_0(
+                x,
+                rows,
+                Q8_0MatrixRef {
+                    input_features: self.input_features,
+                    output_features: self.output_features,
+                    data: &self.data,
+                },
+                None,
+                out,
+            ),
         }
     }
 }
@@ -1440,8 +1481,7 @@ impl Gemma4TextModel {
         out: &mut [f32],
     ) -> Result<()> {
         if let Some(native) = projection.native {
-            self.kernels
-                .linear_q8_k_k_quant(x, seq, native.kernel_matrix(), out)
+            native.project(self.kernels.as_ref(), x, seq, out)
         } else {
             self.kernels.matmul(
                 x,
@@ -2599,7 +2639,7 @@ fn load_native_k_quant_tensors_or_none(
                 .tensors
                 .iter()
                 .find(|tensor| &tensor.name == name)
-                .map(|tensor| is_native_k_quant(tensor.tensor_type))
+                .map(|tensor| is_native_quantized(tensor.tensor_type))
                 .ok_or_else(|| {
                     invalid_at(
                         Some(path),
@@ -2653,22 +2693,30 @@ fn native_projection_from_raw(
     }
 
     let projection = match tensor.tensor_type {
-        GgmlTensorType::Q4K | GgmlTensorType::Q5K | GgmlTensorType::Q6K => Gemma4NativeProjection {
-            kind: match tensor.tensor_type {
-                GgmlTensorType::Q4K => Gemma4NativeProjectionKind::Q4K,
-                GgmlTensorType::Q5K => Gemma4NativeProjectionKind::Q5K,
-                GgmlTensorType::Q6K => Gemma4NativeProjectionKind::Q6K,
-                _ => unreachable!("only Q4_K, Q5_K, and Q6_K are matched here"),
-            },
-            input_features,
-            output_features,
-            data: tensor.data,
-        },
+        GgmlTensorType::Q4K | GgmlTensorType::Q5K | GgmlTensorType::Q6K | GgmlTensorType::Q8_0 => {
+            Gemma4NativeProjection {
+                kind: match tensor.tensor_type {
+                    GgmlTensorType::Q4K => Gemma4NativeProjectionKind::Q4K,
+                    GgmlTensorType::Q5K => Gemma4NativeProjectionKind::Q5K,
+                    GgmlTensorType::Q6K => Gemma4NativeProjectionKind::Q6K,
+                    GgmlTensorType::Q8_0 => Gemma4NativeProjectionKind::Q8_0,
+                    _ => unreachable!("only Q4_K, Q5_K, Q6_K and Q8_0 are matched here"),
+                },
+                input_features,
+                output_features,
+                data: tensor.data,
+            }
+        }
         other => {
             return Err(OcelotlError::from(UnsupportedError {
                 feature: "gemma4.native_projection_tensor_type".to_string(),
                 requested: Some(format!("{other:?} (tensor `{field}`)")),
-                supported: vec!["Q4K".to_string(), "Q5K".to_string(), "Q6K".to_string()],
+                supported: vec![
+                    "Q4K".to_string(),
+                    "Q5K".to_string(),
+                    "Q6K".to_string(),
+                    "Q8_0".to_string(),
+                ],
             }));
         }
     };
@@ -2713,22 +2761,23 @@ fn validate_native_projection(
             ),
         ));
     }
-    if projection.input_features % GGML_K_QUANT_BLOCK_ELEMENTS != 0 {
+    let (block_elements, block_bytes) = match projection.kind {
+        Gemma4NativeProjectionKind::Q4K => (GGML_K_QUANT_BLOCK_ELEMENTS, GGML_Q4_K_BLOCK_BYTES),
+        Gemma4NativeProjectionKind::Q5K => (GGML_K_QUANT_BLOCK_ELEMENTS, GGML_Q5_K_BLOCK_BYTES),
+        Gemma4NativeProjectionKind::Q6K => (GGML_K_QUANT_BLOCK_ELEMENTS, GGML_Q6_K_BLOCK_BYTES),
+        Gemma4NativeProjectionKind::Q8_0 => (QK8_0, Q8_0_BLOCK_BYTES),
+    };
+    if projection.input_features % block_elements != 0 {
         return Err(invalid_at(
             path,
             field,
             &format!(
-                "input_features {} is not divisible by K-quant block size {GGML_K_QUANT_BLOCK_ELEMENTS}",
-                projection.input_features
+                "input_features {} is not divisible by the {:?} block size {block_elements}",
+                projection.input_features, projection.kind
             ),
         ));
     }
-    let block_bytes = match projection.kind {
-        Gemma4NativeProjectionKind::Q4K => GGML_Q4_K_BLOCK_BYTES,
-        Gemma4NativeProjectionKind::Q5K => GGML_Q5_K_BLOCK_BYTES,
-        Gemma4NativeProjectionKind::Q6K => GGML_Q6_K_BLOCK_BYTES,
-    };
-    let blocks_per_output = projection.input_features / GGML_K_QUANT_BLOCK_ELEMENTS;
+    let blocks_per_output = projection.input_features / block_elements;
     let expected_len = projection
         .output_features
         .checked_mul(blocks_per_output)
@@ -3324,10 +3373,10 @@ fn loaded_dequantized_kind_matches(dtype: SupportedDtype, expected: Gemma4Tensor
 }
 
 /// Tensor types the native projection kernels run directly.
-fn is_native_k_quant(tensor_type: GgmlTensorType) -> bool {
+fn is_native_quantized(tensor_type: GgmlTensorType) -> bool {
     matches!(
         tensor_type,
-        GgmlTensorType::Q4K | GgmlTensorType::Q5K | GgmlTensorType::Q6K
+        GgmlTensorType::Q4K | GgmlTensorType::Q5K | GgmlTensorType::Q6K | GgmlTensorType::Q8_0
     )
 }
 
@@ -3336,7 +3385,7 @@ fn tensor_kind_matches(tensor: &GgufTensorEntry, expected: Gemma4TensorKind) -> 
         Gemma4TensorKind::F32 => tensor.tensor_type == GgmlTensorType::F32,
         Gemma4TensorKind::BF16 => tensor.tensor_type == GgmlTensorType::BF16,
         Gemma4TensorKind::Projection => {
-            is_native_k_quant(tensor.tensor_type)
+            is_native_quantized(tensor.tensor_type)
                 || matches!(
                     tensor.tensor_type,
                     GgmlTensorType::F32 | GgmlTensorType::F16 | GgmlTensorType::BF16
@@ -4488,8 +4537,17 @@ mod tests {
                 .flat_map(|_| (((next() % 2001) as f32 - 1000.0) * 1.0e-4).to_le_bytes())
                 .collect();
         }
-        let block_bytes = k_quant_block_bytes(raw_type);
         let scale = 0x1c00_u16.to_le_bytes(); // f16 2^-8
+        if raw_type == 8 {
+            // Q8_0: per 32 values, an f16 scale then 32 int8 quants.
+            let mut out = Vec::with_capacity((len / 32) * 34);
+            for _ in 0..len / 32 {
+                out.extend_from_slice(&scale);
+                out.extend((0..32).map(|_| next() as u8));
+            }
+            return out;
+        }
+        let block_bytes = k_quant_block_bytes(raw_type);
         let mut out = Vec::with_capacity((len / 256) * block_bytes);
         for _ in 0..len / 256 {
             let mut block: Vec<u8> = (0..block_bytes).map(|_| next() as u8).collect();
@@ -4514,6 +4572,9 @@ mod tests {
             Gemma4TensorKind::Projection => {
                 if raw_type == 0 {
                     return vec![0; len * std::mem::size_of::<f32>()];
+                }
+                if raw_type == 8 {
+                    return vec![0; (len / 32) * 34];
                 }
                 assert_eq!(
                     len % 256,
@@ -4573,12 +4634,25 @@ mod tests {
     fn write_tiny_gemma4_gguf_payloads(
         path: &Path,
         config: &Gemma4Config,
+        attention_raw_types: [u32; 4],
+        varied: bool,
+    ) {
+        write_tiny_gemma4_gguf_typed(path, config, attention_raw_types, 12, 15, varied)
+    }
+
+    /// Like `write_tiny_gemma4_gguf_payloads`, choosing the type of every
+    /// other projection and the `general.file_type` (15 = Q4_K_M, 7 = Q8_0).
+    fn write_tiny_gemma4_gguf_typed(
+        path: &Path,
+        config: &Gemma4Config,
         [
             attn_q_raw_type,
             attn_k_raw_type,
             attn_v_raw_type,
             attn_o_raw_type,
         ]: [u32; 4],
+        other_projection_raw_type: u32,
+        file_type: u32,
         varied: bool,
     ) {
         let specs = required_gemma4_tensor_specs(config);
@@ -4599,7 +4673,7 @@ mod tests {
                 Gemma4TensorKind::Projection if spec.name.ends_with(".attn_output.weight") => {
                     attn_o_raw_type
                 }
-                Gemma4TensorKind::Projection => 12,
+                Gemma4TensorKind::Projection => other_projection_raw_type,
             })
             .collect();
         let payloads: Vec<Vec<u8>> = specs
@@ -4628,7 +4702,7 @@ mod tests {
         write_u64(&mut bytes, 24);
 
         write_string_metadata(&mut bytes, "general.architecture", "gemma4");
-        write_u32_metadata(&mut bytes, "general.file_type", 15);
+        write_u32_metadata(&mut bytes, "general.file_type", file_type);
         write_u32_metadata(&mut bytes, "gemma4.block_count", config.block_count as u32);
         write_u32_metadata(
             &mut bytes,
@@ -5611,6 +5685,59 @@ mod tests {
             .filter(|(a, b)| a.to_bits() != b.to_bits())
             .count();
         assert_eq!(differing, 0, "{differing} of {} logits differ", want.len());
+    }
+
+    #[test]
+    fn q8_0_gguf_runs_natively_and_matches_the_dequantized_model() {
+        // Every projection and both embedding tables Q8_0, file type 7 (the
+        // unsloth Q8_0 upload's layout). The lean model must hold no dense
+        // copy of a Q8_0 projection and give the dense model's logits up to
+        // float summation order.
+        let mut cfg = row_valid_tiny_real_shaped_gguf_config();
+        cfg.multimodal = false;
+        cfg.quantization = Gemma4Quantization::Q8_0;
+        let path = tmp_path("q8_0_native");
+        write_tiny_gemma4_gguf_typed(&path, &cfg, [8, 8, 8, 8], 8, 7, true);
+        let lean = load_gemma4_text_model_from_gguf(&path, cfg.clone(), default_kernel_backend())
+            .expect("Q8_0 GGUF text model must load");
+        let (_, all_tensors) =
+            load_gemma4_dequantized_tensors_from_gguf(&path).expect("full dequantized load");
+        let dense = Gemma4TextModel::with_kernel_backend(
+            cfg.clone(),
+            Gemma4TextWeights::from_loaded_tensors(&cfg, all_tensors)
+                .expect("dense weights must build"),
+            default_kernel_backend(),
+        )
+        .expect("dense model must build");
+        let _ = std::fs::remove_file(path);
+
+        for (layer, l) in lean.weights.layers.iter().enumerate() {
+            for (name, w) in [("attn_q", &l.attn_q_w), ("ffn_down", &l.ffn_down_w)] {
+                assert!(
+                    w.is_empty(),
+                    "layer {layer} {name} is native Q8_0: no dense copy"
+                );
+            }
+        }
+        assert!(lean.weights.lm_head_w.is_empty(), "lm_head runs natively");
+
+        let tokens: Vec<TokenId> = (0..12)
+            .map(|i| TokenId(((i * 5 + 1) % cfg.tokenizer_token_count) as u32))
+            .collect();
+        let want = dense
+            .prefill_logits_from(&tokens, 0)
+            .expect("dense prefill");
+        let got = lean.prefill_logits_from(&tokens, 0).expect("lean prefill");
+        let scale = want.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        let worst = want
+            .iter()
+            .zip(&got)
+            .fold(0.0_f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(scale > 0.0, "test is blind: all logits zero");
+        assert!(
+            worst <= 1.0e-4 * scale,
+            "native Q8_0 logits differ from dense by {worst} (scale {scale})"
+        );
     }
 
     #[test]
