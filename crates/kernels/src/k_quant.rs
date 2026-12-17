@@ -25,6 +25,29 @@ pub struct GgmlKQuantMatrixRef<'a> {
     pub data: &'a [u8],
 }
 
+impl GgmlKQuantMatrixRef<'_> {
+    fn row_bytes(&self) -> usize {
+        let block_bytes = match self.kind {
+            GgmlKQuantKind::Q4K => Q4_K_BLOCK_BYTES,
+            GgmlKQuantKind::Q5K => Q5_K_BLOCK_BYTES,
+            GgmlKQuantKind::Q6K => Q6_K_BLOCK_BYTES,
+        };
+        (self.input_features / QK_K) * block_bytes
+    }
+
+    /// The same matrix restricted to output rows `start..start + count`. Each
+    /// output row is stored whole, so a slice of rows is a slice of bytes.
+    pub(crate) fn rows(&self, start: usize, count: usize) -> GgmlKQuantMatrixRef<'_> {
+        let row_bytes = self.row_bytes();
+        GgmlKQuantMatrixRef {
+            input_features: self.input_features,
+            output_features: count,
+            kind: self.kind,
+            data: &self.data[start * row_bytes..(start + count) * row_bytes],
+        }
+    }
+}
+
 pub fn linear_q8_k_k_quant(
     x: &[f32],
     rows: usize,
@@ -32,7 +55,18 @@ pub fn linear_q8_k_k_quant(
     out: &mut [f32],
 ) -> Result<()> {
     validate_k_quant_linear(x, rows, matrix, out)?;
+    linear_q8_k_k_quant_compute(x, rows, matrix, out)
+}
 
+/// The compute body, after validation. Every output cell is one
+/// `vec_dot_*_q8_k` over that output row and that input row's Q8_K blocks, so
+/// computing any subset of cells, on any thread, gives the same bits.
+pub(crate) fn linear_q8_k_k_quant_compute(
+    x: &[f32],
+    rows: usize,
+    matrix: GgmlKQuantMatrixRef<'_>,
+    out: &mut [f32],
+) -> Result<()> {
     match matrix.kind {
         GgmlKQuantKind::Q4K => linear_q8_k_q4_k(x, rows, matrix, out),
         GgmlKQuantKind::Q5K => linear_q8_k_q5_k(x, rows, matrix, out),
@@ -40,7 +74,7 @@ pub fn linear_q8_k_k_quant(
     }
 }
 
-fn validate_k_quant_linear(
+pub(crate) fn validate_k_quant_linear(
     x: &[f32],
     rows: usize,
     matrix: GgmlKQuantMatrixRef<'_>,
@@ -520,6 +554,106 @@ mod tests {
         block[2..4].copy_from_slice(&0x3c00_u16.to_le_bytes());
         block[8] = 1;
         block
+    }
+
+    /// Random K-quant rows with finite, small f16 scales, so every dot product
+    /// is a long, order-sensitive float sum: any change in summation order
+    /// shows up in the low bits.
+    fn random_k_quant(kind: GgmlKQuantKind, outputs: usize, inputs: usize, seed: u64) -> Vec<u8> {
+        let (block_bytes, scale_offsets): (usize, &[usize]) = match kind {
+            GgmlKQuantKind::Q4K => (Q4_K_BLOCK_BYTES, &[0, 2]),
+            GgmlKQuantKind::Q5K => (Q5_K_BLOCK_BYTES, &[0, 2]),
+            GgmlKQuantKind::Q6K => (Q6_K_BLOCK_BYTES, &[208]),
+        };
+        let mut state = seed;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        let mut data: Vec<u8> = (0..outputs * (inputs / QK_K) * block_bytes)
+            .map(|_| next() as u8)
+            .collect();
+        for block in data.chunks_exact_mut(block_bytes) {
+            for &offset in scale_offsets {
+                // f16 exponent 0x08..0x0B: magnitudes around 1e-4 to 1e-3.
+                let bits = 0x2000_u16 | (next() as u16 & 0x0fff);
+                block[offset..offset + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        data
+    }
+
+    fn random_inputs(len: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn threaded_k_quant_linear_matches_serial_bit_for_bit() {
+        use crate::{CpuKernelBackend, CpuKernelMode, KernelBackend};
+        // (rows, inputs, outputs): one decode row split by output columns, a
+        // prefill block split by rows, and an uneven column split.
+        let shapes = [(1, 2560, 10240), (64, 512, 40), (3, 1024, 1031)];
+        for kind in [
+            GgmlKQuantKind::Q4K,
+            GgmlKQuantKind::Q5K,
+            GgmlKQuantKind::Q6K,
+        ] {
+            for (rows, inputs, outputs) in shapes {
+                let data = random_k_quant(kind, outputs, inputs, 11);
+                let x = random_inputs(rows * inputs, 12);
+                let matrix = GgmlKQuantMatrixRef {
+                    input_features: inputs,
+                    output_features: outputs,
+                    kind,
+                    data: &data,
+                };
+                let mut serial = vec![0.0_f32; rows * outputs];
+                CpuKernelBackend::scalar()
+                    .linear_q8_k_k_quant(&x, rows, matrix, &mut serial)
+                    .expect("serial K-quant linear");
+                for threads in [2, 7, 16] {
+                    let backend =
+                        CpuKernelBackend::with_mode_and_threads(CpuKernelMode::Scalar, threads)
+                            .expect("threaded backend");
+                    assert!(backend.cpu_thread_pool().is_some());
+                    let mut via_backend = vec![f32::NAN; rows * outputs];
+                    backend
+                        .linear_q8_k_k_quant(&x, rows, matrix, &mut via_backend)
+                        .expect("threaded K-quant linear");
+                    let mut via_pool = vec![f32::NAN; rows * outputs];
+                    crate::linear_q8_k_k_quant_backend(
+                        backend.cpu_thread_pool(),
+                        &x,
+                        rows,
+                        matrix,
+                        &mut via_pool,
+                    )
+                    .expect("pool K-quant linear");
+                    for (label, threaded) in [("backend", &via_backend), ("pool", &via_pool)] {
+                        let differing = serial
+                            .iter()
+                            .zip(threaded)
+                            .filter(|(a, b)| a.to_bits() != b.to_bits())
+                            .count();
+                        assert_eq!(
+                            differing, 0,
+                            "{kind:?} {rows}x{inputs}->{outputs} on {threads} threads \
+                             ({label}): {differing} outputs differ from serial"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn single_output_matrix(data: &[u8], kind: GgmlKQuantKind) -> GgmlKQuantMatrixRef<'_> {

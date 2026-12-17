@@ -3278,6 +3278,62 @@ fn linear_q8_0_backend(
     }
     Ok(())
 }
+/// K-quant x Q8_K linear on the backend's pool, split like the other linears
+/// (`linear_split`): by output columns or by input rows. Each output cell is
+/// still one whole `vec_dot` over its weight row and its input row's Q8_K
+/// blocks, computed by the serial body on its slice, so no reduction is split
+/// and the result is bit-identical to the serial kernel. A column split
+/// re-quantizes each input row per block; quantization is deterministic, so
+/// that costs time, not bits.
+pub(crate) fn linear_q8_k_k_quant_backend(
+    pool: Option<&rayon::ThreadPool>,
+    x: &[f32],
+    rows: usize,
+    matrix: GgmlKQuantMatrixRef<'_>,
+    out: &mut [f32],
+) -> Result<()> {
+    k_quant::validate_k_quant_linear(x, rows, matrix, out)?;
+    let (inp, outp) = (matrix.input_features, matrix.output_features);
+    // Any compute error would already have surfaced as a validation error,
+    // except a non-finite input, which is the same in every block.
+    let first_error = std::sync::Mutex::new(None);
+    let record = |result: Result<()>| {
+        if let Err(err) = result {
+            first_error
+                .lock()
+                .expect("error slot lock")
+                .get_or_insert(err);
+        }
+    };
+    match (pool, linear_split(rows, inp, outp)) {
+        (Some(pool), LinearSplit::Columns) => {
+            split_columns(pool, rows, outp, out, |c0, cols, block| {
+                record(k_quant::linear_q8_k_k_quant_compute(
+                    x,
+                    rows,
+                    matrix.rows(c0, cols),
+                    block,
+                ));
+            });
+        }
+        (Some(pool), LinearSplit::Rows) => {
+            split_rows(pool, rows, outp, out, |r0, n, block| {
+                record(k_quant::linear_q8_k_k_quant_compute(
+                    &x[r0 * inp..(r0 + n) * inp],
+                    n,
+                    matrix,
+                    block,
+                ));
+            });
+        }
+        _ => return k_quant::linear_q8_k_k_quant_compute(x, rows, matrix, out),
+    }
+    match first_error.into_inner().expect("error slot lock") {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 /// Validate that the host CPU supports the requested mode. AVX2 needs both
 /// the `avx2` and `fma` x86_64 features at runtime; the scalar/optimized
 /// modes have no host requirements.
