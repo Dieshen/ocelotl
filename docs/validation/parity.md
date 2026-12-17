@@ -395,6 +395,62 @@ B2 separates the two runs (x1.10 fails it on all four metrics, clean ocelotl
 on two), but since clean ocelotl fails it too, it cannot be the pass/fail
 line; which floor to use is an open decision, with these numbers.
 
+**Floor decision, 2026-12-17: A plus a regression lock (option C).** The
+contract stays A: the llama.cpp CUDA noise floor on KL divergence plus the
+confident-disagreement count, as above. B was rejected on its measurements:
+
+- B1, llama.cpp CPU at another thread count, is a zero floor. It equals the
+  CPU-against-CPU control, because llama.cpp's CPU numerics do not depend on
+  its thread count, and any second implementation fails it.
+- B2, the pinned source built with MSVC against the release build, is a
+  compiler-to-compiler spread (mean KLD 0.012577, p99 0.110400) about equal to
+  ocelotl's own (0.013163, 0.125803). Clean ocelotl fails it on two metrics,
+  so it cannot be a pass/fail line.
+
+A cannot see a 10% error in one layer (the x1.10 result above). The regression
+lock covers that gap from the other side: it does not compare against
+llama.cpp, it pins today's numbers.
+
+**Regression lock.** `fixtures/gemma4/regression_lock_q4_k_m.json` pins the
+FNV-1a 64 fingerprint of ocelotl's chunk-1 logits on the pinned Q4_K_M upload
+(`fce3a6d084a64bd6`, 512 rows of 262,144 logits, recorded at main after the
+threaded CPU path; identical on 1, 4, 8 and 16 threads). The fixture carries
+chunk 1's llama.cpp token ids, so the check needs only the model file.
+`local_gemma4_q4_k_m_chunk1_logits_match_the_regression_lock` requires the
+fingerprint to match exactly; `tools/verify.ps1 -Mode Full` runs it when the
+model file is present, after checking the file's SHA-256 against the pin, and
+requires the output to show exactly one passing test and the pinned
+fingerprint. Without the model file it prints SKIPPED in a banner and again in
+its final line: a skipped lock is not a run. CI has no model file, so CI
+always reports it skipped; the lock is a local gate, run before merging any
+change to the Gemma4 CPU path or the kernels it uses.
+
+Sabotage, measured on a scratch build that is not committed (each flip
+printed a line when it fired):
+
+| scratch build | chunk-1 fingerprint | lock |
+|---|---|---|
+| sabotage off (control) | `fce3a6d084a64bd6` | pass |
+| layer 20 attention output x1.10 | `687f075d86df664d` | fail |
+| one step of one 4-bit weight (low bit of the first quant byte of `token_embd` row 2) | `0147515331c927c1` | fail |
+| lowest bit of one f32 weight (`output_norm` element 0, now `0x40fd0001`) | `fce3a6d084a64bd6` | pass: the logits are unchanged |
+
+The last row is not a blind spot of the lock but of the model: the final
+hidden state is quantized to 8-bit Q8_K blocks before the quantized lm_head,
+and a one-ulp change to one element (about 1e-7 relative) does not cross a
+rounding boundary, so every logit comes out bit-identical and no check could
+see it. The lock is exact on what it covers: any change of one logit by one
+ulp changes the fingerprint (`logits_fingerprint_is_fnv1a_and_sees_one_ulp`).
+
+**Re-baselining rule.** A PR that changes Gemma4 CPU numerics on purpose (a
+kernel, a reduction order, a quantization path) updates the regression-lock
+fingerprint in that same PR, re-runs the full A gate (all 16 chunks,
+`local_gemma4_q4_k_m_kld_against_llama_cpp_cpu_is_within_the_cuda_noise_floor`),
+and puts the new KL-divergence and confident-disagreement numbers in the PR
+body next to the old ones. A PR that is not meant to change numerics never
+touches the fingerprint; a lock failure there is a bug to find, not a fixture
+to update.
+
 **Reproducing it**: the corpus, prompts, pin and script are in the repository;
 the release assets and artifacts are fetched separately and verified by hash
 (`docs/artifact-preparation.md`).

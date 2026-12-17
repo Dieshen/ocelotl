@@ -35,7 +35,7 @@ earlier.
 | 8 | eight physical cores (`0x5555`) | 183.9 s | 7.38x | `fce3a6d084a64bd6` |
 | 16 | eight cores, both hyperthreads (`0xFFFF`) | 174.4 s | 7.78x | `fce3a6d084a64bd6` |
 
-- **Bit-identity:** one fingerprint over all 511 x 262,144 chunk-1 logits at
+- **Bit-identity:** one fingerprint over all 512 x 262,144 chunk-1 logits (positions 512 to 1023; the last row predicts past the chunk and is fingerprinted, not scored) at
   every thread count, and every chunk-1 KLD statistic (mean, median, p99,
   p99.9, max, top-1, both perplexities) equal to the bit across the four runs.
 - **Tied to the earlier record:** the 1-thread numbers equal the

@@ -1973,6 +1973,94 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         (config, model)
     }
 
+    fn load_q4_k_m_regression_lock() -> serde_json::Value {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join("gemma4")
+            .join("regression_lock_q4_k_m.json");
+        serde_json::from_str(&fs::read_to_string(&path).expect("regression lock must read"))
+            .expect("regression lock must parse")
+    }
+
+    #[test]
+    fn regression_lock_fixture_is_well_formed() {
+        let lock = load_q4_k_m_regression_lock();
+        let tokens = lock["tokens"].as_array().expect("tokens");
+        let first = lock["first_scored_position"].as_u64().unwrap() as usize;
+        assert_eq!(tokens.len(), 1024, "one n_ctx chunk");
+        assert_eq!(
+            first,
+            tokens.len() / 2,
+            "llama-perplexity's first scored position"
+        );
+        assert_eq!(tokens[0], 2, "chunk 1 starts with BOS");
+        let fingerprint = lock["logits_fnv1a64"].as_str().unwrap();
+        assert_eq!(fingerprint.len(), 16);
+        assert!(u64::from_str_radix(fingerprint, 16).is_ok());
+        let pin: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("fixtures")
+                    .join("gemma4")
+                    .join("llama_cpp_reference.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let artifact = &pin["artifacts"][lock["artifact"].as_str().unwrap()];
+        assert_eq!(lock["artifact_sha256"], artifact["sha256"]);
+        assert_eq!(lock["artifact_bytes"], artifact["bytes"]);
+    }
+
+    /// Regression lock (option C): chunk 1 of the KLD corpus through the CPU
+    /// path must give exactly the pinned logits fingerprint. Run by
+    /// `tools/verify.ps1 -Mode Full` when the model file is present, after
+    /// it checks the file's SHA-256; this test checks its byte length.
+    #[test]
+    #[ignore = "requires the pinned Gemma4 Q4_K_M GGUF; run by tools/verify.ps1 -Mode Full"]
+    fn local_gemma4_q4_k_m_chunk1_logits_match_the_regression_lock() {
+        let lock = load_q4_k_m_regression_lock();
+        let model_path = local_gemma4_gguf_path();
+        let bytes = fs::metadata(&model_path)
+            .unwrap_or_else(|err| panic!("{}: {err}", model_path.display()))
+            .len();
+        assert_eq!(
+            bytes,
+            lock["artifact_bytes"].as_u64().unwrap(),
+            "{} is not the pinned {}",
+            model_path.display(),
+            lock["artifact"]
+        );
+        if std::env::var("OCELOTL_GEMMA4_THREADS").is_err() {
+            // SAFETY: set before any thread of this test reads the variable.
+            unsafe { std::env::set_var("OCELOTL_GEMMA4_THREADS", "16") };
+        }
+        let (_, model) = load_text_projected_gemma4_model_with_native_attention(&model_path);
+        let tokens: Vec<TokenId> = lock["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| TokenId(t.as_u64().unwrap() as u32))
+            .collect();
+        let first = lock["first_scored_position"].as_u64().unwrap() as usize;
+        let started = std::time::Instant::now();
+        let logits = model
+            .prefill_logits_from(&tokens, first)
+            .expect("chunk-1 prefill must run");
+        let got = format!("{:016x}", logits_fingerprint(&logits));
+        let want = lock["logits_fnv1a64"].as_str().unwrap();
+        eprintln!(
+            "regression lock: chunk-1 logits fnv1a64 {got} (pinned {want}) in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
+        assert_eq!(
+            got, want,
+            "chunk-1 logits changed. If the change is intended, update \
+             fixtures/gemma4/regression_lock_q4_k_m.json in the same PR and re-run the full \
+             noise-floor gate (docs/validation/parity.md)"
+        );
+    }
+
     /// The CPU backend for the opt-in harnesses: serial by default, or the
     /// scalar kernels on `OCELOTL_GEMMA4_THREADS` threads. Threads split
     /// outputs only, so the logits are bit-identical either way.
