@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use ocelotl_core::{OcelotlError, Result, TokenId, TokenizerError};
+use ocelotl_core::{OcelotlError, Result, TokenizerError};
 use ocelotl_loader::{GgufTokenizerMetadata, inspect_gguf_tokenizer};
 use ocelotl_tokenizer::{GgufBpeTokenizer, GgufBpeTokenizerSpec};
 
@@ -46,6 +46,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
+    use ocelotl_core::TokenId;
     use ocelotl_loader::inspect_gguf;
     use ocelotl_models::gemma::{
         Gemma4Config, Gemma4NativeProjectionKind, Gemma4TextModel, Gemma4TextWeights,
