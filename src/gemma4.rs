@@ -1399,6 +1399,7 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             })
             .unwrap_or(header.n_chunk);
         let mut scores = Vec::with_capacity(header.n_chunk * scored);
+        let mut fingerprints = Vec::new();
         let mut chunk = 0;
         while chunk < chunk_limit {
             let Some(records) = reader.next_chunk().expect("kld chunk must read") else {
@@ -1420,8 +1421,10 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
                 ));
             }
             let so_far = kld::summarize(&scores);
+            let fingerprint = logits_fingerprint(&logits);
+            fingerprints.push(format!("{fingerprint:016x}"));
             eprintln!(
-                "chunk {:2}/{}: {:.1}s  mean KLD {:.6}  max KLD {:.6}  top-1 {:.3}%  PPL {:.4}",
+                "chunk {:2}/{}: {:.1}s  logits fnv1a64 {fingerprint:016x}  mean KLD {:.6}  max KLD {:.6}  top-1 {:.3}%  PPL {:.4}",
                 chunk + 1,
                 header.n_chunk,
                 started.elapsed().as_secs_f64(),
@@ -1436,6 +1439,8 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         let s = kld::summarize(&scores);
         let report = serde_json::json!({
             "chunks": chunk,
+            "threads": model.kernel_backend().cpu_thread_pool().map_or(1, |p| p.current_num_threads()),
+            "logits_fnv1a64": fingerprints,
             "scored_tokens": s.count,
             "mean_kld": s.mean_kld,
             "median_kld": s.median_kld,
@@ -1760,14 +1765,62 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         );
         config.multimodal = false;
         let started = std::time::Instant::now();
-        let model = load_gemma4_text_model_from_gguf(
-            model_path,
-            config.clone(),
-            ocelotl_kernels::default_kernel_backend(),
-        )
-        .expect("Gemma4 text model must load from GGUF");
+        let model =
+            load_gemma4_text_model_from_gguf(model_path, config.clone(), local_cpu_backend())
+                .expect("Gemma4 text model must load from GGUF");
         eprintln!("model loaded in {:.1}s", started.elapsed().as_secs_f64());
         (config, model)
+    }
+
+    /// The CPU backend for the opt-in harnesses: serial by default, or the
+    /// scalar kernels on `OCELOTL_GEMMA4_THREADS` threads. Threads split
+    /// outputs only, so the logits are bit-identical either way.
+    fn local_cpu_backend() -> ocelotl_kernels::SharedKernelBackend {
+        match std::env::var("OCELOTL_GEMMA4_THREADS") {
+            Ok(v) => {
+                let threads: usize = v.parse().expect("OCELOTL_GEMMA4_THREADS must be a count");
+                eprintln!("CPU backend: scalar kernels on {threads} threads");
+                std::sync::Arc::new(
+                    ocelotl_kernels::CpuKernelBackend::with_mode_and_threads(
+                        ocelotl_kernels::CpuKernelMode::Scalar,
+                        threads,
+                    )
+                    .expect("threaded CPU backend must build"),
+                )
+            }
+            Err(_) => ocelotl_kernels::default_kernel_backend(),
+        }
+    }
+
+    /// FNV-1a 64 over the logits' bit patterns: equal fingerprints across two
+    /// runs mean bit-identical logits (barring a 64-bit collision), and any
+    /// single changed bit changes it.
+    fn logits_fingerprint(logits: &[f32]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for value in logits {
+            for byte in value.to_bits().to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        hash
+    }
+
+    #[test]
+    fn logits_fingerprint_is_fnv1a_and_sees_one_ulp() {
+        // FNV-1a 64 of the empty input is the offset basis.
+        assert_eq!(logits_fingerprint(&[]), 0xcbf2_9ce4_8422_2325);
+        // FNV-1a 64 of the four bytes 00 00 80 3f (1.0f32, little-endian).
+        let mut want = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in [0x00_u8, 0x00, 0x80, 0x3f] {
+            want = (want ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        assert_eq!(logits_fingerprint(&[1.0]), want);
+        let one_ulp_up = f32::from_bits(1.0_f32.to_bits() + 1);
+        assert_ne!(
+            logits_fingerprint(&[1.0, 2.0]),
+            logits_fingerprint(&[one_ulp_up, 2.0])
+        );
     }
 
     fn local_gemma4_gguf_path() -> PathBuf {
