@@ -1,20 +1,24 @@
 //! GGUF-packed linear weights on the GPU.
 //!
 //! The raw block bytes stay resident; each call unpacks the matrix into a
-//! transient f32 buffer and runs the ordinary linear kernel on it. The loader's
+//! transient buffer and runs the ordinary linear kernel on it: f16 on tensor
+//! cores where the device has them, else f32. f16 needs activations below
+//! 65,504; place with [`CubeClKernelBackend::without_cmma`] where they are not.
+//! The loader's
 //! `GgufQuantizedRows` is the reference for the block formats, held to this by
 //! `ocelotl-models`' `packed_linear_gpu` test.
+
+use std::sync::Mutex;
 
 use cubecl::prelude::*;
 use ocelotl_core::Result;
 
+use super::decoder_ops::{cell_count, cell_dim};
 use super::{
-    CubeClKernelBackend, GpuDevice, GpuRuntime, WgpuDeviceBuffer, cubecl_wgpu_err,
-    launch_linear_out_by_in_kernel,
+    CmmaF16Weight, CubeClKernelBackend, GpuDevice, GpuRuntime, WgpuDeviceBuffer, cmma_f16_fits,
+    cubecl_wgpu_err, run_linear_cmma_f16, run_linear_d_wgpu,
 };
 use crate::DeviceLinear;
-
-const UNPACK_THREADS: u32 = 256;
 
 /// A block format the GPU can unpack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,11 +59,14 @@ pub(super) struct PackedWeight {
     handle: cubecl::server::Handle,
     words: usize,
     format: PackedFormat,
+    /// Multiply in f16 on tensor cores rather than in f32.
+    tensor_core: bool,
 }
 
 impl CubeClKernelBackend {
     /// Keep a GGUF block-quantized `[out_features][in_features]` matrix packed
-    /// on the device. Run it with `linear_placed_d`.
+    /// on the device. Run it with `linear_placed_d`, in f16 on tensor cores
+    /// unless this backend is `without_cmma` or the device lacks them.
     pub fn place_packed_linear(
         &self,
         format: PackedFormat,
@@ -85,6 +92,7 @@ impl CubeClKernelBackend {
         let mut bytes = data.to_vec();
         bytes.resize(data.len().next_multiple_of(4), 0);
         let client = GpuRuntime::client(&GpuDevice::default());
+        let tensor_core = self.allow_cmma && cmma_f16_fits(&client, out_features, in_features);
         let handle = client.create_from_slice(&bytes);
         Ok(DeviceLinear::backend(
             format.kind(),
@@ -95,6 +103,7 @@ impl CubeClKernelBackend {
                 handle,
                 words: bytes.len() / 4,
                 format,
+                tensor_core,
             },
         ))
     }
@@ -127,7 +136,7 @@ fn half_at(data: &Array<u32>, index: usize) -> f32 {
 }
 
 #[cube(launch_unchecked)]
-fn unpack_q4_k(data: &Array<u32>, out: &mut Array<f32>) {
+fn unpack_q4_k<F: Float>(data: &Array<u32>, out: &mut Array<F>) {
     let pos = ABSOLUTE_POS;
     if pos >= out.len() {
         terminate!();
@@ -147,12 +156,13 @@ fn unpack_q4_k(data: &Array<u32>, out: &mut Array<f32>) {
     // Each 32 bytes hold 64 values: low nibbles first, then high nibbles.
     let packed = byte_at(data, base + 16 + i / 64 * 32 + i % 32);
     let quant = (packed >> ((group as u32 % 2) * 4)) & 0x0f;
-    out[pos] = half_at(data, base) * f32::cast_from(scale) * f32::cast_from(quant)
+    let value = half_at(data, base) * f32::cast_from(scale) * f32::cast_from(quant)
         - half_at(data, base + 2) * f32::cast_from(min);
+    out[pos] = F::cast_from(value);
 }
 
 #[cube(launch_unchecked)]
-fn unpack_q6_k(data: &Array<u32>, out: &mut Array<f32>) {
+fn unpack_q6_k<F: Float>(data: &Array<u32>, out: &mut Array<F>) {
     let pos = ABSOLUTE_POS;
     if pos >= out.len() {
         terminate!();
@@ -168,25 +178,47 @@ fn unpack_q6_k(data: &Array<u32>, out: &mut Array<f32>) {
     let run_bits = run as u32;
     let quant = ((low >> ((run_bits / 2) * 4)) & 0x0f) | (((high >> (run_bits * 2)) & 0x03) << 4);
     let scale = signed_byte(byte_at(data, base + 192 + i / 16));
-    out[pos] = half_at(data, base + 208) * scale * (f32::cast_from(quant) - 32.0);
+    let value = half_at(data, base + 208) * scale * (f32::cast_from(quant) - 32.0);
+    out[pos] = F::cast_from(value);
 }
 
 #[cube(launch_unchecked)]
-fn unpack_q8_0(data: &Array<u32>, out: &mut Array<f32>) {
+fn unpack_q8_0<F: Float>(data: &Array<u32>, out: &mut Array<F>) {
     let pos = ABSOLUTE_POS;
     if pos >= out.len() {
         terminate!();
     }
     let base = pos / 32 * 34;
-    out[pos] = half_at(data, base) * signed_byte(byte_at(data, base + 2 + pos % 32));
+    let value = half_at(data, base) * signed_byte(byte_at(data, base + 2 + pos % 32));
+    out[pos] = F::cast_from(value);
 }
 
-/// Workgroups covering `total` cells with at most 65,535 per axis.
-fn unpack_count(total: usize) -> Result<CubeCount> {
-    let groups = u32::try_from(total.div_ceil(UNPACK_THREADS as usize))
-        .map_err(|_| cubecl_wgpu_err("packed linear is too large to dispatch"))?;
-    let x = groups.min(65_535);
-    Ok(CubeCount::Static(x, groups.div_ceil(x), 1))
+/// Unpack the whole matrix into a fresh `[out][in]` buffer of `F`.
+fn unpack<F: Float + CubeElement>(
+    weight: &PackedWeight,
+    elements: usize,
+) -> Result<cubecl::server::Handle> {
+    let client = &weight.client;
+    let dense = client.empty(elements * size_of::<F>());
+    let (count, dim) = (cell_count(elements)?, cell_dim());
+    // SAFETY: both lengths are the allocated lengths, and every kernel
+    // terminates past `out.len()`; the block count was checked at placement.
+    unsafe {
+        let packed = ArrayArg::from_raw_parts(weight.handle.clone(), weight.words);
+        let out = ArrayArg::from_raw_parts(dense.clone(), elements);
+        match weight.format {
+            PackedFormat::Q4K => {
+                unpack_q4_k::launch_unchecked::<F, GpuRuntime>(client, count, dim, packed, out)
+            }
+            PackedFormat::Q6K => {
+                unpack_q6_k::launch_unchecked::<F, GpuRuntime>(client, count, dim, packed, out)
+            }
+            PackedFormat::Q8_0 => {
+                unpack_q8_0::launch_unchecked::<F, GpuRuntime>(client, count, dim, packed, out)
+            }
+        }
+    }
+    Ok(dense)
 }
 
 pub(super) fn run_packed_linear(
@@ -198,55 +230,34 @@ pub(super) fn run_packed_linear(
     bias_buf: Option<&WgpuDeviceBuffer>,
     out_buf: &WgpuDeviceBuffer,
 ) -> Result<()> {
-    let client = &weight.client;
     let elements = in_features * out_features;
-    let dense = client.empty(elements * size_of::<f32>());
-    let count = unpack_count(elements)?;
-    let dim = CubeDim::new_1d(UNPACK_THREADS);
-    // SAFETY: both lengths are the allocated lengths, and every kernel
-    // terminates past `out.len()`; the block count was checked at placement.
-    unsafe {
-        let packed = ArrayArg::from_raw_parts(weight.handle.clone(), weight.words);
-        let out = ArrayArg::from_raw_parts(dense.clone(), elements);
-        match weight.format {
-            PackedFormat::Q4K => {
-                unpack_q4_k::launch_unchecked::<GpuRuntime>(client, count, dim, packed, out)
-            }
-            PackedFormat::Q6K => {
-                unpack_q6_k::launch_unchecked::<GpuRuntime>(client, count, dim, packed, out)
-            }
-            PackedFormat::Q8_0 => {
-                unpack_q8_0::launch_unchecked::<GpuRuntime>(client, count, dim, packed, out)
-            }
-        }
+    if weight.tensor_core {
+        let dense = CmmaF16Weight {
+            client: weight.client.clone(),
+            handle: unpack::<half::f16>(weight, elements)?,
+        };
+        return run_linear_cmma_f16(
+            x_buf,
+            rows,
+            &dense,
+            in_features,
+            out_features,
+            bias_buf,
+            out_buf,
+        );
     }
-    let (bias, bias_len, has_bias) = match bias_buf {
-        Some(b) => (b.clone_handle(), b.len_f32, true),
-        None => (
-            client.create_from_slice(f32::as_bytes(&[0.0_f32])),
-            1,
-            false,
-        ),
+    let dense = WgpuDeviceBuffer {
+        client: weight.client.clone(),
+        handle: Mutex::new(unpack::<f32>(weight, elements)?),
+        len_f32: elements,
     };
-    let output = client.empty(rows * out_features * size_of::<f32>());
-    launch_linear_out_by_in_kernel::<GpuRuntime>(
-        client,
-        x_buf.clone_handle(),
-        rows * in_features,
-        dense,
-        elements,
-        bias,
-        bias_len,
-        has_bias,
-        output.clone(),
-        rows * out_features,
+    run_linear_d_wgpu(
+        x_buf,
         rows,
         in_features,
+        &dense,
         out_features,
-    )?;
-    *out_buf
-        .handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
-    Ok(())
+        bias_buf,
+        out_buf,
+    )
 }

@@ -40,14 +40,38 @@ fn blocks(count: usize, block_bytes: usize, halves: &[usize], seed: u32) -> Vec<
 
 /// An identity input makes the linear return the unpacked weights themselves.
 fn check(format: PackedFormat, tensor_type: GgmlTensorType, data: Vec<u8>, n: usize, k: usize) {
-    let gpu = CubeClKernelBackend::new_gpu(0);
-    let placed = gpu.place_packed_linear(format, &data, n, k).expect("place");
+    let f16 = CubeClKernelBackend::new_gpu(0);
+    // Exact in f32: two or three roundings, or one fewer where the driver fuses
+    // them. In f16, one more rounding of the weight to 11 bits.
+    let limit = 4.0 * f32::EPSILON;
+    run(
+        &f16.clone().without_cmma(),
+        format,
+        tensor_type,
+        &data,
+        n,
+        k,
+        limit,
+    );
+    run(&f16, format, tensor_type, &data, n, k, 2.0_f32.powi(-11));
+}
+
+fn run(
+    gpu: &CubeClKernelBackend,
+    format: PackedFormat,
+    tensor_type: GgmlTensorType,
+    data: &[u8],
+    n: usize,
+    k: usize,
+    limit: f32,
+) {
+    let placed = gpu.place_packed_linear(format, data, n, k).expect("place");
     assert_eq!(placed.kind(), format.kind());
     let rows = GgufQuantizedRows::new(LoadedGgufKQuantTensorBytes {
         name: "w".into(),
         shape: vec![k, n],
         tensor_type,
-        data,
+        data: data.to_vec(),
     })
     .expect("reference rows");
     let mut want = Vec::new();
@@ -72,11 +96,7 @@ fn check(format: PackedFormat, tensor_type: GgmlTensorType, data: Vec<u8>, n: us
         }
     }
     println!("{format:?} {n}x{k}: worst error {worst:e}, largest weight {peak:e}");
-    // Two or three f32 roundings, or one fewer where the driver fuses them.
-    assert!(
-        worst <= 4.0 * f32::EPSILON * peak,
-        "{format:?}: {worst} of {peak}"
-    );
+    assert!(worst <= limit * peak, "{format:?}: {worst} of {peak}");
 }
 
 #[test]

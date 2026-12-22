@@ -29,9 +29,13 @@ use cubecl::wgpu::{WgpuDevice as GpuDevice, WgpuRuntime as GpuRuntime};
 const CUBECL_BACKEND: &str = "cubecl";
 
 #[cfg(feature = "_gpu")]
+mod decoder_ops;
+#[cfg(feature = "_gpu")]
 mod packed_linear;
 #[cfg(feature = "_gpu")]
 mod transducer_gpu;
+#[cfg(feature = "_gpu")]
+pub use decoder_ops::CausalAttentionShape;
 #[cfg(feature = "_gpu")]
 pub use packed_linear::PackedFormat;
 

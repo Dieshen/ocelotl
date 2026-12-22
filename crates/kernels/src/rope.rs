@@ -298,6 +298,29 @@ pub(crate) fn rope_trig_tables_ggml(
     (cos, sin)
 }
 
+/// [`RopeArithmetic::GgmlX86`]'s cos and sin tables for positions
+/// `0..positions`, each `[positions][head_dim / 2]`: the layout
+/// `CubeClKernelBackend::rope_tables_d` rotates by.
+pub fn rope_tables_ggml(
+    head_dim: usize,
+    positions: usize,
+    theta: f32,
+    freq_factors: Option<&[f32]>,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let half = validate_rope_shape(CPU_BACKEND, head_dim, head_dim)?;
+    if let Some(factors) = freq_factors {
+        validate_rope_freq_factors(CPU_BACKEND, factors, half)?;
+    }
+    let mut cos = Vec::with_capacity(positions * half);
+    let mut sin = Vec::with_capacity(positions * half);
+    for position in 0..positions {
+        let (c, s) = rope_trig_tables_ggml(head_dim, position, theta, freq_factors);
+        cos.extend(c);
+        sin.extend(s);
+    }
+    Ok((cos, sin))
+}
+
 fn rope_err(backend: &'static str, message: impl Into<String>) -> OcelotlError {
     if backend == CPU_BACKEND {
         return kernel_err(message);
