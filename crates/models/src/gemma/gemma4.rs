@@ -24,6 +24,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(feature = "_gpu")]
+pub mod device;
+
 const GEMMA4_ARCHITECTURE: &str = "gemma4";
 const GEMMA4_TEXT_ATTENTION_SCALE: f32 = 1.0;
 const GGUF_FILE_TYPE_Q4_K_M: u32 = 15;
@@ -1516,15 +1519,7 @@ impl Gemma4TextModel {
         tokens: &[TokenId],
         first_position: usize,
     ) -> Result<Vec<f32>> {
-        if first_position >= tokens.len() {
-            return Err(OcelotlError::InvalidRequest(InvalidRequestError {
-                field: "first_position".to_string(),
-                message: format!(
-                    "must be below the token count {} (got {first_position})",
-                    tokens.len()
-                ),
-            }));
-        }
+        validate_first_position(tokens, first_position)?;
         let (logits, _) =
             self.prefill_inner(tokens, false, None, LogitRows::From(first_position))?;
         Ok(logits)
@@ -1572,35 +1567,8 @@ impl Gemma4TextModel {
         layer_limit: Option<usize>,
         logit_rows: LogitRows,
     ) -> Result<(Vec<f32>, Option<Gemma4TextPrefillTrace>)> {
-        if tokens.is_empty() {
-            return Err(OcelotlError::InvalidRequest(InvalidRequestError {
-                field: "tokens".to_string(),
-                message: "Gemma4TextModel::prefill requires at least one token".to_string(),
-            }));
-        }
-
         let cfg = &self.config;
-        if tokens.len() > cfg.context_length {
-            return Err(OcelotlError::InvalidRequest(InvalidRequestError {
-                field: "tokens".to_string(),
-                message: format!(
-                    "prompt length {} exceeds context_length {}",
-                    tokens.len(),
-                    cfg.context_length,
-                ),
-            }));
-        }
-        for (idx, token) in tokens.iter().enumerate() {
-            if (token.0 as usize) >= cfg.tokenizer_token_count {
-                return Err(OcelotlError::InvalidRequest(InvalidRequestError {
-                    field: "tokens".to_string(),
-                    message: format!(
-                        "token id {} at position {} is out of range for tokenizer_token_count {}",
-                        token.0, idx, cfg.tokenizer_token_count,
-                    ),
-                }));
-            }
-        }
+        validate_prompt_tokens(cfg, tokens)?;
 
         let seq = tokens.len();
         let h = cfg.embedding_length;
@@ -2125,6 +2093,51 @@ impl Gemma4TextModel {
 
         Ok((logits, trace))
     }
+}
+
+fn validate_prompt_tokens(cfg: &Gemma4Config, tokens: &[TokenId]) -> Result<()> {
+    if tokens.is_empty() {
+        return Err(OcelotlError::InvalidRequest(InvalidRequestError {
+            field: "tokens".to_string(),
+            message: "Gemma4TextModel::prefill requires at least one token".to_string(),
+        }));
+    }
+
+    if tokens.len() > cfg.context_length {
+        return Err(OcelotlError::InvalidRequest(InvalidRequestError {
+            field: "tokens".to_string(),
+            message: format!(
+                "prompt length {} exceeds context_length {}",
+                tokens.len(),
+                cfg.context_length,
+            ),
+        }));
+    }
+    for (idx, token) in tokens.iter().enumerate() {
+        if (token.0 as usize) >= cfg.tokenizer_token_count {
+            return Err(OcelotlError::InvalidRequest(InvalidRequestError {
+                field: "tokens".to_string(),
+                message: format!(
+                    "token id {} at position {} is out of range for tokenizer_token_count {}",
+                    token.0, idx, cfg.tokenizer_token_count,
+                ),
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn validate_first_position(tokens: &[TokenId], first_position: usize) -> Result<()> {
+    if first_position >= tokens.len() {
+        return Err(OcelotlError::InvalidRequest(InvalidRequestError {
+            field: "first_position".to_string(),
+            message: format!(
+                "must be below the token count {} (got {first_position})",
+                tokens.len()
+            ),
+        }));
+    }
+    Ok(())
 }
 
 /// Which positions `prefill_inner` projects to logits.
