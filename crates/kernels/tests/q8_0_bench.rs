@@ -10,7 +10,8 @@
 use std::time::Instant;
 
 use ocelotl_kernels::{
-    CpuKernelBackend, CpuKernelMode, KernelBackend, Q8_0_BLOCK_BYTES, Q8_0MatrixRef, QK8_0,
+    CpuKernelBackend, CpuKernelMode, KernelBackend, Q8_0_BLOCK_BYTES, Q8_0Activations,
+    Q8_0MatrixRef, QK8_0,
 };
 
 fn values(len: usize, seed: u64) -> Vec<f32> {
@@ -79,7 +80,10 @@ fn q8_0_versus_f32_at_parakeet_shapes() {
                 k.linear_out_by_in(&x, rows, inp, &w, outp, None, &mut out)
                     .unwrap()
             });
-            let q = best(reps, || k.linear_q8_0(&x, rows, m, None, &mut out).unwrap());
+            let q = best(reps, || {
+                k.linear_q8_0(&x, rows, m, Q8_0Activations::F32, None, &mut out)
+                    .unwrap()
+            });
             eprintln!(
                 "{label:<26} {threads:>7} {:>10.1} {:>10.1} {:>6.2}x",
                 f * 1e6,
@@ -137,7 +141,8 @@ fn q8_0_versus_f32_decode_step_cold_weights() {
                     output_features: *o,
                     data: d,
                 };
-                k.linear_q8_0(&x, 1, m, None, &mut q8_out[..*o]).unwrap();
+                k.linear_q8_0(&x, 1, m, Q8_0Activations::F32, None, &mut q8_out[..*o])
+                    .unwrap();
             }
         };
         let (mut f, mut q) = (0.0, 0.0);
@@ -178,7 +183,10 @@ fn q8_0_rows_crossover() {
             k.linear_out_by_in(&x, rows, inp, &w, outp, None, &mut out)
                 .unwrap()
         });
-        let q = best(50, || k.linear_q8_0(&x, rows, m, None, &mut out).unwrap());
+        let q = best(50, || {
+            k.linear_q8_0(&x, rows, m, Q8_0Activations::F32, None, &mut out)
+                .unwrap()
+        });
         eprintln!(
             "crossover rows={rows:>2}  f32 {:>8.1} us  q8_0 {:>8.1} us",
             f * 1e6,

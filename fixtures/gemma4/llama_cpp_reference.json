@@ -20,11 +20,21 @@
     "source": "unsloth/gemma-4-E4B-it-GGUF, the uploads the downstream app ships",
     "gemma-4-E4B-it-Q4_K_M.gguf": {
       "sha256": "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
-      "bytes": 4977171584
+      "bytes": 4977171584,
+      "upstream": {
+        "repository": "unsloth/gemma-4-E4B-it-GGUF",
+        "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+        "verified": "2026-12-17: sha256 and bytes equal the Hugging Face API's LFS oid and size for this file at that revision (metadata only; nothing downloaded)"
+      }
     },
     "gemma-4-E4B-it-Q8_0.gguf": {
       "sha256": "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012",
-      "bytes": 8192953472
+      "bytes": 8192953472,
+      "upstream": {
+        "repository": "unsloth/gemma-4-E4B-it-GGUF",
+        "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+        "verified": "2026-12-17: sha256 and bytes equal the Hugging Face API's LFS oid and size for this file at that revision (metadata only; nothing downloaded)"
+      }
     },
     "supersedes": "bartowski/google_gemma-4-E4B-it-GGUF Q4_K_M at revision c04cb322fd63e347db759a08b6249b867488ccf8. All earlier Gemma4 parity evidence (layer 0, the 42-layer final-logit runs) was on that upload and is not carried over."
   },

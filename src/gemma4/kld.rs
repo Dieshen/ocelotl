@@ -130,10 +130,39 @@ pub(crate) fn record_header(record: &[u16]) -> (f32, f32) {
     (scale, min_log_prob)
 }
 
+/// The one decoding of a stored entry: llama.cpp's base writer keeps
+/// `(log_prob - min_log_prob) / scale` as a u16, so this is its log-probability
+/// (the floor, `min_log_prob`, for a clipped entry `q == 0`). Every reader of a
+/// base record goes through here.
+pub(crate) fn base_log_prob(scale: f32, min_log_prob: f32, q: u16) -> f32 {
+    scale * f32::from(q) + min_log_prob
+}
+
+/// A base record's stored log-probabilities as f32, one per vocabulary entry,
+/// for use as logits. llama.cpp's writer clips everything more than 16 nats
+/// below the top token to the floor (`q == 0`); decoded at the floor, the
+/// ~262k clipped entries would carry about `262144 * e^-16 = 0.03` of
+/// spurious probability and inflate every divergence scored against them, so
+/// they decode to `FLOOR_DROP` nats below the floor instead.
+pub(crate) fn decode_base_record(record: &[u16], n_vocab: usize) -> Vec<f32> {
+    const FLOOR_DROP: f32 = 30.0;
+    let (scale, min_log_prob) = record_header(record);
+    record[4..4 + n_vocab]
+        .iter()
+        .map(|&q| {
+            if q == 0 {
+                min_log_prob - FLOOR_DROP
+            } else {
+                base_log_prob(scale, min_log_prob, q)
+            }
+        })
+        .collect()
+}
+
 /// Negative log-likelihood of `target` under a decoded base record.
 pub(crate) fn base_nll(record: &[u16], target: usize) -> f64 {
     let (scale, min_log_prob) = record_header(record);
-    f64::from(-(scale * f32::from(record[4 + target]) + min_log_prob))
+    f64::from(-base_log_prob(scale, min_log_prob, record[4 + target]))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -172,7 +201,7 @@ pub(crate) fn score_token(logits: &[f32], record: &[u16], target: usize) -> Toke
     let mut imax_base = 0;
     let mut p_log_base_max = 0.0_f32;
     for i in 0..n_vocab {
-        let p_log_base = scale * f32::from(log_probs[i]) + min_log_prob;
+        let p_log_base = base_log_prob(scale, min_log_prob, log_probs[i]);
         if i == 0 || p_log_base > p_log_base_max {
             p_log_base_max = p_log_base;
             imax_base = i;
@@ -325,6 +354,36 @@ mod tests {
             (score.kld - exact).abs() < 1.0e-3 * exact.max(1.0),
             "kld {} vs exact {exact}",
             score.kld
+        );
+    }
+
+    #[test]
+    fn decoded_record_round_trips_log_probabilities_within_one_step() {
+        let logits = sample_logits(0.7, 97);
+        let record = encode_base_record(&logits);
+        let decoded = decode_base_record(&record, logits.len());
+        let exact = log_softmax(&logits);
+        let (scale, min_log_prob) = record_header(&record);
+        let mut clipped = 0;
+        for (i, (&d, &e)) in decoded.iter().zip(&exact).enumerate() {
+            if record[4 + i] == 0 {
+                // At the writer's floor: dropped far below it, so the clipped
+                // tail carries no probability.
+                clipped += 1;
+                assert!(
+                    d < min_log_prob - 20.0,
+                    "entry {i}: clipped entry decoded {d}"
+                );
+            } else {
+                assert!(
+                    (f64::from(d) - e).abs() <= f64::from(scale),
+                    "entry {i}: decoded {d}, exact {e}, step {scale}"
+                );
+            }
+        }
+        assert!(
+            clipped >= 1 && clipped < logits.len(),
+            "both kinds of entry checked"
         );
     }
 

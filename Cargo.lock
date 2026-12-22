@@ -1883,6 +1883,7 @@ dependencies = [
  "half",
  "ocelotl-core",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]

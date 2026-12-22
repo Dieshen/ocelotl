@@ -1,0 +1,31 @@
+{
+  "cuda_disagreements": 201,
+  "cuda_max_flipped_lead_nats_information_only": 2.027862973511219,
+  "cuda_top1_agreement_pct_from_stored_records": 97.54158512720157,
+  "fixture_version": 1,
+  "model": "gemma-4-E4B-it-Q8_0.gguf",
+  "name": "gemma4_q8_0_confident_disagreement",
+  "rule": "At each threshold X, the judged backend's count of positions where its top-1 differs from llama.cpp CPU's and CPU's top-1 lead exceeds X must be at most cuda_count + 2*sqrt(cuda_count). X is a percentile of CPU's lead over the positions where llama.cpp CUDA's top-1 differs. The percentile grid and the 2-sigma margin are chosen, not measured.",
+  "scored_tokens": 8176,
+  "source": "llama.cpp b11606 CPU --kl-divergence-base (reference) and CUDA 13.4 -ngl 99 --kl-divergence-base, same corpus, chunks and settings as noise_floor_q8_0.json; top-1 and lead read from the stored 16-bit log-probabilities",
+  "thresholds": [
+    {
+      "allowed": 120.0,
+      "cpu_lead_nats": 0.05908293277025223,
+      "cuda_count": 100,
+      "percentile": 50
+    },
+    {
+      "allowed": 28.94427190999916,
+      "cpu_lead_nats": 0.21509117260575294,
+      "cuda_count": 20,
+      "percentile": 90
+    },
+    {
+      "allowed": 4.82842712474619,
+      "cpu_lead_nats": 0.4631418325006962,
+      "cuda_count": 2,
+      "percentile": 99
+    }
+  ]
+}

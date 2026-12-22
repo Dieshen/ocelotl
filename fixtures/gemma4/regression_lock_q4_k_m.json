@@ -1034,7 +1034,7 @@
     1161,
     531
   ],
-  "logits_fnv1a64": "fce3a6d084a64bd6",
+  "logits_fnv1a64": "b50dd727094f2b00",
   "fingerprint_covers": "logits rows for positions first_scored_position ..= n_ctx-1, row-major f32 bit patterns, little-endian",
-  "recorded": "2026-12-17, main after the threaded CPU path (#28); equal across 1, 4, 8 and 16 threads"
+  "recorded": "2026-12-22, x86_64-pc-windows-msvc; chunk 1 of the full Q4_K_M gate run of that date (16 threads), after the ggml-matched BF16 and RoPE arithmetic. Replaces fce3a6d084a64bd6"
 }

@@ -64,10 +64,62 @@ pub fn rope_apply_inplace(
     position: usize,
     theta: f32,
 ) -> Result<()> {
-    let half = validate_rope_shape(CPU_BACKEND, x.len(), head_dim)?;
-    let (cos, sin) = rope_trig_tables(head_dim, position, theta);
-    apply_rope_tables(x, head_dim, half, &cos, &sin);
+    rope_apply_inplace_with_arithmetic(
+        x,
+        head_dim,
+        position,
+        theta,
+        None,
+        RopeArithmetic::Reference,
+    )
+}
 
+/// How a RoPE computes its angles and rotation. Chosen by each caller; there
+/// is no default and no global setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RopeArithmetic {
+    /// `inv_freq_i = theta^(-2i / head_dim)` per pair, rotation as separate
+    /// multiplies and adds (the module-level formula).
+    Reference,
+    /// llama.cpp b11606's NEOX RoPE as its Windows x64 release computes it
+    /// (built by clang, linking the Windows UCRT): the angle built by repeated
+    /// multiplication (`rope_trig_tables_ggml`) and each rotation line
+    /// contracted by clang to one fused multiply-add, which ocelotl writes
+    /// out as `mul_add` (`apply_rope_tables_ggml`). The remaining platform
+    /// dependency is `f32::cos`/`sin`/`powf`: on `x86_64-pc-windows-msvc` they
+    /// gave the same bits as the UCRT's `cosf`/`sinf`/`powf` the release calls
+    /// (`fixtures/kernels/rope_neox_ggml_b11606.json`). Other targets run the
+    /// same code with their own libm, so bits may differ in the last place.
+    GgmlX86,
+}
+
+/// RoPE in place with an explicit [`RopeArithmetic`], optionally with
+/// per-pair frequency factors (`freq_factors[i]` divides pair `i`'s frequency).
+pub fn rope_apply_inplace_with_arithmetic(
+    x: &mut [f32],
+    head_dim: usize,
+    position: usize,
+    theta: f32,
+    freq_factors: Option<&[f32]>,
+    arithmetic: RopeArithmetic,
+) -> Result<()> {
+    let half = validate_rope_shape(CPU_BACKEND, x.len(), head_dim)?;
+    if let Some(factors) = freq_factors {
+        validate_rope_freq_factors(CPU_BACKEND, factors, half)?;
+    }
+    match arithmetic {
+        RopeArithmetic::Reference => {
+            let (cos, sin) = match freq_factors {
+                Some(factors) => rope_trig_tables_with_factors(head_dim, position, theta, factors),
+                None => rope_trig_tables(head_dim, position, theta),
+            };
+            apply_rope_tables(x, head_dim, half, &cos, &sin);
+        }
+        RopeArithmetic::GgmlX86 => {
+            let (cos, sin) = rope_trig_tables_ggml(head_dim, position, theta, freq_factors);
+            apply_rope_tables_ggml(x, head_dim, &cos, &sin);
+        }
+    }
     Ok(())
 }
 
@@ -82,12 +134,14 @@ pub fn rope_apply_inplace_with_factors(
     theta: f32,
     freq_factors: &[f32],
 ) -> Result<()> {
-    let half = validate_rope_shape(CPU_BACKEND, x.len(), head_dim)?;
-    validate_rope_freq_factors(CPU_BACKEND, freq_factors, half)?;
-    let (cos, sin) = rope_trig_tables_with_factors(head_dim, position, theta, freq_factors);
-    apply_rope_tables(x, head_dim, half, &cos, &sin);
-
-    Ok(())
+    rope_apply_inplace_with_arithmetic(
+        x,
+        head_dim,
+        position,
+        theta,
+        Some(freq_factors),
+        RopeArithmetic::Reference,
+    )
 }
 
 fn apply_rope_tables(x: &mut [f32], head_dim: usize, half: usize, cos: &[f32], sin: &[f32]) {
@@ -202,6 +256,45 @@ fn rope_trig_tables_with_factors(
         sin.push(angle.sin());
     }
 
+    (cos, sin)
+}
+
+/// ggml's NEOX `rotate_pairs` as the b11606 x86 release computes it: the
+/// compiler contracted each line to one fused multiply-add,
+/// `lo = fma(x0, cos, -(x1 * sin))`, `hi = fma(x0, sin, x1 * cos)`.
+pub(crate) fn apply_rope_tables_ggml(x: &mut [f32], head_dim: usize, cos: &[f32], sin: &[f32]) {
+    let half = head_dim / 2;
+    for head in x.chunks_exact_mut(head_dim) {
+        for i in 0..half {
+            let (x0, x1) = (head[i], head[i + half]);
+            head[i] = x0.mul_add(cos[i], -(x1 * sin[i]));
+            head[i + half] = x0.mul_add(sin[i], x1 * cos[i]);
+        }
+    }
+}
+
+/// ggml's `ggml_rope_cache_init` for NEOX RoPE with `freq_scale` 1 and
+/// `ext_factor` 0: `theta_scale = powf(base, -2 / head_dim)` once, then the
+/// angle is built by repeated multiplication (`theta *= theta_scale`), divided
+/// by the pair's frequency factor, and passed to `cosf`/`sinf`.
+pub(crate) fn rope_trig_tables_ggml(
+    head_dim: usize,
+    position: usize,
+    theta: f32,
+    freq_factors: Option<&[f32]>,
+) -> (Vec<f32>, Vec<f32>) {
+    let half = head_dim / 2;
+    let theta_scale = theta.powf(-2.0_f32 / head_dim as f32);
+    let mut angle_base = position as f32;
+    let mut cos = Vec::with_capacity(half);
+    let mut sin = Vec::with_capacity(half);
+    for i in 0..half {
+        let factor = freq_factors.map_or(1.0, |f| f[i]);
+        let angle = angle_base / factor;
+        cos.push(angle.cos());
+        sin.push(angle.sin());
+        angle_base *= theta_scale;
+    }
     (cos, sin)
 }
 
@@ -416,5 +509,64 @@ mod tests {
         let err = rope_apply_inplace_with_factors(&mut x, 4, 1, 10_000.0, &[1.0, 0.0])
             .expect_err("zero factor must be rejected");
         assert!(matches!(err, OcelotlError::Kernel(_)));
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(all(windows, target_env = "msvc")),
+        ignore = "the reference calls the Windows UCRT's cosf/sinf; this target's libm may differ"
+    )]
+    fn ggml_order_rope_matches_ggml_bit_for_bit() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/kernels/rope_neox_ggml_b11606.json");
+        let fixture: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json");
+        let bits = |v: &serde_json::Value| -> Vec<u32> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n.as_u64().unwrap() as u32)
+                .collect()
+        };
+        for case in fixture["cases"].as_array().unwrap() {
+            let head_dim = case["head_dim"].as_u64().unwrap() as usize;
+            let n_head = case["n_head"].as_u64().unwrap() as usize;
+            let base = f32::from_bits(case["freq_base_f32_bits"].as_u64().unwrap() as u32);
+            let factors: Option<Vec<f32>> = case["freq_factors_f32_bits"].as_array().map(|_| {
+                bits(&case["freq_factors_f32_bits"])
+                    .into_iter()
+                    .map(f32::from_bits)
+                    .collect()
+            });
+            let x: Vec<f32> = bits(&case["x_f32_bits"])
+                .into_iter()
+                .map(f32::from_bits)
+                .collect();
+            let want = bits(&case["expected_f32_bits"]);
+            let row = head_dim * n_head;
+            for (p, position) in case["positions"].as_array().unwrap().iter().enumerate() {
+                let position = position.as_u64().unwrap() as usize;
+                let mut got = x[p * row..(p + 1) * row].to_vec();
+                rope_apply_inplace_with_arithmetic(
+                    &mut got,
+                    head_dim,
+                    position,
+                    base,
+                    factors.as_deref(),
+                    RopeArithmetic::GgmlX86,
+                )
+                .expect("rope");
+                let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                let differing = got
+                    .iter()
+                    .zip(&want[p * row..(p + 1) * row])
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(
+                    differing, 0,
+                    "head_dim {head_dim} position {position}: {differing}/{row} values differ from ggml's RoPE"
+                );
+            }
+        }
     }
 }

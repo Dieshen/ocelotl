@@ -8,7 +8,11 @@
 use ocelotl_core::{
     InvalidModelError, InvalidRequestError, OcelotlError, Result, TokenId, UnsupportedError,
 };
-use ocelotl_kernels::{GgmlKQuantKind, GgmlKQuantMatrixRef, KernelBackend, default_kernel_backend};
+use ocelotl_kernels::{
+    Bf16Activations, Bf16MatrixRef, GgmlKQuantKind, GgmlKQuantMatrixRef, KernelBackend,
+    Q8_0_BLOCK_BYTES, Q8_0Activations, Q8_0MatrixRef, QK8_0, RopeArithmetic,
+    default_kernel_backend,
+};
 use ocelotl_loader::{
     GgmlTensorType, GgufManifest, GgufMetadataType, GgufMetadataValue, GgufQuantizedRows,
     GgufTensorEntry, LoadedGgufKQuantTensorBytes, LoadedTensor, SupportedDtype, inspect_gguf,
@@ -23,6 +27,8 @@ use std::{
 const GEMMA4_ARCHITECTURE: &str = "gemma4";
 const GEMMA4_TEXT_ATTENTION_SCALE: f32 = 1.0;
 const GGUF_FILE_TYPE_Q4_K_M: u32 = 15;
+/// llama.cpp `LLAMA_FTYPE_MOSTLY_Q8_0`.
+const GGUF_FILE_TYPE_Q8_0: u32 = 7;
 const GGML_K_QUANT_BLOCK_ELEMENTS: usize = 256;
 const GGML_Q4_K_BLOCK_BYTES: usize = 144;
 const GGML_Q5_K_BLOCK_BYTES: usize = 176;
@@ -32,6 +38,7 @@ const GGML_Q6_K_BLOCK_BYTES: usize = 210;
 pub enum Gemma4Quantization {
     Unquantized,
     Q4KM,
+    Q8_0,
     FileType(u32),
 }
 
@@ -40,6 +47,7 @@ impl Gemma4Quantization {
         match file_type {
             0 => Self::Unquantized,
             GGUF_FILE_TYPE_Q4_K_M => Self::Q4KM,
+            GGUF_FILE_TYPE_Q8_0 => Self::Q8_0,
             other => Self::FileType(other),
         }
     }
@@ -48,6 +56,7 @@ impl Gemma4Quantization {
         match self {
             Self::Unquantized => "unquantized".to_string(),
             Self::Q4KM => "q4_k_m".to_string(),
+            Self::Q8_0 => "q8_0".to_string(),
             Self::FileType(file_type) => format!("gguf_file_type_{file_type}"),
         }
     }
@@ -87,7 +96,7 @@ impl Gemma4Config {
     pub fn requires_dequant_policy(&self) -> bool {
         matches!(
             self.quantization,
-            Gemma4Quantization::Q4KM | Gemma4Quantization::FileType(_)
+            Gemma4Quantization::Q4KM | Gemma4Quantization::Q8_0 | Gemma4Quantization::FileType(_)
         ) || self.has_quantized_tensors
     }
 
@@ -101,7 +110,9 @@ impl Gemma4Config {
             requested.push("multimodal".to_string());
         }
         match (&self.quantization, self.has_quantized_tensors) {
-            (Gemma4Quantization::Unquantized, false) | (Gemma4Quantization::Q4KM, true) => {}
+            (Gemma4Quantization::Unquantized, false)
+            | (Gemma4Quantization::Q4KM, true)
+            | (Gemma4Quantization::Q8_0, true) => {}
             (Gemma4Quantization::Unquantized, true) => {
                 requested
                     .push("quantization_metadata=unquantized_with_quantized_tensors".to_string());
@@ -109,6 +120,9 @@ impl Gemma4Config {
             (Gemma4Quantization::Q4KM, false) => {
                 requested
                     .push("quantization_metadata=q4_k_m_without_quantized_tensors".to_string());
+            }
+            (Gemma4Quantization::Q8_0, false) => {
+                requested.push("quantization_metadata=q8_0_without_quantized_tensors".to_string());
             }
             (Gemma4Quantization::FileType(_), _) => {
                 requested.push(format!("quantization={}", self.quantization.label()));
@@ -874,8 +888,9 @@ pub struct Gemma4TextWeights {
     pub token_embd: Vec<f32>,
     /// `[vocab, block_count * embedding_length_per_layer_input]`.
     pub per_layer_token_embd: Vec<f32>,
-    /// `[hidden, block_count * embedding_length_per_layer_input]`.
-    pub per_layer_model_proj_w: Vec<f32>,
+    /// Raw BF16 bits (the only type the loader accepts for it), in GGUF
+    /// order: `[block_count * embedding_length_per_layer_input][hidden]`.
+    pub per_layer_model_proj_bf16: Vec<u16>,
     /// `[embedding_length_per_layer_input]`.
     pub per_layer_proj_norm_w: Vec<f32>,
     /// `[rope_dimension_count / 2]`.
@@ -894,6 +909,8 @@ pub enum Gemma4NativeProjectionKind {
     Q4K,
     Q5K,
     Q6K,
+    /// ggml `block_q8_0`: 32 int8 quants and an f16 scale per block.
+    Q8_0,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -903,7 +920,7 @@ pub struct Gemma4NativeProjection {
     pub input_features: usize,
     /// GGUF logical output width.
     pub output_features: usize,
-    /// Raw GGUF K-quant bytes in output-row order.
+    /// Raw GGUF quantized bytes (K-quant or Q8_0) in output-row order.
     pub data: Vec<u8>,
 }
 
@@ -974,16 +991,43 @@ impl Gemma4NativeTextProjections {
 }
 
 impl Gemma4NativeProjection {
-    fn kernel_matrix(&self) -> GgmlKQuantMatrixRef<'_> {
-        GgmlKQuantMatrixRef {
+    /// `out = x W` with the weights kept quantized: K-quants against Q8_K
+    /// activations, Q8_0 through the backend's Q8_0 linear.
+    fn project(
+        &self,
+        kernels: &dyn KernelBackend,
+        x: &[f32],
+        rows: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let k_quant = |kind| GgmlKQuantMatrixRef {
             input_features: self.input_features,
             output_features: self.output_features,
-            kind: match self.kind {
-                Gemma4NativeProjectionKind::Q4K => GgmlKQuantKind::Q4K,
-                Gemma4NativeProjectionKind::Q5K => GgmlKQuantKind::Q5K,
-                Gemma4NativeProjectionKind::Q6K => GgmlKQuantKind::Q6K,
-            },
+            kind,
             data: &self.data,
+        };
+        match self.kind {
+            Gemma4NativeProjectionKind::Q4K => {
+                kernels.linear_q8_k_k_quant(x, rows, k_quant(GgmlKQuantKind::Q4K), out)
+            }
+            Gemma4NativeProjectionKind::Q5K => {
+                kernels.linear_q8_k_k_quant(x, rows, k_quant(GgmlKQuantKind::Q5K), out)
+            }
+            Gemma4NativeProjectionKind::Q6K => {
+                kernels.linear_q8_k_k_quant(x, rows, k_quant(GgmlKQuantKind::Q6K), out)
+            }
+            Gemma4NativeProjectionKind::Q8_0 => kernels.linear_q8_0(
+                x,
+                rows,
+                Q8_0MatrixRef {
+                    input_features: self.input_features,
+                    output_features: self.output_features,
+                    data: &self.data,
+                },
+                Q8_0Activations::QuantizedQ8_0,
+                None,
+                out,
+            ),
         }
     }
 }
@@ -1074,8 +1118,8 @@ impl Gemma4TextWeights {
                 Gemma4TensorKind::BF16,
             ),
         )?;
-        let per_layer_model_proj_w =
-            gguf_matrix_to_ocelotl_weight(&per_layer_model_proj_gguf, h, per_layer_width);
+        let per_layer_model_proj_bf16 =
+            bf16_bits_of_exact_values("per_layer_model_proj.weight", &per_layer_model_proj_gguf)?;
         let per_layer_proj_norm_w = take_text_tensor(
             &mut by_name,
             tensor_spec("per_layer_proj_norm.weight", &[epl], Gemma4TensorKind::F32),
@@ -1216,7 +1260,7 @@ impl Gemma4TextWeights {
         Ok(Self {
             token_embd,
             per_layer_token_embd,
-            per_layer_model_proj_w,
+            per_layer_model_proj_bf16,
             per_layer_proj_norm_w,
             rope_freqs,
             layers,
@@ -1370,6 +1414,7 @@ impl Gemma4TextModel {
         tokens: &[TokenId],
         scaled_hidden: &[f32],
         eps: f32,
+        named_tensors: &mut Option<BTreeMap<String, Vec<f32>>>,
     ) -> Result<Vec<f32>> {
         let seq = tokens.len();
         let h = self.config.embedding_length;
@@ -1401,11 +1446,15 @@ impl Gemma4TextModel {
         }
 
         let mut projected = vec![0.0_f32; seq * per_layer_width];
-        self.kernels.matmul(
+        self.kernels.linear_bf16(
             scaled_hidden,
-            (seq, h),
-            &self.weights.per_layer_model_proj_w,
-            (h, per_layer_width),
+            seq,
+            Bf16MatrixRef {
+                input_features: h,
+                output_features: per_layer_width,
+                data: &self.weights.per_layer_model_proj_bf16,
+            },
+            Bf16Activations::RoundedBf16,
             &mut projected,
         )?;
         let projection_scale = 1.0_f32 / (h as f32).sqrt();
@@ -1422,6 +1471,7 @@ impl Gemma4TextModel {
             eps,
             &mut projected_norm,
         )?;
+        trace_named_tensor(named_tensors, "per_layer_proj", &projected_norm);
 
         let input_scale = 1.0_f32 / 2.0_f32.sqrt();
         for (dst, projected) in token_inputs.iter_mut().zip(projected_norm.iter()) {
@@ -1440,8 +1490,7 @@ impl Gemma4TextModel {
         out: &mut [f32],
     ) -> Result<()> {
         if let Some(native) = projection.native {
-            self.kernels
-                .linear_q8_k_k_quant(x, seq, native.kernel_matrix(), out)
+            native.project(self.kernels.as_ref(), x, seq, out)
         } else {
             self.kernels.matmul(
                 x,
@@ -1586,7 +1635,9 @@ impl Gemma4TextModel {
         }
         let mut named_tensors = collect_trace.then(BTreeMap::new);
         trace_named_tensor(&mut named_tensors, "inp_scaled", &hidden);
-        let per_layer_inputs = self.build_per_layer_inputs(tokens, &hidden, eps)?;
+        let per_layer_inputs =
+            self.build_per_layer_inputs(tokens, &hidden, eps, &mut named_tensors)?;
+        trace_named_tensor(&mut named_tensors, "inp_per_layer", &per_layer_inputs);
 
         let mut norm_buf = vec![0.0_f32; seq * h];
         let mut o_buf = vec![0.0_f32; seq * h];
@@ -1622,9 +1673,11 @@ impl Gemma4TextModel {
 
             self.kernels
                 .rmsnorm(&hidden, seq, h, &layer.attn_norm_w, eps, &mut norm_buf)?;
-            if layer_idx == 0 {
-                trace_named_tensor(&mut named_tensors, "attn_norm-0", &norm_buf);
-            }
+            trace_named_tensor(
+                &mut named_tensors,
+                &format!("attn_norm-{layer_idx}"),
+                &norm_buf,
+            );
             self.project_linear(
                 Gemma4Projection {
                     native: self
@@ -1641,9 +1694,7 @@ impl Gemma4TextModel {
                 h,
                 &mut q_buf,
             )?;
-            if layer_idx == 0 {
-                trace_named_tensor(&mut named_tensors, "Qcur-0", &q_buf);
-            }
+            trace_named_tensor(&mut named_tensors, &format!("Qcur-{layer_idx}"), &q_buf);
 
             self.kernels.rmsnorm(
                 &q_buf,
@@ -1653,32 +1704,29 @@ impl Gemma4TextModel {
                 eps,
                 &mut q_norm_buf,
             )?;
-            if layer_idx == 0 {
-                trace_named_tensor(&mut named_tensors, "Qcur_normed-0", &q_norm_buf);
-            }
+            trace_named_tensor(
+                &mut named_tensors,
+                &format!("Qcur_normed-{layer_idx}"),
+                &q_norm_buf,
+            );
 
             for pos in 0..seq {
                 let q_start = pos * q_out;
-                if is_global_attention {
-                    self.kernels.rope_apply_inplace_with_factors(
-                        &mut q_norm_buf[q_start..q_start + q_out],
-                        head_dim,
-                        pos,
-                        theta,
-                        &self.weights.rope_freqs,
-                    )?;
-                } else {
-                    self.kernels.rope_apply_inplace(
-                        &mut q_norm_buf[q_start..q_start + q_out],
-                        head_dim,
-                        pos,
-                        theta,
-                    )?;
-                }
+                // Global layers use rope_freqs, SWA layers none, as llama.cpp does.
+                self.kernels.rope_apply_inplace_with_arithmetic(
+                    &mut q_norm_buf[q_start..q_start + q_out],
+                    head_dim,
+                    pos,
+                    theta,
+                    is_global_attention.then_some(self.weights.rope_freqs.as_slice()),
+                    RopeArithmetic::GgmlX86,
+                )?;
             }
-            if layer_idx == 0 {
-                trace_named_tensor(&mut named_tensors, "Qcur_pos-0", &q_norm_buf);
-            }
+            trace_named_tensor(
+                &mut named_tensors,
+                &format!("Qcur_pos-{layer_idx}"),
+                &q_norm_buf,
+            );
 
             let mut produced_kv = None;
             let (k_for_attention, v_for_attention) = if let Some(source_layer) =
@@ -1728,9 +1776,7 @@ impl Gemma4TextModel {
                     h,
                     &mut k_buf,
                 )?;
-                if layer_idx == 0 {
-                    trace_named_tensor(&mut named_tensors, "Kcur-0", &k_buf);
-                }
+                trace_named_tensor(&mut named_tensors, &format!("Kcur-{layer_idx}"), &k_buf);
                 self.project_linear(
                     Gemma4Projection {
                         native: self
@@ -1747,9 +1793,7 @@ impl Gemma4TextModel {
                     h,
                     &mut v_buf,
                 )?;
-                if layer_idx == 0 {
-                    trace_named_tensor(&mut named_tensors, "Vcur-0", &v_buf);
-                }
+                trace_named_tensor(&mut named_tensors, &format!("Vcur-{layer_idx}"), &v_buf);
                 self.kernels.rmsnorm(
                     &k_buf,
                     seq * kv_heads,
@@ -1758,31 +1802,28 @@ impl Gemma4TextModel {
                     eps,
                     &mut k_norm_buf,
                 )?;
-                if layer_idx == 0 {
-                    trace_named_tensor(&mut named_tensors, "Kcur_normed-0", &k_norm_buf);
-                }
+                trace_named_tensor(
+                    &mut named_tensors,
+                    &format!("Kcur_normed-{layer_idx}"),
+                    &k_norm_buf,
+                );
                 for pos in 0..seq {
                     let k_start = pos * k_out;
-                    if is_global_attention {
-                        self.kernels.rope_apply_inplace_with_factors(
-                            &mut k_norm_buf[k_start..k_start + k_out],
-                            head_dim,
-                            pos,
-                            theta,
-                            &self.weights.rope_freqs,
-                        )?;
-                    } else {
-                        self.kernels.rope_apply_inplace(
-                            &mut k_norm_buf[k_start..k_start + k_out],
-                            head_dim,
-                            pos,
-                            theta,
-                        )?;
-                    }
+                    // Global layers use rope_freqs, SWA layers none, as llama.cpp does.
+                    self.kernels.rope_apply_inplace_with_arithmetic(
+                        &mut k_norm_buf[k_start..k_start + k_out],
+                        head_dim,
+                        pos,
+                        theta,
+                        is_global_attention.then_some(self.weights.rope_freqs.as_slice()),
+                        RopeArithmetic::GgmlX86,
+                    )?;
                 }
-                if layer_idx == 0 {
-                    trace_named_tensor(&mut named_tensors, "Kcur_pos-0", &k_norm_buf);
-                }
+                trace_named_tensor(
+                    &mut named_tensors,
+                    &format!("Kcur_pos-{layer_idx}"),
+                    &k_norm_buf,
+                );
                 let v_norm_w = vec![1.0_f32; head_dim];
                 self.kernels.rmsnorm(
                     &v_buf,
@@ -1792,9 +1833,11 @@ impl Gemma4TextModel {
                     eps,
                     &mut v_norm_buf,
                 )?;
-                if layer_idx == 0 {
-                    trace_named_tensor(&mut named_tensors, "Vcur_normed-0", &v_norm_buf);
-                }
+                trace_named_tensor(
+                    &mut named_tensors,
+                    &format!("Vcur_normed-{layer_idx}"),
+                    &v_norm_buf,
+                );
                 produced_kv = Some(Gemma4LayerKvActivations {
                     attention,
                     k: k_norm_buf,
@@ -1839,9 +1882,11 @@ impl Gemma4TextModel {
             if shared_kv_source_layer.is_none() {
                 layer_kv_activations[layer_idx] = produced_kv;
             }
-            if layer_idx == 0 {
-                trace_named_tensor(&mut named_tensors, "kqv_out-0", &attn_out);
-            }
+            trace_named_tensor(
+                &mut named_tensors,
+                &format!("kqv_out-{layer_idx}"),
+                &attn_out,
+            );
 
             self.project_linear(
                 Gemma4Projection {
@@ -1859,9 +1904,11 @@ impl Gemma4TextModel {
                 q_out,
                 &mut o_buf,
             )?;
-            if layer_idx == 0 {
-                trace_named_tensor(&mut named_tensors, "attn_output_proj-0", &o_buf);
-            }
+            trace_named_tensor(
+                &mut named_tensors,
+                &format!("attn_output_proj-{layer_idx}"),
+                &o_buf,
+            );
             self.kernels.rmsnorm(
                 &o_buf,
                 seq,
@@ -1870,21 +1917,27 @@ impl Gemma4TextModel {
                 eps,
                 &mut post_norm_buf,
             )?;
-            if layer_idx == 0 {
-                trace_named_tensor(&mut named_tensors, "attn_post_norm-0", &post_norm_buf);
-            }
+            trace_named_tensor(
+                &mut named_tensors,
+                &format!("attn_post_norm-{layer_idx}"),
+                &post_norm_buf,
+            );
             self.kernels
                 .vec_add(&residual_buf, &post_norm_buf, &mut hidden)?;
-            if layer_idx == 0 {
-                trace_named_tensor(&mut named_tensors, "attn_out-0", &hidden);
-            }
+            trace_named_tensor(
+                &mut named_tensors,
+                &format!("attn_out-{layer_idx}"),
+                &hidden,
+            );
 
             residual_buf.copy_from_slice(&hidden);
             self.kernels
                 .rmsnorm(&hidden, seq, h, &layer.ffn_norm_w, eps, &mut norm_buf)?;
-            if layer_idx == 0 {
-                trace_named_tensor(&mut named_tensors, "ffn_norm-0", &norm_buf);
-            }
+            trace_named_tensor(
+                &mut named_tensors,
+                &format!("ffn_norm-{layer_idx}"),
+                &norm_buf,
+            );
             self.project_linear(
                 Gemma4Projection {
                     native: self.native_text.ffn_gate[layer_idx].as_ref(),
@@ -1922,9 +1975,11 @@ impl Gemma4TextModel {
                 f,
                 &mut mlp_out,
             )?;
-            if layer_idx == 0 {
-                trace_named_tensor(&mut named_tensors, "ffn_out-0", &mlp_out);
-            }
+            trace_named_tensor(
+                &mut named_tensors,
+                &format!("ffn_out-{layer_idx}"),
+                &mlp_out,
+            );
             self.kernels.rmsnorm(
                 &mlp_out,
                 seq,
@@ -1933,14 +1988,14 @@ impl Gemma4TextModel {
                 eps,
                 &mut post_norm_buf,
             )?;
-            if layer_idx == 0 {
-                trace_named_tensor(&mut named_tensors, "ffn_post_norm-0", &post_norm_buf);
-            }
+            trace_named_tensor(
+                &mut named_tensors,
+                &format!("ffn_post_norm-{layer_idx}"),
+                &post_norm_buf,
+            );
             self.kernels
                 .vec_add(&residual_buf, &post_norm_buf, &mut hidden)?;
-            if layer_idx == 0 {
-                trace_named_tensor(&mut named_tensors, "pe_in-0", &hidden);
-            }
+            trace_named_tensor(&mut named_tensors, &format!("pe_in-{layer_idx}"), &hidden);
 
             residual_buf.copy_from_slice(&hidden);
             self.project_linear(
@@ -1981,18 +2036,22 @@ impl Gemma4TextModel {
                 eps,
                 &mut post_norm_buf,
             )?;
-            if layer_idx == 0 {
-                trace_named_tensor(&mut named_tensors, "per_layer_embd_out-0", &post_norm_buf);
-            }
+            trace_named_tensor(
+                &mut named_tensors,
+                &format!("per_layer_embd_out-{layer_idx}"),
+                &post_norm_buf,
+            );
             self.kernels
                 .vec_add(&residual_buf, &post_norm_buf, &mut hidden)?;
             for value in &mut hidden {
                 *value *= layer.layer_output_scale;
             }
-            if layer_idx == 0 {
-                trace_named_tensor(&mut named_tensors, "out_scaled-0", &hidden);
-                trace_named_tensor(&mut named_tensors, "l_out-0", &hidden);
-            }
+            trace_named_tensor(
+                &mut named_tensors,
+                &format!("out_scaled-{layer_idx}"),
+                &hidden,
+            );
+            trace_named_tensor(&mut named_tensors, &format!("l_out-{layer_idx}"), &hidden);
             if let Some(outputs) = &mut layer_outputs {
                 outputs.push(hidden.clone());
             }
@@ -2256,7 +2315,7 @@ fn validate_gemma4_text_weight_lengths(
     )?;
     check_text_len(
         "per_layer_model_proj.weight",
-        weights.per_layer_model_proj_w.len(),
+        weights.per_layer_model_proj_bf16.len(),
         checked_dim_product("per_layer_model_proj.weight", h, per_layer_width, None)?,
     )?;
     check_text_len(
@@ -2599,7 +2658,7 @@ fn load_native_k_quant_tensors_or_none(
                 .tensors
                 .iter()
                 .find(|tensor| &tensor.name == name)
-                .map(|tensor| is_native_k_quant(tensor.tensor_type))
+                .map(|tensor| is_native_quantized(tensor.tensor_type))
                 .ok_or_else(|| {
                     invalid_at(
                         Some(path),
@@ -2653,22 +2712,30 @@ fn native_projection_from_raw(
     }
 
     let projection = match tensor.tensor_type {
-        GgmlTensorType::Q4K | GgmlTensorType::Q5K | GgmlTensorType::Q6K => Gemma4NativeProjection {
-            kind: match tensor.tensor_type {
-                GgmlTensorType::Q4K => Gemma4NativeProjectionKind::Q4K,
-                GgmlTensorType::Q5K => Gemma4NativeProjectionKind::Q5K,
-                GgmlTensorType::Q6K => Gemma4NativeProjectionKind::Q6K,
-                _ => unreachable!("only Q4_K, Q5_K, and Q6_K are matched here"),
-            },
-            input_features,
-            output_features,
-            data: tensor.data,
-        },
+        GgmlTensorType::Q4K | GgmlTensorType::Q5K | GgmlTensorType::Q6K | GgmlTensorType::Q8_0 => {
+            Gemma4NativeProjection {
+                kind: match tensor.tensor_type {
+                    GgmlTensorType::Q4K => Gemma4NativeProjectionKind::Q4K,
+                    GgmlTensorType::Q5K => Gemma4NativeProjectionKind::Q5K,
+                    GgmlTensorType::Q6K => Gemma4NativeProjectionKind::Q6K,
+                    GgmlTensorType::Q8_0 => Gemma4NativeProjectionKind::Q8_0,
+                    _ => unreachable!("only Q4_K, Q5_K, Q6_K and Q8_0 are matched here"),
+                },
+                input_features,
+                output_features,
+                data: tensor.data,
+            }
+        }
         other => {
             return Err(OcelotlError::from(UnsupportedError {
                 feature: "gemma4.native_projection_tensor_type".to_string(),
                 requested: Some(format!("{other:?} (tensor `{field}`)")),
-                supported: vec!["Q4K".to_string(), "Q5K".to_string(), "Q6K".to_string()],
+                supported: vec![
+                    "Q4K".to_string(),
+                    "Q5K".to_string(),
+                    "Q6K".to_string(),
+                    "Q8_0".to_string(),
+                ],
             }));
         }
     };
@@ -2713,22 +2780,23 @@ fn validate_native_projection(
             ),
         ));
     }
-    if projection.input_features % GGML_K_QUANT_BLOCK_ELEMENTS != 0 {
+    let (block_elements, block_bytes) = match projection.kind {
+        Gemma4NativeProjectionKind::Q4K => (GGML_K_QUANT_BLOCK_ELEMENTS, GGML_Q4_K_BLOCK_BYTES),
+        Gemma4NativeProjectionKind::Q5K => (GGML_K_QUANT_BLOCK_ELEMENTS, GGML_Q5_K_BLOCK_BYTES),
+        Gemma4NativeProjectionKind::Q6K => (GGML_K_QUANT_BLOCK_ELEMENTS, GGML_Q6_K_BLOCK_BYTES),
+        Gemma4NativeProjectionKind::Q8_0 => (QK8_0, Q8_0_BLOCK_BYTES),
+    };
+    if projection.input_features % block_elements != 0 {
         return Err(invalid_at(
             path,
             field,
             &format!(
-                "input_features {} is not divisible by K-quant block size {GGML_K_QUANT_BLOCK_ELEMENTS}",
-                projection.input_features
+                "input_features {} is not divisible by the {:?} block size {block_elements}",
+                projection.input_features, projection.kind
             ),
         ));
     }
-    let block_bytes = match projection.kind {
-        Gemma4NativeProjectionKind::Q4K => GGML_Q4_K_BLOCK_BYTES,
-        Gemma4NativeProjectionKind::Q5K => GGML_Q5_K_BLOCK_BYTES,
-        Gemma4NativeProjectionKind::Q6K => GGML_Q6_K_BLOCK_BYTES,
-    };
-    let blocks_per_output = projection.input_features / GGML_K_QUANT_BLOCK_ELEMENTS;
+    let blocks_per_output = projection.input_features / block_elements;
     let expected_len = projection
         .output_features
         .checked_mul(blocks_per_output)
@@ -2822,6 +2890,26 @@ fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
         }
     }
     dst
+}
+
+/// The BF16 bits of values dequantized from a BF16 tensor. Each must be
+/// exactly representable (low 16 bits zero), or the tensor was not BF16.
+fn bf16_bits_of_exact_values(name: &str, values: &[f32]) -> Result<Vec<u16>> {
+    values
+        .iter()
+        .map(|v| {
+            let bits = v.to_bits();
+            if bits & 0xffff == 0 {
+                Ok((bits >> 16) as u16)
+            } else {
+                Err(invalid_at(
+                    None,
+                    name,
+                    "value is not exactly representable in BF16",
+                ))
+            }
+        })
+        .collect()
 }
 
 fn gguf_matrix_to_ocelotl_weight(src: &[f32], input_dim: usize, output_dim: usize) -> Vec<f32> {
@@ -3324,10 +3412,10 @@ fn loaded_dequantized_kind_matches(dtype: SupportedDtype, expected: Gemma4Tensor
 }
 
 /// Tensor types the native projection kernels run directly.
-fn is_native_k_quant(tensor_type: GgmlTensorType) -> bool {
+fn is_native_quantized(tensor_type: GgmlTensorType) -> bool {
     matches!(
         tensor_type,
-        GgmlTensorType::Q4K | GgmlTensorType::Q5K | GgmlTensorType::Q6K
+        GgmlTensorType::Q4K | GgmlTensorType::Q5K | GgmlTensorType::Q6K | GgmlTensorType::Q8_0
     )
 }
 
@@ -3336,7 +3424,7 @@ fn tensor_kind_matches(tensor: &GgufTensorEntry, expected: Gemma4TensorKind) -> 
         Gemma4TensorKind::F32 => tensor.tensor_type == GgmlTensorType::F32,
         Gemma4TensorKind::BF16 => tensor.tensor_type == GgmlTensorType::BF16,
         Gemma4TensorKind::Projection => {
-            is_native_k_quant(tensor.tensor_type)
+            is_native_quantized(tensor.tensor_type)
                 || matches!(
                     tensor.tensor_type,
                     GgmlTensorType::F32 | GgmlTensorType::F16 | GgmlTensorType::BF16
@@ -3349,7 +3437,7 @@ fn tensor_kind_label(kind: Gemma4TensorKind) -> &'static str {
     match kind {
         Gemma4TensorKind::F32 => "F32",
         Gemma4TensorKind::BF16 => "BF16",
-        Gemma4TensorKind::Projection => "one of Q4K, Q5K, Q6K, F32, F16, BF16",
+        Gemma4TensorKind::Projection => "one of Q4K, Q5K, Q6K, Q8_0, F32, F16, BF16",
     }
 }
 
@@ -3607,6 +3695,22 @@ mod tests {
             Err(capture_backend_error("captured first matmul input"))
         }
 
+        /// The per-layer input projection is the model's first product.
+        fn linear_bf16(
+            &self,
+            x: &[f32],
+            _rows: usize,
+            _matrix: ocelotl_kernels::Bf16MatrixRef<'_>,
+            _activations: ocelotl_kernels::Bf16Activations,
+            _out: &mut [f32],
+        ) -> Result<()> {
+            let mut first_input = self.first_input.lock().unwrap();
+            if first_input.is_none() {
+                *first_input = Some(x.to_vec());
+            }
+            Err(capture_backend_error("captured first projection input"))
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn linear_out_by_in(
             &self,
@@ -3700,6 +3804,8 @@ mod tests {
         plain: usize,
         factored: usize,
         first_factors: Option<Vec<f32>>,
+        /// Calls that asked for llama.cpp's arithmetic.
+        ggml_x86: usize,
     }
 
     #[derive(Debug)]
@@ -3859,6 +3965,39 @@ mod tests {
             drop(calls);
             self.cpu
                 .rope_apply_inplace_with_factors(x, head_dim, position, theta, freq_factors)
+        }
+
+        fn rope_apply_inplace_with_arithmetic(
+            &self,
+            x: &mut [f32],
+            head_dim: usize,
+            position: usize,
+            theta: f32,
+            freq_factors: Option<&[f32]>,
+            arithmetic: RopeArithmetic,
+        ) -> Result<()> {
+            let mut calls = self.rope_calls.lock().unwrap();
+            match freq_factors {
+                Some(factors) => {
+                    calls.factored += 1;
+                    if calls.first_factors.is_none() {
+                        calls.first_factors = Some(factors[..head_dim / 2].to_vec());
+                    }
+                }
+                None => calls.plain += 1,
+            }
+            if arithmetic == RopeArithmetic::GgmlX86 {
+                calls.ggml_x86 += 1;
+            }
+            drop(calls);
+            self.cpu.rope_apply_inplace_with_arithmetic(
+                x,
+                head_dim,
+                position,
+                theta,
+                freq_factors,
+                arithmetic,
+            )
         }
 
         fn rmsnorm(
@@ -4351,7 +4490,20 @@ mod tests {
             name: name.to_string(),
             shape: shape.to_vec(),
             dtype,
-            values: (0..len).map(|idx| scale + idx as f32 * 0.01).collect(),
+            values: (0..len)
+                .map(|idx| as_stored(dtype, scale + idx as f32 * 0.01))
+                .collect(),
+        }
+    }
+
+    /// A value as a tensor of `dtype` can hold it: a BF16 tensor dequantizes
+    /// only to BF16-exact values.
+    fn as_stored(dtype: SupportedDtype, value: f32) -> f32 {
+        match dtype {
+            SupportedDtype::BF16 => {
+                f32::from_bits(u32::from(ocelotl_kernels::bf16::round_to_bf16(value)) << 16)
+            }
+            _ => value,
         }
     }
 
@@ -4488,8 +4640,17 @@ mod tests {
                 .flat_map(|_| (((next() % 2001) as f32 - 1000.0) * 1.0e-4).to_le_bytes())
                 .collect();
         }
-        let block_bytes = k_quant_block_bytes(raw_type);
         let scale = 0x1c00_u16.to_le_bytes(); // f16 2^-8
+        if raw_type == 8 {
+            // Q8_0: per 32 values, an f16 scale then 32 int8 quants.
+            let mut out = Vec::with_capacity((len / 32) * 34);
+            for _ in 0..len / 32 {
+                out.extend_from_slice(&scale);
+                out.extend((0..32).map(|_| next() as u8));
+            }
+            return out;
+        }
+        let block_bytes = k_quant_block_bytes(raw_type);
         let mut out = Vec::with_capacity((len / 256) * block_bytes);
         for _ in 0..len / 256 {
             let mut block: Vec<u8> = (0..block_bytes).map(|_| next() as u8).collect();
@@ -4514,6 +4675,9 @@ mod tests {
             Gemma4TensorKind::Projection => {
                 if raw_type == 0 {
                     return vec![0; len * std::mem::size_of::<f32>()];
+                }
+                if raw_type == 8 {
+                    return vec![0; (len / 32) * 34];
                 }
                 assert_eq!(
                     len % 256,
@@ -4573,12 +4737,25 @@ mod tests {
     fn write_tiny_gemma4_gguf_payloads(
         path: &Path,
         config: &Gemma4Config,
+        attention_raw_types: [u32; 4],
+        varied: bool,
+    ) {
+        write_tiny_gemma4_gguf_typed(path, config, attention_raw_types, 12, 15, varied)
+    }
+
+    /// Like `write_tiny_gemma4_gguf_payloads`, choosing the type of every
+    /// other projection and the `general.file_type` (15 = Q4_K_M, 7 = Q8_0).
+    fn write_tiny_gemma4_gguf_typed(
+        path: &Path,
+        config: &Gemma4Config,
         [
             attn_q_raw_type,
             attn_k_raw_type,
             attn_v_raw_type,
             attn_o_raw_type,
         ]: [u32; 4],
+        other_projection_raw_type: u32,
+        file_type: u32,
         varied: bool,
     ) {
         let specs = required_gemma4_tensor_specs(config);
@@ -4599,7 +4776,7 @@ mod tests {
                 Gemma4TensorKind::Projection if spec.name.ends_with(".attn_output.weight") => {
                     attn_o_raw_type
                 }
-                Gemma4TensorKind::Projection => 12,
+                Gemma4TensorKind::Projection => other_projection_raw_type,
             })
             .collect();
         let payloads: Vec<Vec<u8>> = specs
@@ -4628,7 +4805,7 @@ mod tests {
         write_u64(&mut bytes, 24);
 
         write_string_metadata(&mut bytes, "general.architecture", "gemma4");
-        write_u32_metadata(&mut bytes, "general.file_type", 15);
+        write_u32_metadata(&mut bytes, "general.file_type", file_type);
         write_u32_metadata(&mut bytes, "gemma4.block_count", config.block_count as u32);
         write_u32_metadata(
             &mut bytes,
@@ -4931,8 +5108,8 @@ mod tests {
             .iter_mut()
             .find(|tensor| tensor.name == "token_embd.weight")
             .unwrap();
-        // Q8_0 projections are not supported on this path yet.
-        tensor.tensor_type = GgmlTensorType::Q8_0;
+        // Q4_0 is not a type Gemma4 accepts for this tensor.
+        tensor.tensor_type = GgmlTensorType::Q4_0;
 
         let err = validate_gemma4_tensor_inventory(&manifest, &cfg, None)
             .expect_err("wrong tensor type must fail inventory validation");
@@ -4943,7 +5120,7 @@ mod tests {
                 assert!(
                     invalid
                         .message
-                        .contains("expected one of Q4K, Q5K, Q6K, F32, F16, BF16"),
+                        .contains("expected one of Q4K, Q5K, Q6K, Q8_0, F32, F16, BF16"),
                     "{}",
                     invalid.message
                 );
@@ -5056,6 +5233,73 @@ mod tests {
     }
 
     #[test]
+    fn per_layer_projection_rounds_activations_to_bf16_as_ggml_does() {
+        // llama.cpp multiplies the BF16 per_layer_model_proj by activations it
+        // first rounds to BF16; the traced per_layer_proj must be exactly that
+        // product (scaled, then RMS-normed), not the f32-activation product.
+        let cfg = tiny_text_config();
+        let weights =
+            Gemma4TextWeights::from_loaded_tensors(&cfg, complete_text_loaded_tensors(&cfg))
+                .expect("tiny Gemma4 text tensors must map into weights");
+        let model = Gemma4TextModel::with_kernel_backend(
+            cfg.clone(),
+            weights.clone(),
+            default_kernel_backend(),
+        )
+        .expect("tiny model");
+        let tokens = [TokenId(1), TokenId(2), TokenId(3)];
+        let trace = model.prefill_with_trace(&tokens).expect("traced prefill");
+        let x = &trace.named_tensors["inp_scaled"];
+        let traced = &trace.named_tensors["per_layer_proj"];
+
+        let (h, epl) = (cfg.embedding_length, cfg.embedding_length_per_layer_input);
+        let width = cfg.block_count * epl;
+        let kernels = default_kernel_backend();
+        let product = |activations| {
+            let mut projected = vec![0.0_f32; tokens.len() * width];
+            ocelotl_kernels::linear_bf16(
+                x,
+                tokens.len(),
+                ocelotl_kernels::Bf16MatrixRef {
+                    input_features: h,
+                    output_features: width,
+                    data: &weights.per_layer_model_proj_bf16,
+                },
+                activations,
+                &mut projected,
+            )
+            .expect("linear_bf16");
+            let scale = 1.0_f32 / (h as f32).sqrt();
+            for v in &mut projected {
+                *v *= scale;
+            }
+            let mut normed = vec![0.0_f32; projected.len()];
+            kernels
+                .rmsnorm(
+                    &projected,
+                    tokens.len() * cfg.block_count,
+                    epl,
+                    &weights.per_layer_proj_norm_w,
+                    cfg.rms_norm_eps,
+                    &mut normed,
+                )
+                .expect("rmsnorm");
+            normed.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        };
+        let got: Vec<u32> = traced.iter().map(|v| v.to_bits()).collect();
+        assert_ne!(
+            product(ocelotl_kernels::Bf16Activations::F32),
+            product(ocelotl_kernels::Bf16Activations::RoundedBf16),
+            "test is blind: rounding the activations changes nothing here"
+        );
+        assert_eq!(
+            got,
+            product(ocelotl_kernels::Bf16Activations::RoundedBf16),
+            "per_layer_proj is not the BF16-rounded-activation product"
+        );
+    }
+
+    #[test]
     fn gemma4_text_prefill_scales_token_embeddings_before_first_block() {
         let cfg = tiny_text_config();
         let h = cfg.embedding_length;
@@ -5079,7 +5323,7 @@ mod tests {
         match err {
             OcelotlError::Kernel(kernel) => {
                 assert_eq!(kernel.backend, "capture-first-rmsnorm");
-                assert!(kernel.message.contains("captured first matmul input"));
+                assert!(kernel.message.contains("captured first projection input"));
             }
             other => panic!("expected capture backend Kernel error, got {other:?}"),
         }
@@ -5130,7 +5374,7 @@ mod tests {
                 layer_output_scale: 1.0,
             }],
             per_layer_token_embd: vec![0.0; cfg.tokenizer_token_count * per_layer_width],
-            per_layer_model_proj_w: vec![0.0; h * per_layer_width],
+            per_layer_model_proj_bf16: vec![0; h * per_layer_width],
             per_layer_proj_norm_w: vec![1.0; epl],
             rope_freqs: vec![1.0; cfg.rope_dimension_count / 2],
             output_norm_w: vec![1.0; h],
@@ -5376,6 +5620,10 @@ mod tests {
         assert_eq!(rope_calls.plain, 0);
         assert_eq!(rope_calls.factored, 6);
         assert_eq!(rope_calls.first_factors, Some(vec![2.0]));
+        assert_eq!(
+            rope_calls.ggml_x86, 6,
+            "every RoPE uses llama.cpp's arithmetic"
+        );
     }
 
     #[test]
@@ -5408,6 +5656,10 @@ mod tests {
         assert_eq!(rope_calls.plain, 6);
         assert_eq!(rope_calls.factored, 0);
         assert_eq!(rope_calls.first_factors, None);
+        assert_eq!(
+            rope_calls.ggml_x86, 6,
+            "every RoPE uses llama.cpp's arithmetic"
+        );
     }
 
     #[test]
@@ -5611,6 +5863,139 @@ mod tests {
             .filter(|(a, b)| a.to_bits() != b.to_bits())
             .count();
         assert_eq!(differing, 0, "{differing} of {} logits differ", want.len());
+    }
+
+    #[test]
+    fn q8_0_gguf_projections_are_ggml_q8_0_products_of_the_stored_weights() {
+        // Every projection and both embedding tables Q8_0, file type 7 (the
+        // unsloth Q8_0 upload's layout). The lean model must hold no dense
+        // copy of a Q8_0 projection, and every native projection must be the
+        // ggml quantized-activation product (bit for bit) of the right
+        // weights (within the error activation quantization can introduce).
+        let mut cfg = row_valid_tiny_real_shaped_gguf_config();
+        cfg.multimodal = false;
+        cfg.quantization = Gemma4Quantization::Q8_0;
+        let path = tmp_path("q8_0_native");
+        write_tiny_gemma4_gguf_typed(&path, &cfg, [8, 8, 8, 8], 8, 7, true);
+        let lean = load_gemma4_text_model_from_gguf(&path, cfg.clone(), default_kernel_backend())
+            .expect("Q8_0 GGUF text model must load");
+        let (_, all_tensors) =
+            load_gemma4_dequantized_tensors_from_gguf(&path).expect("full dequantized load");
+        let _ = std::fs::remove_file(path);
+        let stored = |name: &str| -> &[f32] {
+            &all_tensors
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{name} is in the file"))
+                .values
+        };
+
+        for (layer, l) in lean.weights.layers.iter().enumerate() {
+            for (name, w) in [("attn_q", &l.attn_q_w), ("ffn_down", &l.ffn_down_w)] {
+                assert!(
+                    w.is_empty(),
+                    "layer {layer} {name} is native Q8_0: no dense copy"
+                );
+            }
+        }
+        assert!(lean.weights.lm_head_w.is_empty(), "lm_head runs natively");
+
+        let native = &lean.native_text;
+        let mut projections: Vec<(String, &Option<Gemma4NativeProjection>)> = Vec::new();
+        for (suffix, family) in [
+            ("attn_q.weight", &native.attention.attn_q),
+            ("attn_k.weight", &native.attention.attn_k),
+            ("attn_v.weight", &native.attention.attn_v),
+            ("attn_output.weight", &native.attention.attn_o),
+            ("ffn_gate.weight", &native.ffn_gate),
+            ("ffn_up.weight", &native.ffn_up),
+            ("ffn_down.weight", &native.ffn_down),
+        ] {
+            assert_eq!(family.len(), cfg.block_count, "{suffix}: one per layer");
+            for (layer, p) in family.iter().enumerate() {
+                projections.push((format!("blk.{layer}.{suffix}"), p));
+            }
+        }
+        projections.push(("token_embd.weight".to_string(), &native.lm_head));
+
+        for (name, projection) in &projections {
+            let p = projection
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} is native"));
+            assert_eq!(p.kind, Gemma4NativeProjectionKind::Q8_0, "{name}");
+            let matrix = Q8_0MatrixRef {
+                input_features: p.input_features,
+                output_features: p.output_features,
+                data: &p.data,
+            };
+            // The projection holds this tensor's weights, in its layout.
+            let w = ocelotl_kernels::q8_0::dequantize(matrix);
+            assert!(
+                w == stored(name),
+                "{name}: native weights differ from its GGUF tensor"
+            );
+
+            let rows = 3;
+            let x: Vec<f32> = (0..rows * p.input_features)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013)
+                .collect();
+            let mut got = vec![f32::NAN; rows * p.output_features];
+            p.project(lean.kernels.as_ref(), &x, rows, &mut got)
+                .expect("native project");
+            let mut ggml = vec![f32::NAN; got.len()];
+            ocelotl_kernels::linear_q8_0(
+                &x,
+                rows,
+                matrix,
+                Q8_0Activations::QuantizedQ8_0,
+                None,
+                &mut ggml,
+            )
+            .expect("reference");
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            assert_eq!(
+                bits(&got),
+                bits(&ggml),
+                "{name}: not the ggml Q8_0 x Q8_0 product"
+            );
+
+            // Against the exact product with the dequantized weights. One
+            // activation becomes d * q with d = amax/127 rounded to f16 and q
+            // rounded from x * 127/amax, so it moves by at most
+            // d * (1/2 + 127 * 2^-11); f32 summation adds a little more.
+            for r in 0..rows {
+                let xr = &x[r * p.input_features..(r + 1) * p.input_features];
+                for o in 0..p.output_features {
+                    let wo = &w[o * p.input_features..(o + 1) * p.input_features];
+                    let (mut exact, mut bound, mut magnitude) = (0.0_f64, 0.0_f64, 0.0_f64);
+                    for (xb, wb) in xr.chunks_exact(QK8_0).zip(wo.chunks_exact(QK8_0)) {
+                        let amax = xb.iter().fold(0.0_f32, |m, v| m.max(v.abs())) as f64;
+                        let step = amax / 127.0 * (0.5 + 127.0 / 2048.0);
+                        for (a, b) in xb.iter().zip(wb) {
+                            exact += f64::from(*a) * f64::from(*b);
+                            bound += step * f64::from(b.abs());
+                            magnitude += f64::from((a * b).abs());
+                        }
+                    }
+                    let err = (f64::from(got[r * p.output_features + o]) - exact).abs();
+                    assert!(
+                        err <= bound + 1.0e-5 * magnitude,
+                        "{name} row {r} out {o}: {err} from the dequantized product, bound {bound}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            projections.len(),
+            7 * cfg.block_count + 1,
+            "every projection checked"
+        );
+
+        let tokens: Vec<TokenId> = (0..12)
+            .map(|i| TokenId(((i * 5 + 1) % cfg.tokenizer_token_count) as u32))
+            .collect();
+        let logits = lean.prefill_logits_from(&tokens, 0).expect("lean prefill");
+        assert!(logits.iter().all(|v| v.is_finite()), "lean logits finite");
     }
 
     #[test]
@@ -6091,7 +6476,7 @@ mod tests {
         let weights = Gemma4TextWeights {
             token_embd: Vec::new(),
             per_layer_token_embd: Vec::new(),
-            per_layer_model_proj_w: Vec::new(),
+            per_layer_model_proj_bf16: Vec::new(),
             per_layer_proj_norm_w: Vec::new(),
             rope_freqs: Vec::new(),
             layers: Vec::new(),
@@ -6123,7 +6508,7 @@ mod tests {
         let weights = Gemma4TextWeights {
             token_embd: Vec::new(),
             per_layer_token_embd: Vec::new(),
-            per_layer_model_proj_w: Vec::new(),
+            per_layer_model_proj_bf16: Vec::new(),
             per_layer_proj_norm_w: Vec::new(),
             rope_freqs: Vec::new(),
             layers: Vec::new(),
@@ -6153,7 +6538,7 @@ mod tests {
         let weights = Gemma4TextWeights {
             token_embd: Vec::new(),
             per_layer_token_embd: Vec::new(),
-            per_layer_model_proj_w: Vec::new(),
+            per_layer_model_proj_bf16: Vec::new(),
             per_layer_proj_norm_w: Vec::new(),
             rope_freqs: Vec::new(),
             layers: Vec::new(),
@@ -6201,7 +6586,7 @@ mod tests {
             let weights = Gemma4TextWeights {
                 token_embd: Vec::new(),
                 per_layer_token_embd: Vec::new(),
-                per_layer_model_proj_w: Vec::new(),
+                per_layer_model_proj_bf16: Vec::new(),
                 per_layer_proj_norm_w: Vec::new(),
                 rope_freqs: Vec::new(),
                 layers: Vec::new(),
@@ -6234,7 +6619,7 @@ mod tests {
         let weights = Gemma4TextWeights {
             token_embd: Vec::new(),
             per_layer_token_embd: Vec::new(),
-            per_layer_model_proj_w: Vec::new(),
+            per_layer_model_proj_bf16: Vec::new(),
             per_layer_proj_norm_w: Vec::new(),
             rope_freqs: Vec::new(),
             layers: Vec::new(),
