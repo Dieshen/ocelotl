@@ -29,7 +29,11 @@ use cubecl::wgpu::{WgpuDevice as GpuDevice, WgpuRuntime as GpuRuntime};
 const CUBECL_BACKEND: &str = "cubecl";
 
 #[cfg(feature = "_gpu")]
+mod packed_linear;
+#[cfg(feature = "_gpu")]
 mod transducer_gpu;
+#[cfg(feature = "_gpu")]
+pub use packed_linear::PackedFormat;
 
 /// Layout contract for the CubeCL RoPE spike.
 ///
@@ -439,6 +443,22 @@ impl KernelBackend for CubeClKernelBackend {
                     weight.out_features(),
                     bias_buf,
                     out_buf,
+                );
+            }
+            if let Some(w) = weight.backend_data::<packed_linear::PackedWeight>() {
+                let resident = |name: &str, t| {
+                    extract_wgpu_buf(t).ok_or_else(|| {
+                        cubecl_wgpu_err(format!("linear_placed_d: {name} is not device-resident"))
+                    })
+                };
+                return packed_linear::run_packed_linear(
+                    resident("x", x)?,
+                    rows,
+                    w,
+                    weight.in_features(),
+                    weight.out_features(),
+                    bias.map(|b| resident("bias", b)).transpose()?,
+                    resident("out", out)?,
                 );
             }
             if let Some(w) = weight.backend_data::<DeviceTensor>() {

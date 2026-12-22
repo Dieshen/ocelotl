@@ -1,0 +1,92 @@
+//! GPU-packed GGUF linears against the loader's dequantizer.
+//!
+//! Needs a GPU, so ignored by default:
+//! `cargo test --release -p ocelotl-models --features cubecl-vulkan
+//! --test packed_linear_gpu -- --ignored --nocapture`
+
+#![cfg(feature = "cubecl-wgpu")]
+
+use ocelotl_kernels::cubecl_backend::PackedFormat;
+use ocelotl_kernels::{CubeClKernelBackend, KernelBackend};
+use ocelotl_loader::{GgmlTensorType, GgufQuantizedRows, LoadedGgufKQuantTensorBytes};
+
+fn xorshift(seed: u32) -> impl FnMut() -> u32 {
+    let mut s = seed;
+    move || {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        s
+    }
+}
+
+/// Blocks of random bytes, so every bit field takes every value, with the f16
+/// scales at `halves` replaced: finite, both signs, and one in eight subnormal.
+fn blocks(count: usize, block_bytes: usize, halves: &[usize], seed: u32) -> Vec<u8> {
+    let mut next = xorshift(seed);
+    let mut data: Vec<u8> = (0..count * block_bytes)
+        .map(|_| (next() >> 11) as u8)
+        .collect();
+    for (b, block) in data.chunks_exact_mut(block_bytes).enumerate() {
+        for (h, &at) in halves.iter().enumerate() {
+            let sign = ((next() >> 9) as u16 & 1) << 15;
+            let fraction = (next() >> 7) as u16 & 0x3ff;
+            let exponent = if (b + h) % 8 == 0 { 0 } else { 8 << 10 };
+            block[at..at + 2].copy_from_slice(&(sign | exponent | fraction).to_le_bytes());
+        }
+    }
+    data
+}
+
+/// An identity input makes the linear return the unpacked weights themselves.
+fn check(format: PackedFormat, tensor_type: GgmlTensorType, data: Vec<u8>, n: usize, k: usize) {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let placed = gpu.place_packed_linear(format, &data, n, k).expect("place");
+    assert_eq!(placed.kind(), format.kind());
+    let rows = GgufQuantizedRows::new(LoadedGgufKQuantTensorBytes {
+        name: "w".into(),
+        shape: vec![k, n],
+        tensor_type,
+        data,
+    })
+    .expect("reference rows");
+    let mut want = Vec::new();
+    for row in 0..n {
+        rows.dequantize_row_into(row, &mut want).unwrap();
+    }
+
+    let mut identity = vec![0.0_f32; k * k];
+    for i in 0..k {
+        identity[i * k + i] = 1.0;
+    }
+    let x = gpu.upload(&identity).unwrap();
+    let out = gpu.alloc(k * n).unwrap();
+    gpu.linear_placed_d(&x, k, &placed, None, &out).unwrap();
+    let got = out.to_host_owned().unwrap();
+
+    let peak = want.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+    let mut worst = 0.0_f32;
+    for row in 0..n {
+        for col in 0..k {
+            worst = worst.max((got[col * n + row] - want[row * k + col]).abs());
+        }
+    }
+    println!("{format:?} {n}x{k}: worst error {worst:e}, largest weight {peak:e}");
+    // Two or three f32 roundings, or one fewer where the driver fuses them.
+    assert!(
+        worst <= 4.0 * f32::EPSILON * peak,
+        "{format:?}: {worst} of {peak}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn packed_weights_unpack_as_the_loader_dequantizes_them() {
+    let (n, k) = (80, 1024);
+    let q4 = blocks(n * k / 256, 144, &[0, 2], 1);
+    check(PackedFormat::Q4K, GgmlTensorType::Q4K, q4, n, k);
+    let q6 = blocks(n * k / 256, 210, &[208], 2);
+    check(PackedFormat::Q6K, GgmlTensorType::Q6K, q6, n, k);
+    let q8 = blocks(n * k / 32, 34, &[0], 3);
+    check(PackedFormat::Q8_0, GgmlTensorType::Q8_0, q8, n, k);
+}
