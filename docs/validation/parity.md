@@ -253,6 +253,7 @@ way, before ocelotl is judged on it.
 
 **Result, Q4_K_M KL divergence** (measured 2026-12-14, release build, CPU path,
 `local_gemma4_q4_k_m_kld_against_llama_cpp_cpu_is_within_the_cuda_noise_floor`,
+since renamed `local_gemma4_kld_against_llama_cpp_cpu_is_within_the_cuda_noise_floor`,
 all 16 chunks, 8,176 scored tokens; report in
 `bench-results/gemma4-q4-k-m-kld.json`): **the KL-divergence half passes on
 every gated metric. The greedy half fails (4 of 8 prompts); see below. The
@@ -416,7 +417,8 @@ FNV-1a 64 fingerprint of ocelotl's chunk-1 logits on the pinned Q4_K_M upload
 (`fce3a6d084a64bd6`, 512 rows of 262,144 logits, recorded at main after the
 threaded CPU path; identical on 1, 4, 8 and 16 threads). The fixture carries
 chunk 1's llama.cpp token ids, so the check needs only the model file.
-`local_gemma4_q4_k_m_chunk1_logits_match_the_regression_lock` requires the
+`local_gemma4_chunk1_logits_match_the_regression_lock` (which reads the
+quant from the model file and loads that upload's lock) requires the
 fingerprint to match exactly; `tools/verify.ps1 -Mode Full` runs it when the
 model file is present, after checking the file's SHA-256 against the pin, and
 requires the output to show exactly one passing test and the pinned
@@ -444,12 +446,93 @@ ulp changes the fingerprint (`logits_fingerprint_is_fnv1a_and_sees_one_ulp`).
 
 **Re-baselining rule.** A PR that changes Gemma4 CPU numerics on purpose (a
 kernel, a reduction order, a quantization path) updates the regression-lock
-fingerprint in that same PR, re-runs the full A gate (all 16 chunks,
-`local_gemma4_q4_k_m_kld_against_llama_cpp_cpu_is_within_the_cuda_noise_floor`),
-and puts the new KL-divergence and confident-disagreement numbers in the PR
-body next to the old ones. A PR that is not meant to change numerics never
+fingerprint of every upload it changes in that same PR, re-runs the full A
+gate for each (all 16 chunks,
+`local_gemma4_kld_against_llama_cpp_cpu_is_within_the_cuda_noise_floor`), and
+puts the new KL-divergence and confident-disagreement numbers in the PR body
+next to the old ones. A PR that is not meant to change numerics never
 touches the fingerprint; a lock failure there is a bug to find, not a fixture
 to update.
+
+**Per-upload fixtures (2026-12-17).** Each pinned upload has its own floor,
+confident-disagreement thresholds and lock:
+`fixtures/gemma4/{noise_floor,confident_disagreement,regression_lock}_<quant>.json`
+for `q4_k_m` and `q8_0`. The gate and the lock read the quant from the model
+file's `general.file_type`, and the one fixture loader refuses a fixture whose
+`model` (or `artifact`) names another upload, so a Q8_0 run cannot be judged
+against Q4_K_M numbers. Sabotage (the loader pointed at the `q4_k_m` file for
+every quant) was caught: "noise_floor_q4_k_m.json was measured on
+gemma-4-E4B-it-Q4_K_M.gguf; refusing it for a q8_0 run".
+
+**Noise floor, Q8_0** (same script and settings, measured 2026-12-17):
+
+| per-token metric vs llama.cpp CPU | llama.cpp CUDA (noise pair) | llama.cpp CPU again (control) |
+|---|---|---|
+| mean KL divergence | 0.003583 | 0.000000 |
+| median KL divergence | 0.001288 | 0.000000 |
+| p99 KL divergence | 0.031942 | 0.000038 |
+| p99.9 KL divergence | 0.135186 | 0.000048 |
+| max KL divergence | 2.087461 | 0.000060 |
+| top-1 agreement | 97.542% | 100.000% |
+
+Confident-disagreement thresholds for Q8_0 (CUDA's top-1 differs at 201 of
+8,176 positions): p50 0.0591 nats (c = 100, allowed 120.0), p90 0.2151
+(c = 20, allowed 28.9), p99 0.4631 (c = 2, allowed 4.8).
+
+**Kernels matched to ggml, and why matching stops there (2026-12-17).** Q8_0
+runs its projections natively. With f32 activations its chunk-1 p99 was 23%
+outside CUDA's chunk-1 row, so the Q8_0 product now quantizes activations as
+ggml does. An element-wise layer trace (llama.cpp's own tensors through an
+eval callback, against ocelotl's, on a 256-token prefix of chunk 1) then ranked
+where the two first differ from identical inputs, and the top two were matched:
+
+| op | first difference, identical inputs | fix (mode chosen at the call site) | pinned by |
+|---|---|---|---|
+| Q8_0 projections | (matched before the trace) | `Q8_0Activations::QuantizedQ8_0` | `fixtures/kernels/q8_0_x_q8_0_ggml_b11606.json` |
+| BF16 `per_layer_model_proj` | relative RMS 4.7e-4 | `Bf16Activations::RoundedBf16` | `fixtures/kernels/bf16_x_bf16_ggml_b11606.json` |
+| RoPE | relative RMS 3.8e-6 | `RopeArithmetic::GgmlX86` | `fixtures/kernels/rope_neox_ggml_b11606.json` |
+
+Each fixture comes from the official release DLLs themselves (`tools/ggml-pin`).
+RMSNorm and the GELU table already matched. Attention (`kqv_out`, 9.6e-7 from
+identical Q, K and V) and the F32 per-layer projections still differ.
+
+Matching further ops one at a time was declined (owner decision, 2026-12-17)
+on this measurement: the Q8_0 activation quantization turns any one-ulp seed
+into a flipped rounding step, and the drift saturates within about 15 layers
+whatever the seed's size. The MSVC build of the pinned source (B2 above)
+starts at 3.4e-8 (its RoPE, which MSVC does not contract to fused
+multiply-adds) and ends where ocelotl ends:
+
+| relative RMS vs the release | layer 0 | layer 8 | layer 20 | layer 41 | `result_norm` |
+|---|---|---|---|---|---|
+| MSVC build of the pinned source | 1.6e-4 | 6.8e-3 | 2.2e-2 | 2.6e-2 | 4.56e-2 |
+| ocelotl | 2.4e-4 | 7.0e-3 | 2.7e-2 | 2.8e-2 | 4.70e-2 |
+
+The same MSVC build against the release base over all 16 chunks: mean KLD
+0.002844, median 0.001217, p99 0.023365, max 1.765867, top-1 97.627%, inside
+the Q8_0 CUDA floor. Closing the rest of the gap would pay only if every op
+became bit-exact, and that is not the goal.
+
+**Chunk 1 is not the gate.** With the three matched kernels, Q8_0 chunk 1 is
+inside CUDA's chunk-1 row on mean (0.002722 against 0.003095), p99 (0.020491
+against 0.034599) and max (0.075442 against 0.144266), and below it on top-1:
+490 of 511 against 493 (95.890% against 96.477%). The MSVC build of llama.cpp
+is also below CUDA on chunk-1 top-1 (96.282%). Three tokens of one chunk is
+within single-chunk noise; top-1 is judged on all 16 chunks, as the gate is
+defined.
+
+**The locks are platform-specific.** `RopeArithmetic::GgmlX86` reproduces the
+Windows x64 release, which is built by clang (`cmake/x64-windows-llvm.cmake`)
+and links the Windows UCRT. clang contracts the RoPE rotation to fused
+multiply-adds; ocelotl writes those out as `mul_add`, so that part does not
+depend on ocelotl's compiler. What does is `f32::cos`, `sin` and `powf`: on
+`x86_64-pc-windows-msvc` they gave the same bits as the UCRT's `cosf`, `sinf`
+and `powf` the release calls (the RoPE fixture). Another target runs the same
+`GgmlX86` code, not the `Reference` path, with its own libm, so its logits may
+differ in the last place: not wrong, but not the recorded bits. The lock test
+prints SKIPPED and returns on such a target instead of failing, and the RoPE
+fixture test is ignored there with the reason; the KL-divergence gate, which
+has a tolerance, still applies. Both CI test jobs run on `windows-latest`.
 
 **Reproducing it**: the corpus, prompts, pin and script are in the repository;
 the release assets and artifacts are fetched separately and verified by hash

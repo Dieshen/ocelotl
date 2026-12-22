@@ -133,10 +133,10 @@ try {
                 'warnings'
             )
 
-        # Regression lock (docs/validation/parity.md, Gemma4 Logit Contract):
-        # chunk-1 logits of the pinned Gemma4 Q4_K_M must match the pinned
-        # fingerprint. It needs the 5 GB model file; without it the stage is
-        # skipped loudly and the final line says so, never a silent pass.
+        # Regression locks (docs/validation/parity.md, Gemma4 Logit Contract):
+        # chunk-1 logits of each pinned Gemma4 upload must match its pinned
+        # fingerprint. Each needs its model file (5 or 8 GB); without it that
+        # stage is skipped loudly and the final lines say so, never a silent pass.
         Write-Host '==> Gemma4 regression lock: shape-check self-test' -ForegroundColor Cyan
         $selfTestCaught = $false
         try { Assert-RanOneTest -Output 'test result: ok. 0 passed; 0 failed; 1 ignored' -Label 'self-test' }
@@ -145,15 +145,23 @@ try {
             throw 'Regression-lock shape check accepted a run of zero tests.'
         }
 
-        $lock = Get-Content -LiteralPath (Join-Path $RepoRoot 'fixtures/gemma4/regression_lock_q4_k_m.json') -Raw | ConvertFrom-Json
-        $lockModel = if ($env:OCELOTL_GEMMA4_GGUF_PATH) {
-            $env:OCELOTL_GEMMA4_GGUF_PATH
-        }
-        else {
-            Join-Path $RepoRoot 'local-artifacts/gemma4_e4b_it_q4_k_m/google_gemma-4-E4B-it-Q4_K_M.gguf'
-        }
-        if (Test-Path -LiteralPath $lockModel) {
-            Write-Host '==> Gemma4 regression lock' -ForegroundColor Cyan
+        # One lock per pinned upload. Each model file is hash-checked against its
+        # lock before the test runs; a missing file is skipped loudly.
+        $lockStates = [ordered]@{}
+        $q4Model = $null
+        foreach ($quant in @(
+                @{ Label = 'q4_k_m'; Env = 'OCELOTL_GEMMA4_GGUF_PATH'; Default = 'local-artifacts/gemma4_e4b_it_q4_k_m/google_gemma-4-E4B-it-Q4_K_M.gguf' },
+                @{ Label = 'q8_0'; Env = 'OCELOTL_GEMMA4_Q8_0_GGUF_PATH'; Default = 'local-artifacts/gemma4_e4b_it_q8_0/gemma-4-E4B-it-Q8_0.gguf' })) {
+            $lock = Get-Content -LiteralPath (Join-Path $RepoRoot "fixtures/gemma4/regression_lock_$($quant.Label).json") -Raw | ConvertFrom-Json
+            $fromEnv = [Environment]::GetEnvironmentVariable($quant.Env)
+            $lockModel = if ($fromEnv) { $fromEnv } else { Join-Path $RepoRoot $quant.Default }
+            $label = "Gemma4 regression lock ($($lock.artifact))"
+            if (-not (Test-Path -LiteralPath $lockModel)) {
+                Write-Skipped -Label $label -Why "No model file at $lockModel. Set $($quant.Env) to run it."
+                $lockStates[$label] = 'SKIPPED (no model file)'
+                continue
+            }
+            Write-Host "==> $label" -ForegroundColor Cyan
             $hash = (Get-FileHash -LiteralPath $lockModel -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($hash -ne $lock.artifact_sha256) {
                 throw "$lockModel has SHA-256 $hash, not the pinned $($lock.artifact) ($($lock.artifact_sha256))."
@@ -162,7 +170,7 @@ try {
             $env:OCELOTL_GEMMA4_GGUF_PATH = $lockModel
             try {
                 $lockOutput = & cargo test --release --locked -p ocelotl --lib -- --ignored --exact --nocapture `
-                    gemma4::tests::local_gemma4_q4_k_m_chunk1_logits_match_the_regression_lock 2>&1 | Out-String
+                    gemma4::tests::local_gemma4_chunk1_logits_match_the_regression_lock 2>&1 | Out-String
                 $lockExit = $LASTEXITCODE
             }
             finally {
@@ -170,18 +178,22 @@ try {
             }
             Write-Host $lockOutput
             if ($lockExit -ne 0) {
-                throw "Gemma4 regression lock failed with exit code $lockExit."
+                throw "$label failed with exit code $lockExit."
             }
-            Assert-RanOneTest -Output $lockOutput -Label 'Gemma4 regression lock'
+            Assert-RanOneTest -Output $lockOutput -Label $label
             if ($lockOutput -notmatch "regression lock: chunk-1 logits fnv1a64 $($lock.logits_fnv1a64)") {
-                throw 'Gemma4 regression lock passed without printing the pinned fingerprint.'
+                throw "$label passed without printing the pinned fingerprint."
             }
-            $lockState = 'ran and matched'
+            $lockStates[$label] = 'ran and matched'
+            if ($quant.Label -eq 'q4_k_m') { $q4Model = $lockModel }
+        }
 
-            # Gemma4 tokenizer against the pinned llama-tokenize fixture, and
-            # the same vocabulary through the wrong scheme (must fail).
+        # Gemma4 tokenizer against the pinned llama-tokenize fixture (made from
+        # the Q4_K_M upload), and the same vocabulary through the wrong scheme
+        # (must fail).
+        if ($q4Model) {
             $previousModel = $env:OCELOTL_GEMMA4_GGUF_PATH
-            $env:OCELOTL_GEMMA4_GGUF_PATH = $lockModel
+            $env:OCELOTL_GEMMA4_GGUF_PATH = $q4Model
             try {
                 Invoke-OptInTests -Filter 'tokenizer_fixtures::local_gemma4_' -Count 2 -Label 'Gemma4 tokenizer fixtures'
             }
@@ -191,13 +203,7 @@ try {
             $gemmaTokenizerState = 'ran and matched'
         }
         else {
-            $banner = '!' * 78
-            Write-Host $banner -ForegroundColor Yellow
-            Write-Host "SKIPPED: Gemma4 regression lock. No model file at $lockModel." -ForegroundColor Yellow
-            Write-Host 'Set OCELOTL_GEMMA4_GGUF_PATH to the pinned Q4_K_M to run it. This run did NOT check it.' -ForegroundColor Yellow
-            Write-Host $banner -ForegroundColor Yellow
-            $lockState = 'SKIPPED (no model file)'
-            Write-Skipped -Label 'Gemma4 tokenizer fixtures' -Why "No model file at $lockModel."
+            Write-Skipped -Label 'Gemma4 tokenizer fixtures' -Why 'It needs the pinned Q4_K_M model file.'
             $gemmaTokenizerState = 'SKIPPED (no model file)'
         }
 
@@ -215,8 +221,8 @@ try {
 
     Write-Host "Verification mode '$Mode' passed." -ForegroundColor Green
     if ($Mode -eq 'Full') {
-        foreach ($line in @(
-                @('Gemma4 regression lock', $lockState),
+        $summary = @($lockStates.GetEnumerator() | ForEach-Object { , @($_.Key, $_.Value) })
+        foreach ($line in $summary + @(
                 @('Gemma4 tokenizer fixtures', $gemmaTokenizerState),
                 @('Qwen2 tokenizer fixtures', $qwenTokenizerState))) {
             Write-Host "$($line[0]): $($line[1])." -ForegroundColor $(if ($line[1] -like 'SKIPPED*') { 'Yellow' } else { 'Green' })

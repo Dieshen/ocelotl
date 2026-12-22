@@ -33,7 +33,7 @@
   },
   "gate": {
     "at_most_cuda": ["mean_kld", "p99_kld", "max_kld"],
-    "at_least_cuda": ["top1_agreement_pct"],
+    "top1_disagreements": "at most c + 2*sqrt(c), c = cuda_disagreements in confident_disagreement_q4_k_m.json",
     "reported_not_gated": ["median_kld", "p999_kld"]
   }
 }

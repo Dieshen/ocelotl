@@ -48,6 +48,8 @@ pub(crate) fn percentile(sorted: &[f64], fraction: f64) -> f64 {
 }
 
 /// Counting-statistics allowance: `c` plus two Poisson standard deviations.
+/// The one margin of the gate: the confident rule and the overall top-1
+/// disagreement rule both use it.
 pub(crate) fn allowed(c: usize) -> f64 {
     c as f64 + 2.0 * (c as f64).sqrt()
 }

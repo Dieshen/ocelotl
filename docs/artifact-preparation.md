@@ -441,18 +441,27 @@ $env:OCELOTL_GEMMA4_KLD_REPORT="ocelotl-kld.json"        # optional
 $env:OCELOTL_GEMMA4_KLD_POSITIONS="ocelotl-positions.csv" # optional, per position
 $env:OCELOTL_GEMMA4_THREADS="16"                          # optional, see below
 cargo test --release -p ocelotl --lib -- --ignored --nocapture local_kld_base_decodes
-cargo test --release -p ocelotl --lib -- --ignored --nocapture local_gemma4_q4_k_m_kld
+cargo test --release -p ocelotl --lib -- --ignored --nocapture local_gemma4_kld_against
 cargo test --release -p ocelotl --lib -- --ignored --nocapture local_gemma4_q4_k_m_greedy
 ```
 
+The same commands judge the Q8_0 upload: point `OCELOTL_GEMMA4_GGUF_PATH` and
+`OCELOTL_GEMMA4_KLD_BASE_PATH` at the Q8_0 model and its own base file. The
+tests read the quant from the model file and load that upload's fixtures
+(`fixtures/gemma4/*_q4_k_m.json` or `*_q8_0.json`), and refuse a fixture
+measured on another upload. `tools/verify.ps1 -Mode Full` runs each upload's
+regression lock when its model is present: the Q4_K_M at
+`OCELOTL_GEMMA4_GGUF_PATH`, the Q8_0 at `OCELOTL_GEMMA4_Q8_0_GGUF_PATH`.
+
 The KLD gate includes the confident-disagreement check, whose thresholds are
-committed in `fixtures/gemma4/confident_disagreement_q4_k_m.json`. To
+committed in `fixtures/gemma4/confident_disagreement_<quant>.json`. To
 regenerate them, write llama.cpp CUDA's own base file over the same corpus
 (`llama-perplexity` from the CUDA assets with `-ngl 99` and
 `--kl-divergence-base <file>`, otherwise the script's arguments) and run:
 
 ```powershell
 $env:OCELOTL_GEMMA4_KLD_CUDA_BASE_PATH="D:\scratch\gemma-kld\cuda-base.kld"
+# with OCELOTL_GEMMA4_GGUF_PATH and OCELOTL_GEMMA4_KLD_BASE_PATH set for the same upload
 $env:OCELOTL_GEMMA4_CONFIDENT_FIXTURE_OUT="fixtures\gemma4\confident_disagreement_q4_k_m.json"
 cargo test --release -p ocelotl --lib -- --ignored --nocapture local_confident_disagreement
 ```
@@ -463,7 +472,7 @@ The greedy tests are a report and a smoke test, not gates.
 
 The first checks the decoder against llama.cpp's own `Mean PPL(base)` and takes
 seconds. The second scores all 16 chunks (8,176 tokens) and gates them on
-`fixtures/gemma4/noise_floor_q4_k_m.json`. It holds about 6 GB. By default the
+`fixtures/gemma4/noise_floor_<quant>.json`. It holds about 6 GB. By default the
 CPU forward pass is single-threaded; `OCELOTL_GEMMA4_THREADS=<n>` runs the
 scalar kernels on `n` threads, which split outputs only, so the logits are
 bit-identical to the single-threaded run (each chunk's report carries an
