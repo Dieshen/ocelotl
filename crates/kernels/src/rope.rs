@@ -81,12 +81,15 @@ pub enum RopeArithmetic {
     /// `inv_freq_i = theta^(-2i / head_dim)` per pair, rotation as separate
     /// multiplies and adds (the module-level formula).
     Reference,
-    /// llama.cpp b11606's NEOX RoPE as its x86 MSVC release computes it: the
-    /// angle built by repeated multiplication (`rope_trig_tables_ggml`) and
-    /// each rotation line contracted to one fused multiply-add
-    /// (`apply_rope_tables_ggml`). Pinned bit for bit by
-    /// `fixtures/kernels/rope_neox_ggml_b11606.json` where `f32::cos`/`sin`
-    /// call the same C runtime `cosf`/`sinf` as ggml (Windows MSVC).
+    /// llama.cpp b11606's NEOX RoPE as its Windows x64 release computes it
+    /// (built by clang, linking the Windows UCRT): the angle built by repeated
+    /// multiplication (`rope_trig_tables_ggml`) and each rotation line
+    /// contracted by clang to one fused multiply-add, which ocelotl writes
+    /// out as `mul_add` (`apply_rope_tables_ggml`). The remaining platform
+    /// dependency is `f32::cos`/`sin`/`powf`: on `x86_64-pc-windows-msvc` they
+    /// gave the same bits as the UCRT's `cosf`/`sinf`/`powf` the release calls
+    /// (`fixtures/kernels/rope_neox_ggml_b11606.json`). Other targets run the
+    /// same code with their own libm, so bits may differ in the last place.
     GgmlX86,
 }
 
@@ -511,7 +514,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(all(windows, target_env = "msvc")),
-        ignore = "the reference is the MSVC release; cosf/sinf come from the platform C runtime"
+        ignore = "the reference calls the Windows UCRT's cosf/sinf; this target's libm may differ"
     )]
     fn ggml_order_rope_matches_ggml_bit_for_bit() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

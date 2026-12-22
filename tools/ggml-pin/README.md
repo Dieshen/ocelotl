@@ -4,7 +4,7 @@ Regenerate the kernel fixtures in `fixtures/kernels/` from the official llama.cp
 b11606 CPU release itself, not from a reimplementation. Every program loads the
 release DLLs directly and calls their own code.
 
-Shared setup (Windows, MSVC developer prompt):
+Shared setup (Windows, MSVC developer prompt for building the pin programs):
 
 | step | what |
 |---|---|
@@ -50,6 +50,7 @@ tinyBLAS partial last vector, and the vec_dot tail.
 
 `ggml_rope_pin` runs a real `ggml_rope_ext` graph with Gemma4's settings (NEOX, freq_scale 1,
 ext_factor 0, attn_factor 1). Two facts the fixture pins: ggml builds each angle by repeated
-multiplication (`theta *= theta_scale`), and the MSVC release contracts each rotation line to a
-fused multiply-add. The angles go through the C runtime's `cosf`/`sinf`, so the bit-exact test
-runs on Windows MSVC only.
+multiplication (`theta *= theta_scale`), and the release, built by clang
+(`cmake/x64-windows-llvm.cmake`), contracts each rotation line to a fused multiply-add. The
+angles go through the Windows UCRT's `cosf`/`sinf`, so the bit-exact test runs only on
+`x86_64-pc-windows-msvc`, whose `f32::cos`/`sin` gave the same bits.
