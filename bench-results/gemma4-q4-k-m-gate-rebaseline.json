@@ -1,0 +1,63 @@
+{
+  "allowed_disagreements": 564.5631429995781,
+  "chunks": 16,
+  "confident_disagreement": [
+    {
+      "allowed": 290.124756808418,
+      "cpu_lead_nats": 0.15039291977882385,
+      "cuda_count": 258,
+      "ocelotl_count": 161,
+      "percentile": 50,
+      "within": true
+    },
+    {
+      "allowed": 66.42220510185595,
+      "cpu_lead_nats": 0.6111909665167331,
+      "cuda_count": 52,
+      "ocelotl_count": 19,
+      "percentile": 90,
+      "within": true
+    },
+    {
+      "allowed": 10.898979485566356,
+      "cpu_lead_nats": 1.178035553246737,
+      "cuda_count": 6,
+      "ocelotl_count": 3,
+      "percentile": 99,
+      "within": true
+    }
+  ],
+  "cuda_disagreements": 519,
+  "cuda_max_flipped_lead_nats_information_only": 3.1196765080094337,
+  "logits_fnv1a64": [
+    "b50dd727094f2b00",
+    "f9042a4ebd1e74f8",
+    "17eeec670a311735",
+    "1157447598c26e69",
+    "f46ea55124740ff9",
+    "d6ff3302fc9cd426",
+    "858deef790e38e01",
+    "36dd07ac2c438718",
+    "6cc05424f2db4191",
+    "342130e4b78643b3",
+    "1bbce891a548f266",
+    "29e342971fe98f07",
+    "3bdda1dea349ab7b",
+    "614baba8ee9219f3",
+    "e97e54132c4e7a0a",
+    "e9a8f7c1fb433a4a"
+  ],
+  "max_kld": 1.7961214780807495,
+  "mean_kld": 0.012490468989479381,
+  "mean_ppl": 77.24732767988259,
+  "mean_ppl_base": 75.01001913663133,
+  "median_kld": 0.005396099761128426,
+  "model": "gemma-4-E4B-it-Q4_K_M.gguf",
+  "ocelotl_disagreements": 426,
+  "ocelotl_max_flipped_lead_nats_information_only": 2.561318378895521,
+  "p999_kld": 0.5163174867630005,
+  "p99_kld": 0.10632538795471191,
+  "scored_tokens": 8176,
+  "threads": 16,
+  "top1_agreement_pct": 94.78962818003914
+}

@@ -3,6 +3,32 @@
 Measurements kept with the branch that produced them. Each entry says what was
 measured, on what, and whether it is a gate result or a diagnosis.
 
+## Gemma4 Q4_K_M: re-baseline after the BF16 and RoPE change (gate result)
+
+**Date:** 2026-12-22. **Branch:** `gemma4/q8-0`, built from 25d0df2.
+**Verdict:** passes. Against the 2026-12-17 run below, mean, p99, p99.9 and max
+KLD are lower; median KLD, top-1 disagreements (415 to 426) and the p90
+confident count (18 to 19) are higher. The paired difference is inside noise.
+Side-by-side table: `docs/validation/parity.md`, "Q4_K_M re-baseline".
+
+- `gemma4-q4-k-m-gate-rebaseline.json`: all 16 chunks on 16 threads, 2,564 s
+  at below-normal priority.
+- `gemma4-q4-k-m-gate-rebaseline-positions.csv`: the same run per position.
+
+## Gemma4 Q8_0: the first full gate (gate result)
+
+**Date:** 2026-12-17, judged again from the saved positions on 2026-12-21.
+**Branch:** `gemma4/q8-0`. **Verdict:** passes under the top-1 margin added on
+2026-12-21; it failed the rule before that by 12 tokens (213 disagreements
+against 201). See `docs/validation/parity.md`, "Top-1 margin".
+
+- `gemma4-q8-0-gate.json`: all 16 chunks on 16 threads, 3,235 s. Mean KLD
+  0.003408, p99 0.029871, max 2.061856, top-1 97.395%; confident disagreements
+  108 / 19 / 1, allowed 120.0 / 28.9 / 4.8. The binary was built before its
+  gate code was committed; 25d0df2, rebuilt, gives the same chunk-1
+  fingerprint, `3c93f1021a246492`.
+- `gemma4-q8-0-gate-positions.csv`: the same run per position.
+
 ## Gemma4 Q4_K_M: the rebuilt gate (gate result)
 
 **Date:** 2026-12-17. **Branch:** `gemma4/gate-rebuild`. **Verdict:** clean

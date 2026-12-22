@@ -140,8 +140,10 @@ so neither is part of the 0.1.0 support claim.
   them (`fixtures/tokenizer/llama_tokenize_b11606_*`).
 - Logits are judged relative to llama.cpp's own noise
   (`docs/validation/parity.md`, Gemma4 Logit Contract): inside the llama.cpp
-  CUDA-against-CPU floor on KL divergence and confident disagreement, plus a
-  regression lock on the chunk-1 logits.
+  CUDA-against-CPU floor on KL divergence, top-1 disagreement (with a counting
+  margin since 2026-12-21) and confident disagreement, plus a regression lock
+  on the chunk-1 logits. Both pinned uploads, Q4_K_M and Q8_0, run natively
+  and have their own floor and lock.
 - With llama.cpp pinned to non-flash attention, F32 K/V cache, and no repacking,
   the complete real-artifact layer-0 discriminator matches through `l_out-0`;
   the largest sampled difference was approximately `6.2e-5`, well inside the

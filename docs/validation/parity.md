@@ -179,7 +179,9 @@ tag/commit and record that build identity in the tokenizer fixture.
 **Owner decision, 2026-12-13**: Gemma4 logits are judged "relative to
 llama.cpp's own noise". Every threshold below is measured from llama.cpp
 against itself; none is chosen by hand, and none may be relaxed after it is
-measured. This contract supersedes the raw-logit `0.05`-absolute shape used by
+measured. (One owner-approved exception: on 2026-12-21 the top-1 rule was
+loosened by a counting margin whose width is chosen, after Q8_0 had failed the
+old rule. See "Top-1 margin" below.) This contract supersedes the raw-logit `0.05`-absolute shape used by
 the earlier fixtures, whose evidence was on a different upload (below).
 
 **Reference** (`fixtures/gemma4/llama_cpp_reference.json`):
@@ -231,9 +233,13 @@ prompts 0, 2, 6 and 7 do not diverge (prompt 0 stops at 14 tokens on both).
 recorded below). One averaged check, ocelotl against llama.cpp CPU over the
 same corpus, chunks and 8,176 scored tokens:
 
-1. *KL divergence:* mean, p99 and max at or below the CUDA column, top-1
-   agreement at or above it.
-2. *Confident disagreement:* at each threshold X, ocelotl's count of positions
+1. *KL divergence:* mean, p99 and max at or below the CUDA column.
+2. *Top-1:* ocelotl's count of positions where its top-1 differs from
+   llama.cpp CPU's must be at most c + 2*sqrt(c), where c is llama.cpp CUDA's
+   count for the same upload (since 2026-12-21; before that, agreement at or
+   above CUDA's, which is a limit of c with no margin). Q4_K_M: c = 519,
+   allowed 564.6. Q8_0: c = 201, allowed 229.4.
+3. *Confident disagreement:* at each threshold X, ocelotl's count of positions
    where its top-1 differs from llama.cpp CPU's while CPU's lead over its
    runner-up exceeds X must be at most c + 2*sqrt(c), where c is llama.cpp
    CUDA's count at the same X. X is the p50, p90 and p99 of CPU's lead over
@@ -248,8 +254,29 @@ Greedy generation is not gated. `local_gemma4_q4_k_m_greedy_divergence_report`
 records where ocelotl's teacher-forced stream first leaves llama.cpp CPU's, and
 `local_gemma4_q4_k_m_greedy_smoke_answers_paris` checks free-running output
 reads sensibly (prompt 0 continues with " Paris."). A decode-mode check waits
-for Gemma4 KV-cache decode. Q8_0 gets its own noise floor, measured the same
-way, before ocelotl is judged on it.
+for Gemma4 KV-cache decode. Q8_0 has its own noise floor, measured the same
+way (below).
+
+**Top-1 margin, added 2026-12-21 with the owner's approval, after a failure.**
+Q8_0's full run of 2026-12-17 passed every other gated metric and failed the
+old top-1 rule by 12 tokens: 213 disagreements against CUDA's 201. The rule was
+changed after seeing that result, and the change is what makes Q8_0 pass.
+
+- *Reason:* the old rule compared two noisy counts with no margin, so an
+  implementation exactly as noisy as CUDA would fail it about half the time.
+  The confident-disagreement rule already allowed for this; top-1 did not.
+- *What changed:* top-1 uses the confident rule's own allowance,
+  c + 2*sqrt(c), through the same function (`confident::allowed`). c comes from
+  CUDA alone. The two-sigma width is chosen, not measured. The KL-divergence
+  limits and the confident rule are unchanged.
+- *What it costs:* the gate is looser. In agreement terms the limit moves from
+  93.652% to 93.10% for Q4_K_M and from 97.542% to 97.20% for Q8_0. Nothing in
+  the recorded sabotages changes verdict: layer 20 x1.10 (476 disagreements
+  over the whole corpus, measured on the numerics of that date) passed the old
+  limit of 519 and passes the new one of 564.6 by a wider margin, so **a 10%
+  error in one layer is still invisible to the gate**, and the x1.50 and x0.00
+  runs still fail on mean and p99 KL divergence. The regression lock, not this
+  gate, is what catches a change of that size.
 
 **Result, Q4_K_M KL divergence** (measured 2026-12-14, release build, CPU path,
 `local_gemma4_q4_k_m_kld_against_llama_cpp_cpu_is_within_the_cuda_noise_floor`,
@@ -389,7 +416,9 @@ sabotage, run over the whole corpus this time (its chunk-1 logits fingerprint
 `687f075d86df664d` differs from the clean `fce3a6d084a64bd6`, so the
 perturbation was in effect), **passes the rebuilt gate**: every KLD metric is
 inside the CUDA floor, and its confident-disagreement counts (238, 34, 4) are
-within the allowances, though above clean ocelotl's (165, 18, 3). A 10% error
+within the allowances, though above clean ocelotl's (165, 18, 3). Under the
+top-1 margin of 2026-12-21 it still passes: 476 disagreements against 564.6
+allowed (the limit was 519). A 10% error
 in one of 42 layers is inside llama.cpp's own CPU-against-CUDA noise by both
 measures, so this gate cannot see it. Nothing was tightened to make it red.
 B2 separates the two runs (x1.10 fails it on all four metrics, clean ocelotl
@@ -414,8 +443,10 @@ llama.cpp, it pins today's numbers.
 
 **Regression lock.** `fixtures/gemma4/regression_lock_q4_k_m.json` pins the
 FNV-1a 64 fingerprint of ocelotl's chunk-1 logits on the pinned Q4_K_M upload
-(`fce3a6d084a64bd6`, 512 rows of 262,144 logits, recorded at main after the
-threaded CPU path; identical on 1, 4, 8 and 16 threads). The fixture carries
+(`b50dd727094f2b00` since 2026-12-22, 512 rows of 262,144 logits, recorded at
+16 threads; `fce3a6d084a64bd6` before the re-baseline below, which was
+identical on 1, 4, 8 and 16 threads). The Q8_0 upload has its own,
+`3c93f1021a246492`. The fixture carries
 chunk 1's llama.cpp token ids, so the check needs only the model file.
 `local_gemma4_chunk1_logits_match_the_regression_lock` (which reads the
 quant from the model file and loads that upload's lock) requires the
@@ -427,8 +458,11 @@ its final line: a skipped lock is not a run. CI has no model file, so CI
 always reports it skipped; the lock is a local gate, run before merging any
 change to the Gemma4 CPU path or the kernels it uses.
 
-Sabotage, measured on a scratch build that is not committed (each flip
-printed a line when it fired):
+The committed numerics change of 2026-12-22 tripped the lock before it was
+re-pinned: against the old fixture the test failed with `b50dd727094f2b00`.
+Sabotage, measured on 2026-12-17 on a scratch build that is not committed (each
+flip printed a line when it fired; the fingerprints are from the numerics of
+that date):
 
 | scratch build | chunk-1 fingerprint | lock |
 |---|---|---|
@@ -453,6 +487,36 @@ puts the new KL-divergence and confident-disagreement numbers in the PR body
 next to the old ones. A PR that is not meant to change numerics never
 touches the fingerprint; a lock failure there is a bug to find, not a fixture
 to update.
+
+**Q4_K_M re-baseline, 2026-12-22.** The BF16 per-layer projection and the
+RoPE arithmetic now match ggml's, for every upload, so Q4_K_M's numbers moved
+too. Full gate on the committed code (25d0df2), 16 chunks, 16 threads, 2,564 s;
+report in `bench-results/gemma4-q4-k-m-gate-rebaseline.json`. **It passes, but
+not every number improved:**
+
+| metric vs llama.cpp CPU | before | after | limit | change |
+|---|---|---|---|---|
+| mean KL divergence | 0.013163 | 0.012490 | 0.021078 | better |
+| median KL divergence | 0.005289 | 0.005396 | not gated | **worse** |
+| p99 KL divergence | 0.125803 | 0.106325 | 0.199631 | better |
+| p99.9 KL divergence | 0.757124 | 0.516317 | not gated | better |
+| max KL divergence | 1.847646 | 1.796121 | 4.097429 | better |
+| top-1 disagreements | 415 (94.924%) | 426 (94.790%) | 564.6 | **worse** |
+| confident, above 0.1504 nats | 165 | 161 | 290.1 | better |
+| confident, above 0.6112 nats | 18 | 19 | 66.4 | **worse** |
+| confident, above 1.1780 nats | 3 | 3 | 10.9 | same |
+| mean perplexity (CPU's own 75.0100) | 77.2826 | 77.2473 | not gated | closer |
+| chunk-1 fingerprint | `fce3a6d084a64bd6` | `b50dd727094f2b00` | exact | re-pinned |
+
+Paired over the same 8,176 positions, 195 old top-1 disagreements went away
+and 206 new ones appeared (exact McNemar p = 0.62). The net 11 is what
+reshuffling near-ties gives; this run cannot tell it from no change. The same
+holds for the improvement in the mean: its 95% interval (bootstrap over blocks
+of 73 positions) is -0.0017 to +0.0004, and the median's is -0.0001 to
++0.0003, both including zero. So the matched arithmetic is exact op by op, but
+on Q4_K_M it has no measured effect on whole-model accuracy in either
+direction. The x1.10, x1.50 and x0.00 sabotages above were measured on the
+earlier numerics and were not repeated.
 
 **Per-upload fixtures (2026-12-17).** Each pinned upload has its own floor,
 confident-disagreement thresholds and lock:
@@ -513,13 +577,30 @@ The same MSVC build against the release base over all 16 chunks: mean KLD
 the Q8_0 CUDA floor. Closing the rest of the gap would pay only if every op
 became bit-exact, and that is not the goal.
 
-**Chunk 1 is not the gate.** With the three matched kernels, Q8_0 chunk 1 is
-inside CUDA's chunk-1 row on mean (0.002722 against 0.003095), p99 (0.020491
-against 0.034599) and max (0.075442 against 0.144266), and below it on top-1:
-490 of 511 against 493 (95.890% against 96.477%). The MSVC build of llama.cpp
-is also below CUDA on chunk-1 top-1 (96.282%). Three tokens of one chunk is
-within single-chunk noise; top-1 is judged on all 16 chunks, as the gate is
-defined.
+**Result, Q8_0** (full run 2026-12-17, 16 chunks, 8,176 tokens, 16 threads;
+judged again from its saved per-position data on 2026-12-21 under the current
+top-1 rule, `local_gemma4_rescore_saved_gate_run`; report in
+`bench-results/gemma4-q8-0-gate.json`): **passes, and passes top-1 only because
+of the margin above.**
+
+| metric vs llama.cpp CPU | ocelotl | limit | result |
+|---|---|---|---|
+| mean KL divergence | 0.003408 | 0.003583 | pass |
+| median KL divergence | 0.001334 | (CUDA 0.001288) | not gated |
+| p99 KL divergence | 0.029871 | 0.031942 | pass |
+| p99.9 KL divergence | 0.134893 | (CUDA 0.135186) | not gated |
+| max KL divergence | 2.061856 | 2.087461 | pass |
+| top-1 disagreements | 213 (97.395% agreement) | 229.4 (c = 201, 97.542%) | pass; failed the old limit of 201 |
+| confident, above 0.0591 / 0.2151 / 0.4631 nats | 108 / 19 / 1 | 120.0 / 28.9 / 4.8 | pass |
+
+That run's binary was built before its gate code was committed. The committed
+code (25d0df2), rebuilt, gives the same chunk-1 fingerprint,
+`3c93f1021a246492`, which is the Q8_0 regression lock.
+
+Chunk 1 alone is not the gate: there Q8_0 has 490 of 511 top-1 matches against
+CUDA's 493, while mean, p99 and max are inside CUDA's chunk-1 row. The MSVC
+build of llama.cpp is also below CUDA on chunk-1 top-1 (96.282% against
+96.477%). Top-1 is judged on all 16 chunks.
 
 **The locks are platform-specific.** `RopeArithmetic::GgmlX86` reproduces the
 Windows x64 release, which is built by clang (`cmake/x64-windows-llvm.cmake`)
