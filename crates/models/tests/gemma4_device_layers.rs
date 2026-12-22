@@ -38,7 +38,7 @@ use ocelotl_loader::{
     GgmlTensorType, GgufQuantizedRows, LoadedGgufKQuantTensorBytes, inspect_gguf,
 };
 use ocelotl_models::gemma::gemma4::device::{DeviceKv, Gemma4DeviceModel};
-use ocelotl_models::gemma::{Gemma4Config, load_gemma4_text_model_from_gguf};
+use ocelotl_models::gemma::{Gemma4Config, Gemma4Quantization, load_gemma4_text_model_from_gguf};
 use rayon::prelude::*;
 
 const NMSE_LIMIT: f64 = 5e-4;
@@ -428,7 +428,11 @@ fn every_gpu_layer_matches_the_cpu_layer() {
         logits: trace.logits,
     };
 
-    let model = Gemma4DeviceModel::place(model, CubeClKernelBackend::new_gpu(0)).unwrap();
+    let model =
+        Gemma4DeviceModel::place_unvalidated(model, CubeClKernelBackend::new_gpu(0)).unwrap();
+    if model.config().quantization != Gemma4Quantization::Q4KM {
+        println!("this upload fails the llama.cpp gate on the GPU, so `place` refuses it");
+    }
     let layers = model.config().block_count;
     let mut failed = Vec::new();
     let mut worst: BTreeMap<String, (f64, usize, f64, usize)> = BTreeMap::new();
@@ -489,4 +493,17 @@ fn every_gpu_layer_matches_the_cpu_layer() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// `place` itself refuses the upload that failed the gate.
+#[test]
+#[ignore = "needs a GPU and the pinned Q8_0 Gemma4 GGUF at OCELOTL_GEMMA4_Q8_0_GGUF_PATH"]
+fn q8_0_is_refused_on_the_gpu() {
+    let path = std::env::var("OCELOTL_GEMMA4_Q8_0_GGUF_PATH").expect("Q8_0 GGUF path");
+    let mut config = Gemma4Config::try_from(&inspect_gguf(path.as_ref()).unwrap()).unwrap();
+    config.multimodal = false;
+    let cpu = Arc::new(CpuKernelBackend::scalar());
+    let model = load_gemma4_text_model_from_gguf(&path, config, cpu).unwrap();
+    let err = Gemma4DeviceModel::place(model, CubeClKernelBackend::new_gpu(0)).unwrap_err();
+    assert!(err.to_string().contains("q8_0"), "{err}");
 }

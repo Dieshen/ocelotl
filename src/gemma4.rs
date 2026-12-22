@@ -1684,7 +1684,8 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             load_text_projected_gemma4_model_with_native_attention(&local_gemma4_gguf_path());
         let started = std::time::Instant::now();
         let backend = ocelotl_kernels::CubeClKernelBackend::new_gpu(0);
-        let model = Gemma4DeviceModel::place(model, backend).expect("weights must place");
+        let model =
+            Gemma4DeviceModel::place_unvalidated(model, backend).expect("weights must place");
         eprintln!("placed in {:.1}s", started.elapsed().as_secs_f64());
         judge_logits_against_llama_cpp_cpu(
             serde_json::json!({ "backend": "gpu" }),

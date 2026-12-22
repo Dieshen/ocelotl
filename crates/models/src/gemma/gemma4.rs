@@ -65,6 +65,20 @@ impl Gemma4Quantization {
     }
 }
 
+/// Whether the GPU model may run this quantization: only those whose GPU logits
+/// passed the whole llama.cpp gate (docs/validation/parity.md). Q8_0 did not.
+#[cfg(any(test, feature = "_gpu"))]
+fn ensure_gpu_validated(quantization: &Gemma4Quantization) -> Result<()> {
+    match quantization {
+        Gemma4Quantization::Q4KM => Ok(()),
+        other => Err(OcelotlError::Unsupported(UnsupportedError {
+            feature: "Gemma4 on the GPU".to_string(),
+            requested: Some(other.label()),
+            supported: vec!["q4_k_m; run other quantizations on the CPU".to_string()],
+        })),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gemma4Config {
     pub context_length: usize,
@@ -4236,6 +4250,19 @@ mod tests {
             has_quantized_tensors: true,
             tensor_count: 23,
             multimodal: true,
+        }
+    }
+
+    #[test]
+    fn only_q4_k_m_is_validated_for_the_gpu() {
+        assert!(ensure_gpu_validated(&Gemma4Quantization::Q4KM).is_ok());
+        for refused in [
+            Gemma4Quantization::Q8_0,
+            Gemma4Quantization::Unquantized,
+            Gemma4Quantization::FileType(17),
+        ] {
+            let err = ensure_gpu_validated(&refused).unwrap_err().to_string();
+            assert!(err.contains(&refused.label()), "{err}");
         }
     }
 

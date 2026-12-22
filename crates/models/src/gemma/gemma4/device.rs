@@ -163,8 +163,17 @@ fn packed_format(kind: &Gemma4NativeProjectionKind) -> Result<PackedFormat> {
 
 impl Gemma4DeviceModel {
     /// Move `model`'s weights to the GPU. The host copies are dropped as each
-    /// is placed, except the two embedding tables.
+    /// is placed, except the two embedding tables. Only a quantization whose
+    /// GPU logits passed the llama.cpp gate is accepted.
     pub fn place(model: Gemma4TextModel, backend: CubeClKernelBackend) -> Result<Self> {
+        ensure_gpu_validated(&model.config.quantization)?;
+        Self::place_unvalidated(model, backend)
+    }
+
+    /// [`Self::place`] without the quantization check, for the tests that
+    /// decide what that check accepts.
+    #[doc(hidden)]
+    pub fn place_unvalidated(model: Gemma4TextModel, backend: CubeClKernelBackend) -> Result<Self> {
         let Gemma4TextModel {
             config,
             weights,
