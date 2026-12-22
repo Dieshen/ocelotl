@@ -6,10 +6,9 @@
 //! layer is fed the CPU's own input (and the CPU's keys and values where it
 //! shares them), so an error can neither accumulate nor hide behind another.
 //!
-//! The CPU side runs the packed weights dequantized to f32. Activations meeting
-//! Q8_0 weights are rounded to Q8_0 on both sides, as llama.cpp does. For the
-//! K-quants the CPU's usual kernels round too and the GPU does not, so here
-//! neither does: that would hide the errors looked for.
+//! The CPU side runs the packed weights dequantized to f32. Its usual kernels
+//! copy llama.cpp and round the activations to 8 bits too. The GPU does not, so
+//! here neither side does: that would hide the errors looked for.
 //!
 //! Limits are llama.cpp's for a backend against its CPU
 //! (`tests/test-backend-ops.cpp`, b11606): NMSE `5e-4` after a matrix product.
@@ -27,9 +26,7 @@ use std::sync::{Arc, Mutex};
 use ocelotl_core::{Result, TokenId};
 use ocelotl_kernels::bf16::{Bf16Activations, Bf16MatrixRef};
 use ocelotl_kernels::k_quant::{GgmlKQuantKind, GgmlKQuantMatrixRef};
-use ocelotl_kernels::q8_0::{
-    Q8_0Activations, Q8_0MatrixRef, dequantize, quantize_activations_q8_0,
-};
+use ocelotl_kernels::q8_0::{Q8_0Activations, Q8_0MatrixRef};
 use ocelotl_kernels::{
     CpuKernelBackend, CpuKernelMode, CubeClKernelBackend, DeviceTensor, KernelBackend,
     KernelContext,
@@ -38,7 +35,7 @@ use ocelotl_loader::{
     GgmlTensorType, GgufQuantizedRows, LoadedGgufKQuantTensorBytes, inspect_gguf,
 };
 use ocelotl_models::gemma::gemma4::device::{DeviceKv, Gemma4DeviceModel};
-use ocelotl_models::gemma::{Gemma4Config, Gemma4Quantization, load_gemma4_text_model_from_gguf};
+use ocelotl_models::gemma::{Gemma4Config, load_gemma4_text_model_from_gguf};
 use rayon::prelude::*;
 
 const NMSE_LIMIT: f64 = 5e-4;
@@ -147,13 +144,7 @@ impl KernelBackend for ExactLinears {
     ) -> Result<()> {
         assert!(bias.is_none(), "Gemma4 has no biases");
         let shape = (m.input_features, m.output_features);
-        let blocks = quantize_activations_q8_0(x);
-        let rounded = dequantize(Q8_0MatrixRef {
-            input_features: m.input_features,
-            output_features: rows,
-            data: &blocks,
-        });
-        self.packed(&rounded, rows, (GgmlTensorType::Q8_0, m.data), shape, out)
+        self.packed(x, rows, (GgmlTensorType::Q8_0, m.data), shape, out)
     }
     fn linear_bf16(
         &self,
@@ -428,11 +419,7 @@ fn every_gpu_layer_matches_the_cpu_layer() {
         logits: trace.logits,
     };
 
-    let model =
-        Gemma4DeviceModel::place_unvalidated(model, CubeClKernelBackend::new_gpu(0)).unwrap();
-    if model.config().quantization != Gemma4Quantization::Q4KM {
-        println!("this upload fails the llama.cpp gate on the GPU, so `place` refuses it");
-    }
+    let model = Gemma4DeviceModel::place(model, CubeClKernelBackend::new_gpu(0)).unwrap();
     let layers = model.config().block_count;
     let mut failed = Vec::new();
     let mut worst: BTreeMap<String, (f64, usize, f64, usize)> = BTreeMap::new();
@@ -493,17 +480,4 @@ fn every_gpu_layer_matches_the_cpu_layer() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
-}
-
-/// `place` itself refuses the upload that failed the gate.
-#[test]
-#[ignore = "needs a GPU and the pinned Q8_0 Gemma4 GGUF at OCELOTL_GEMMA4_Q8_0_GGUF_PATH"]
-fn q8_0_is_refused_on_the_gpu() {
-    let path = std::env::var("OCELOTL_GEMMA4_Q8_0_GGUF_PATH").expect("Q8_0 GGUF path");
-    let mut config = Gemma4Config::try_from(&inspect_gguf(path.as_ref()).unwrap()).unwrap();
-    config.multimodal = false;
-    let cpu = Arc::new(CpuKernelBackend::scalar());
-    let model = load_gemma4_text_model_from_gguf(&path, config, cpu).unwrap();
-    let err = Gemma4DeviceModel::place(model, CubeClKernelBackend::new_gpu(0)).unwrap_err();
-    assert!(err.to_string().contains("q8_0"), "{err}");
 }
