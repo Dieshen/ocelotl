@@ -29,6 +29,9 @@ const LM_HEAD_ROWS: usize = 32_768;
 
 struct DeviceLayer {
     attention: Gemma4LayerAttentionDims,
+    /// Decides the head width and the RoPE tables. Not the same as having no
+    /// window: a file may declare no window size at all.
+    global: bool,
     window: Option<usize>,
     kv_source: Option<usize>,
     attn_norm: DeviceTensor,
@@ -197,11 +200,11 @@ impl Gemma4DeviceModel {
                     v_norm: b.upload(&vec![1.0; attention.key_length])?,
                 }),
             };
+            let global = gemma4_uses_global_attention(&config, i);
             layers.push(DeviceLayer {
                 attention,
-                window: config
-                    .attention_sliding_window
-                    .filter(|_| !gemma4_uses_global_attention(&config, i)),
+                global,
+                window: config.attention_sliding_window.filter(|_| !global),
                 kv_source,
                 attn_norm: b.upload(&w.attn_norm_w)?,
                 q: place_projection(b, att.attn_q[i].take(), &w.attn_q_w, attention.q_width, h)?,
@@ -400,9 +403,10 @@ impl Gemma4DeviceModel {
         let epl = cfg.embedding_length_per_layer_input;
         let (q_heads, kv_heads) = (cfg.attention_head_count, cfg.attention_head_count_kv);
         let head_dim = layer.attention.key_length;
-        let rope = match layer.window {
-            Some(_) => &prompt.window_rope,
-            None => &prompt.global_rope,
+        let rope = if layer.global {
+            &prompt.global_rope
+        } else {
+            &prompt.window_rope
         };
         let project = |x: &DeviceTensor, w: &DeviceLinear| -> Result<DeviceTensor> {
             let out = b.alloc(rows * w.out_features())?;

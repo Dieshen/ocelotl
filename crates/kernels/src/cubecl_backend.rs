@@ -99,6 +99,22 @@ impl CubeClKernelBackend {
         head_dim: usize,
         n_heads: usize,
     ) -> Result<()> {
+        // The kernel indexes the tables unchecked.
+        let row = head_dim.checked_mul(n_heads).filter(|n| *n > 0);
+        let covered = row.is_some_and(|row| {
+            let needed = (x.len() / row).checked_mul(head_dim / 2);
+            head_dim % 2 == 0
+                && x.len() % row == 0
+                && needed.is_some_and(|n| cos.len() >= n && sin.len() >= n)
+        });
+        if !covered {
+            return Err(cubecl_wgpu_err(format!(
+                "rope_tables_d: {} values as {n_heads} heads of {head_dim} do not fit tables of {} and {}",
+                x.len(),
+                cos.len(),
+                sin.len()
+            )));
+        }
         #[cfg(feature = "_gpu")]
         {
             if let (Some(x_buf), Some(c_buf), Some(s_buf)) = (

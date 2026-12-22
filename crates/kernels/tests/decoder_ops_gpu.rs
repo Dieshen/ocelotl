@@ -136,3 +136,24 @@ fn elementwise_decoder_ops_match_the_cpu() {
             .is_err()
     );
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn rope_rejects_tables_shorter_than_the_rows_it_rotates() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let (rows, heads, head_dim) = (3, 2, 8);
+    let x = gpu.upload(&data(rows * heads * head_dim, 7, 1.0)).unwrap();
+    let full = gpu.upload(&vec![1.0; rows * head_dim / 2]).unwrap();
+    let short = gpu.upload(&vec![1.0; rows * head_dim / 2 - 1]).unwrap();
+    gpu.rope_tables_d(&x, &full, &full, head_dim, heads)
+        .unwrap();
+    for (cos, sin, head_dim, heads) in [
+        (&short, &full, head_dim, heads),
+        (&full, &short, head_dim, heads),
+        // Wider heads than the tables were built for.
+        (&full, &full, 2 * head_dim, 1),
+        (&full, &full, head_dim, 0),
+    ] {
+        assert!(gpu.rope_tables_d(&x, cos, sin, head_dim, heads).is_err());
+    }
+}
