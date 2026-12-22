@@ -508,9 +508,10 @@ not every number improved:**
 | mean perplexity (CPU's own 75.0100) | 77.2826 | 77.2473 | not gated | closer |
 | chunk-1 fingerprint | `fce3a6d084a64bd6` | `b50dd727094f2b00` | exact | re-pinned |
 
-Paired over the same 8,176 positions, 195 old top-1 disagreements went away
-and 206 new ones appeared (exact McNemar p = 0.62). The net 11 is what
-reshuffling near-ties gives; this run cannot tell it from no change. The same
+Top-1 is 11 worse, and the paired test cannot tell that from noise. Over the
+same 8,176 positions, 220 disagree with llama.cpp CPU in both runs, 195 only in
+the old one and 206 only in the new one (z = 0.55, exact McNemar p = 0.62). KL
+divergence is lower at 4,181 positions and higher at 3,984. The same
 holds for the improvement in the mean: its 95% interval (bootstrap over blocks
 of 73 positions) is -0.0017 to +0.0004, and the median's is -0.0001 to
 +0.0003, both including zero. So the matched arithmetic is exact op by op, but
