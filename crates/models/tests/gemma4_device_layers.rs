@@ -6,9 +6,10 @@
 //! layer is fed the CPU's own input (and the CPU's keys and values where it
 //! shares them), so an error can neither accumulate nor hide behind another.
 //!
-//! The CPU side runs the packed weights dequantized to f32. Its usual kernels
-//! copy llama.cpp and quantize the activations too, which moves results more
-//! than the errors looked for here.
+//! The CPU side runs the packed weights dequantized to f32. Activations meeting
+//! Q8_0 weights are rounded to Q8_0 on both sides, as llama.cpp does. For the
+//! K-quants the CPU's usual kernels round too and the GPU does not, so here
+//! neither does: that would hide the errors looked for.
 //!
 //! Limits are llama.cpp's for a backend against its CPU
 //! (`tests/test-backend-ops.cpp`, b11606): NMSE `5e-4` after a matrix product.
@@ -26,7 +27,9 @@ use std::sync::{Arc, Mutex};
 use ocelotl_core::{Result, TokenId};
 use ocelotl_kernels::bf16::{Bf16Activations, Bf16MatrixRef};
 use ocelotl_kernels::k_quant::{GgmlKQuantKind, GgmlKQuantMatrixRef};
-use ocelotl_kernels::q8_0::{Q8_0Activations, Q8_0MatrixRef};
+use ocelotl_kernels::q8_0::{
+    Q8_0Activations, Q8_0MatrixRef, dequantize, quantize_activations_q8_0,
+};
 use ocelotl_kernels::{
     CpuKernelBackend, CpuKernelMode, CubeClKernelBackend, DeviceTensor, KernelBackend,
     KernelContext,
@@ -144,7 +147,13 @@ impl KernelBackend for ExactLinears {
     ) -> Result<()> {
         assert!(bias.is_none(), "Gemma4 has no biases");
         let shape = (m.input_features, m.output_features);
-        self.packed(x, rows, (GgmlTensorType::Q8_0, m.data), shape, out)
+        let blocks = quantize_activations_q8_0(x);
+        let rounded = dequantize(Q8_0MatrixRef {
+            input_features: m.input_features,
+            output_features: rows,
+            data: &blocks,
+        });
+        self.packed(&rounded, rows, (GgmlTensorType::Q8_0, m.data), shape, out)
     }
     fn linear_bf16(
         &self,

@@ -408,11 +408,7 @@ impl Gemma4DeviceModel {
         } else {
             &prompt.window_rope
         };
-        let project = |x: &DeviceTensor, w: &DeviceLinear| -> Result<DeviceTensor> {
-            let out = b.alloc(rows * w.out_features())?;
-            b.linear_placed_d(x, rows, w, None, &out)?;
-            Ok(out)
-        };
+        let project = |x: &DeviceTensor, w: &DeviceLinear| project(b, x, rows, w);
         let norm = |x: &DeviceTensor, width, w: &DeviceTensor| -> Result<DeviceTensor> {
             let out = b.alloc(x.len())?;
             b.rmsnorm_d(x, x.len() / width, width, w, eps, &out)?;
@@ -512,8 +508,7 @@ impl Gemma4DeviceModel {
         let mut column = 0;
         for part in &self.lm_head {
             let width = part.out_features();
-            let out = b.alloc(scored * width)?;
-            b.linear_placed_d(&normed, scored, part, None, &out)?;
+            let out = project(b, &normed, scored, part)?;
             let values = out.to_host_owned()?;
             logits
                 .par_chunks_mut(vocab)
@@ -534,6 +529,23 @@ impl Gemma4DeviceModel {
         }
         Ok(logits)
     }
+}
+
+/// `x` through `w`. Activations meeting Q8_0 weights are rounded to Q8_0 first,
+/// as llama.cpp does and as `Q8_0Activations::QuantizedQ8_0` does on the CPU.
+fn project(
+    b: &CubeClKernelBackend,
+    x: &DeviceTensor,
+    rows: usize,
+    w: &DeviceLinear,
+) -> Result<DeviceTensor> {
+    let out = b.alloc(rows * w.out_features())?;
+    if w.kind() == PackedFormat::Q8_0.kind() {
+        b.linear_placed_d(&b.round_to_q8_0_d(x)?, rows, w, None, &out)?;
+    } else {
+        b.linear_placed_d(x, rows, w, None, &out)?;
+    }
+    Ok(out)
 }
 
 /// The tokens' rows of a packed embedding table, times `scale`.

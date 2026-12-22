@@ -10,7 +10,7 @@ use super::{
     CubeClKernelBackend, GpuRuntime, WgpuDeviceBuffer, cubecl_wgpu_err, extract_wgpu_buf,
     tree_max_shared, tree_sum_shared,
 };
-use crate::DeviceTensor;
+use crate::{DeviceTensor, KernelBackend};
 
 const ELEMENT_THREADS: u32 = 256;
 const SCORE_TILE: u32 = 16;
@@ -143,6 +143,35 @@ impl CubeClKernelBackend {
         Ok(())
     }
 
+    /// `x` rounded as `block_q8_0` stores it: per 32 values, steps of a 127th
+    /// of the largest magnitude, the step itself an f16. The values of
+    /// `q8_0::quantize_activations_q8_0`, dequantized. Returns a new tensor.
+    pub fn round_to_q8_0_d(&self, x: &DeviceTensor) -> Result<DeviceTensor> {
+        const OP: &str = "round_to_q8_0_d";
+        let out = self.alloc(x.len())?;
+        let (x, dst) = (resident(OP, "x", x)?, resident(OP, "out", &out)?);
+        let n = x.len_f32;
+        if n % 32 != 0 {
+            return Err(cubecl_wgpu_err(format!(
+                "{OP}: {n} values, not whole blocks"
+            )));
+        }
+        let rounded = x.client.empty(n * size_of::<f32>());
+        // SAFETY: `n` is both lengths and a multiple of the 32 values a thread
+        // reads and writes; threads past the last block end early.
+        unsafe {
+            round_to_q8_0_kernel::launch_unchecked::<GpuRuntime>(
+                &x.client,
+                cell_count(n / 32)?,
+                cell_dim(),
+                ArrayArg::from_raw_parts(x.clone_handle(), n),
+                ArrayArg::from_raw_parts(rounded.clone(), n),
+            );
+        }
+        swap(dst, rounded);
+        Ok(out)
+    }
+
     /// Causal attention over a whole prompt, `out` shaped as `q`.
     pub fn attention_causal_d(
         &self,
@@ -262,6 +291,62 @@ fn mul_columns_kernel(
         terminate!();
     }
     out[i] = x[i] * table[i / width * stride + offset + i % width];
+}
+
+/// Nearest integer, ties to even. The drivers' own round leaves ties open.
+#[cube]
+fn round_ties_even(v: f32) -> f32 {
+    let low = f32::floor(v);
+    let rest = v - low;
+    let odd = low - 2.0 * f32::floor(low * 0.5);
+    if rest > 0.5 || (rest == 0.5 && odd == 1.0) {
+        low + 1.0
+    } else {
+        low
+    }
+}
+
+/// `v >= 0` rounded to f16 precision, on its bits: a driver may drop a cast to
+/// f16 and back.
+#[cube]
+fn round_to_half(v: f32) -> f32 {
+    if v < 6.103_515_6e-5 {
+        // Subnormal half: a multiple of 2^-24.
+        round_ties_even(v * 16_777_216.0) * 5.960_464_5e-8
+    } else {
+        let bits = u32::reinterpret(v);
+        let rest = bits & 0x1fff;
+        let kept = bits >> 13;
+        let up = rest > 0x1000 || (rest == 0x1000 && (kept & 1) == 1);
+        f32::reinterpret((kept + u32::cast_from(up)) << 13)
+    }
+}
+
+/// One thread per block of 32.
+#[cube(launch_unchecked)]
+fn round_to_q8_0_kernel(x: &Array<f32>, out: &mut Array<f32>) {
+    let base = ABSOLUTE_POS * 32;
+    if base >= out.len() {
+        terminate!();
+    }
+    let mut peak = f32::new(0.0);
+    for i in 0..32usize {
+        peak = f32::max(peak, f32::abs(x[base + i]));
+    }
+    let step = peak / 127.0;
+    let mut inverse = f32::new(0.0);
+    if peak > 0.0 {
+        inverse = 127.0 / peak;
+    }
+    let stored = round_to_half(step);
+    for i in 0..32usize {
+        let q = f32::clamp(
+            round_ties_even(x[base + i] * inverse),
+            f32::new(-128.0),
+            f32::new(127.0),
+        );
+        out[base + i] = q * stored;
+    }
 }
 
 /// `scores[h][i][j] = q_i . k_j * scale`, one cube per 16x16 tile and head.

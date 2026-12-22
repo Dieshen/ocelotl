@@ -11,6 +11,7 @@
 #![cfg(feature = "cubecl-wgpu")]
 
 use ocelotl_kernels::cubecl_backend::CausalAttentionShape;
+use ocelotl_kernels::q8_0::{Q8_0MatrixRef, dequantize, quantize_activations_q8_0};
 use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend, KernelBackend, mlp};
 
 const NMSE_DEFAULT: f64 = 1e-7;
@@ -156,4 +157,54 @@ fn rope_rejects_tables_shorter_than_the_rows_it_rotates() {
     ] {
         assert!(gpu.rope_tables_d(&x, cos, sin, head_dim, heads).is_err());
     }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn q8_0_rounding_matches_the_ggml_pinned_cpu_rounding() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    // Blocks across nine decades, so steps fall on both sides of f16's normal
+    // range, then a block of zeros and one of exact ties: step 1, halves.
+    let mut x = Vec::new();
+    for (seed, exponent) in (-6..=3).enumerate() {
+        x.extend(data(32 * 400, seed as u32 + 20, 10.0_f32.powi(exponent)));
+    }
+    x.extend([0.0; 32]);
+    x.push(127.0);
+    x.extend((0..31).map(|i| i as f32 - 15.5));
+    let blocks = quantize_activations_q8_0(&x);
+    let want = dequantize(Q8_0MatrixRef {
+        input_features: 32,
+        output_features: x.len() / 32,
+        data: &blocks,
+    });
+    let got = gpu
+        .round_to_q8_0_d(&gpu.upload(&x).unwrap())
+        .unwrap()
+        .to_host_owned()
+        .unwrap();
+    // A GPU division may be 2.5 ulp off, which can carry a value lying on a
+    // rounding boundary to the next step. Nothing else may differ.
+    let mut moved = 0;
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        if g != w {
+            let block = &x[i / 32 * 32..][..32];
+            let step = block.iter().fold(0.0_f32, |m, v| m.max(v.abs())) / 127.0;
+            let distance = (x[i] / step).fract().abs();
+            assert!(
+                (distance - 0.5).abs() < 1e-4 && (g - w).abs() < 1.01 * step,
+                "value {i}: {} -> {g}, CPU {w}, step {step}",
+                x[i]
+            );
+            moved += 1;
+        }
+    }
+    println!("{moved} of {} values one step off", x.len());
+    assert_eq!(
+        got[x.len() - 64..],
+        want[want.len() - 64..],
+        "zeros and ties"
+    );
+    assert!(moved <= x.len() / 10_000, "{moved} values off");
+    assert!(gpu.round_to_q8_0_d(&gpu.alloc(33).unwrap()).is_err());
 }
