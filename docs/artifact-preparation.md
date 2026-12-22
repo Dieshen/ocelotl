@@ -470,7 +470,16 @@ It reads only the two llama.cpp base files, and checks that the CUDA top-1
 agreement it reads from the stored records matches the one llama.cpp printed.
 The greedy tests are a report and a smoke test, not gates.
 
-The first checks the decoder against llama.cpp's own `Mean PPL(base)` and takes
+**On the GPU.** The same gate, model and base files with the forward pass on the
+GPU, then the layer-by-layer comparison with the CPU. Each takes about a minute
+and needs about 5 GB of free VRAM:
+
+```powershell
+cargo test --release -p ocelotl --features cubecl-vulkan --lib -- --ignored --nocapture local_gemma4_gpu_kld
+cargo test --release -p ocelotl-models --features cubecl-vulkan --test gemma4_device_layers every_gpu_layer -- --ignored --nocapture
+```
+
+The first of the CPU tests checks the decoder against llama.cpp's own `Mean PPL(base)` and takes
 seconds. The second scores all 16 chunks (8,176 tokens) and gates them on
 `fixtures/gemma4/noise_floor_<quant>.json`. It holds about 6 GB. By default the
 CPU forward pass is single-threaded; `OCELOTL_GEMMA4_THREADS=<n>` runs the

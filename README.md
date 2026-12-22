@@ -15,8 +15,9 @@ parity evidence at the release commit:
   implementations; RTF 0.095 on 12 threads.
 
 Whisper ASR and Gemma4 text generation are present in-tree but **deferred to
-0.2.0** — they execute, but neither meets its numeric parity contract at this
-commit. See [CHANGELOG.md](CHANGELOG.md) for the full support boundary.
+0.2.0**. Whisper does not meet its parity contract yet. Gemma4 passes its logit
+gate against llama.cpp on the CPU (Q4_K_M, Q8_0) and on the GPU (Q4_K_M only);
+its generated-token contract is still open. See [CHANGELOG.md](CHANGELOG.md) for the full support boundary.
 
 It is not an internet-facing server: M8 server work has not started.
 
@@ -68,6 +69,5 @@ policy.
 
 M0 through M7 are closed at their documented correctness scopes. Alpha
 hardening is active, M8 server work has not started, Whisper local exact-token
-parity is opt-in, and Gemma4 real-artifact text parity remains blocked at the
-first divergent Q5_K attention-output projection. The canonical implemented /
+parity is opt-in, and Gemma4 passes its opt-in logit gate against llama.cpp. The canonical implemented /
 validated / blocked split is maintained in [docs/status.md](docs/status.md).
