@@ -1655,6 +1655,55 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
     #[test]
     #[ignore = "requires a pinned Gemma4 GGUF plus its OCELOTL_GEMMA4_KLD_BASE_PATH; see docs/artifact-preparation.md"]
     fn local_gemma4_kld_against_llama_cpp_cpu_is_within_the_cuda_noise_floor() {
+        let (_, model) =
+            load_text_projected_gemma4_model_with_native_attention(&local_gemma4_gguf_path());
+        let threads = model
+            .kernel_backend()
+            .cpu_thread_pool()
+            .map_or(1, |p| p.current_num_threads());
+        judge_logits_against_llama_cpp_cpu(
+            serde_json::json!({ "backend": "cpu", "threads": threads }),
+            |tokens, first| {
+                model
+                    .prefill_logits_from(tokens, first)
+                    .expect("Gemma4 prefill over the chunk must run")
+            },
+        );
+    }
+
+    /// The same gate, limits included, on the GPU model. The layer check
+    /// (`crates/models/tests/gemma4_device_layers.rs`) must pass first: this
+    /// gate let a 10% error in one layer's attention through.
+    #[cfg(feature = "cubecl-wgpu")]
+    #[test]
+    #[ignore = "requires a GPU, a pinned Gemma4 GGUF and its OCELOTL_GEMMA4_KLD_BASE_PATH; see docs/artifact-preparation.md"]
+    fn local_gemma4_gpu_kld_against_llama_cpp_cpu_is_within_the_cuda_noise_floor() {
+        use ocelotl_models::gemma::gemma4::device::Gemma4DeviceModel;
+
+        let (_, model) =
+            load_text_projected_gemma4_model_with_native_attention(&local_gemma4_gguf_path());
+        let started = std::time::Instant::now();
+        let backend = ocelotl_kernels::CubeClKernelBackend::new_gpu(0);
+        let model =
+            Gemma4DeviceModel::place_unvalidated(model, backend).expect("weights must place");
+        eprintln!("placed in {:.1}s", started.elapsed().as_secs_f64());
+        judge_logits_against_llama_cpp_cpu(
+            serde_json::json!({ "backend": "gpu" }),
+            |tokens, first| {
+                model
+                    .prefill_logits_from(tokens, first)
+                    .expect("Gemma4 GPU prefill over the chunk must run")
+            },
+        );
+    }
+
+    /// Score `forward`'s logits for every chunk of the corpus and hold them to
+    /// the gate. `forward(tokens, first)` returns the logits of positions
+    /// `first..tokens.len()`.
+    fn judge_logits_against_llama_cpp_cpu(
+        run: serde_json::Value,
+        forward: impl Fn(&[TokenId], usize) -> Vec<f32>,
+    ) {
         let model_path = local_gemma4_gguf_path();
         let quant = GateQuant::of_model(&model_path);
         eprintln!("gate: {} against its own fixtures", quant.artifact());
@@ -1674,7 +1723,8 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             header.tokens[0], bos,
             "llama.cpp tokenized the corpus with BOS"
         );
-        let (config, model) = load_text_projected_gemma4_model_with_native_attention(&model_path);
+        let manifest = inspect_gguf(&model_path).expect("local Gemma4 GGUF must inspect");
+        let config = Gemma4Config::try_from(&manifest).expect("Gemma4 config must parse");
         assert_eq!(config.tokenizer_token_count, header.n_vocab);
 
         let first = header.first_scored_position();
@@ -1703,9 +1753,8 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             let chunk_tokens = header.chunk_tokens(chunk);
             let mut tokens: Vec<TokenId> = chunk_tokens.iter().map(|&t| TokenId(t)).collect();
             tokens[0] = TokenId(bos);
-            let logits = model
-                .prefill_logits_from(&tokens, first)
-                .expect("Gemma4 prefill over the chunk must run");
+            let logits = forward(&tokens, first);
+            let forward_seconds = started.elapsed().as_secs_f64();
             for (row, record) in records.chunks_exact(record_len).enumerate() {
                 let target = chunk_tokens[first + row + 1] as usize;
                 let row_logits = &logits[row * vocab..(row + 1) * vocab];
@@ -1726,10 +1775,10 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             let fingerprint = logits_fingerprint(&logits);
             fingerprints.push(format!("{fingerprint:016x}"));
             eprintln!(
-                "chunk {:2}/{}: {:.1}s  logits fnv1a64 {fingerprint:016x}  mean KLD {:.6}  max KLD {:.6}  top-1 {:.3}%  PPL {:.4}",
+                "chunk {:2}/{}: {:.3}s  logits fnv1a64 {fingerprint:016x}  mean KLD {:.6}  max KLD {:.6}  top-1 {:.3}%  PPL {:.4}",
                 chunk + 1,
                 header.n_chunk,
-                started.elapsed().as_secs_f64(),
+                forward_seconds,
                 so_far.mean_kld,
                 so_far.max_kld,
                 100.0 * so_far.same_top,
@@ -1747,7 +1796,7 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         let report = serde_json::json!({
             "model": quant.artifact(),
             "chunks": chunk,
-            "threads": model.kernel_backend().cpu_thread_pool().map_or(1, |p| p.current_num_threads()),
+            "run": run,
             "logits_fnv1a64": fingerprints,
             "scored_tokens": s.count,
             "mean_kld": s.mean_kld,

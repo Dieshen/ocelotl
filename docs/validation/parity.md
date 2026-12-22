@@ -603,6 +603,38 @@ CUDA's 493, while mean, p99 and max are inside CUDA's chunk-1 row. The MSVC
 build of llama.cpp is also below CUDA on chunk-1 top-1 (96.282% against
 96.477%). Top-1 is judged on all 16 chunks.
 
+**The GPU path (2026-12-22): Q4_K_M passes, Q8_0 does not and is refused.**
+The same 16 chunks, base files, rule and limits, with the forward pass on the
+GPU (RTX 4080 SUPER, Vulkan; Q4_K_M at 4e061c0, Q8_0 at the commits named):
+
+| metric vs llama.cpp CPU | Q4_K_M | limit | Q8_0, activations as they are (3573795) | Q8_0, activations rounded to Q8_0 (51f8207) | limit |
+|---|---|---|---|---|---|
+| mean KL divergence | 0.011226 | 0.021078 | 0.003576 | 0.003337 | 0.003583 |
+| p99 KL divergence | 0.112908 | 0.199631 | **0.035982, fail** | 0.026914 | 0.031942 |
+| max KL divergence | 1.807 | 4.097 | 1.588 | 1.556 | 2.087 |
+| top-1 disagreements | 371 | 564.6 | 196 | **230, fail** | 229.4 |
+| confident, p50 / p90 / p99 | 126 / 20 / 5 | 290.1 / 66.4 / 10.9 | 107 / 22 / 2 | **125 / 30, fail** / 3 | 120.0 / 28.9 / 4.8 |
+
+The two Q8_0 columns fail different metrics, each narrowly. The rounding copies
+llama.cpp's CPU, equals `quantize_activations_q8_0` on 128,064 of 128,064 test
+values, and both variants pass the layer check below, so no fault has been
+found, but this gate cannot show that there is none. The limits stay, and no
+further variants were tried: choosing one because it passes would make the pass
+meaningless. `Gemma4DeviceModel::place` therefore accepts only Q4_K_M and
+returns an unsupported error for anything else; Q8_0 runs on the CPU.
+
+**Layer check.** The gate cannot see a 10% error in one layer, so
+`gemma4_device_layers.rs` compares each of the 42 GPU layers with the CPU's on
+the CPU layer's own inputs (576 tokens). The limit is a normalized mean squared
+error of 5e-4 per stage, which is llama.cpp's own `test-backend-ops` limit for
+a matrix product. The worst stage was 4e-7 on Q4_K_M. Layer 20's attention
+output scaled by 1.10 is caught (1.0e-2); scaled by 1.02 it trips one stage
+(7.2e-4), so about 2% is what this check can see. For Q4_K_M both sides run
+without the 8-bit activation rounding that the CPU path and llama.cpp apply.
+
+Neither test runs in CI, which has no GPU or model file. Run both before
+merging a change to the GPU path.
+
 **The locks are platform-specific.** `RopeArithmetic::GgmlX86` reproduces the
 Windows x64 release, which is built by clang (`cmake/x64-windows-llvm.cmake`)
 and links the Windows UCRT. clang contracts the RoPE rotation to fused

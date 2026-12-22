@@ -3,6 +3,18 @@
 Measurements kept with the branch that produced them. Each entry says what was
 measured, on what, and whether it is a gate result or a diagnosis.
 
+## Gemma4 on the GPU (gate results)
+
+**Date:** 2026-12-22. **Branch:** `gemma4/gpu-path`. **Verdict:** Q4_K_M
+passes; Q8_0 fails narrowly both ways it was run, so the GPU model refuses it.
+Tables: `docs/validation/parity.md`, "The GPU path".
+
+- `gemma4-q4-k-m-gpu-gate.json`, `gemma4-q4-k-m-gpu-gate-positions.csv`: all 16
+  chunks at 4e061c0.
+- `gemma4-q8-0-gpu-gate-unrounded.json`: at 3573795. Fails p99 only.
+- `gemma4-q8-0-gpu-gate-rounded.json`: at 51f8207, activations rounded to Q8_0.
+  Fails top-1 and two confident counts.
+
 ## Gemma4 Q4_K_M: re-baseline after the BF16 and RoPE change (gate result)
 
 **Date:** 2026-12-22. **Branch:** `gemma4/q8-0`, built from 25d0df2.

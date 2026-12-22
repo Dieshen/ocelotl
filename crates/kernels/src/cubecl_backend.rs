@@ -29,7 +29,15 @@ use cubecl::wgpu::{WgpuDevice as GpuDevice, WgpuRuntime as GpuRuntime};
 const CUBECL_BACKEND: &str = "cubecl";
 
 #[cfg(feature = "_gpu")]
+mod decoder_ops;
+#[cfg(feature = "_gpu")]
+mod packed_linear;
+#[cfg(feature = "_gpu")]
 mod transducer_gpu;
+#[cfg(feature = "_gpu")]
+pub use decoder_ops::CausalAttentionShape;
+#[cfg(feature = "_gpu")]
+pub use packed_linear::PackedFormat;
 
 /// Layout contract for the CubeCL RoPE spike.
 ///
@@ -91,6 +99,22 @@ impl CubeClKernelBackend {
         head_dim: usize,
         n_heads: usize,
     ) -> Result<()> {
+        // The kernel indexes the tables unchecked.
+        let row = head_dim.checked_mul(n_heads).filter(|n| *n > 0);
+        let covered = row.is_some_and(|row| {
+            let needed = (x.len() / row).checked_mul(head_dim / 2);
+            head_dim % 2 == 0
+                && x.len() % row == 0
+                && needed.is_some_and(|n| cos.len() >= n && sin.len() >= n)
+        });
+        if !covered {
+            return Err(cubecl_wgpu_err(format!(
+                "rope_tables_d: {} values as {n_heads} heads of {head_dim} do not fit tables of {} and {}",
+                x.len(),
+                cos.len(),
+                sin.len()
+            )));
+        }
         #[cfg(feature = "_gpu")]
         {
             if let (Some(x_buf), Some(c_buf), Some(s_buf)) = (
@@ -439,6 +463,22 @@ impl KernelBackend for CubeClKernelBackend {
                     weight.out_features(),
                     bias_buf,
                     out_buf,
+                );
+            }
+            if let Some(w) = weight.backend_data::<packed_linear::PackedWeight>() {
+                let resident = |name: &str, t| {
+                    extract_wgpu_buf(t).ok_or_else(|| {
+                        cubecl_wgpu_err(format!("linear_placed_d: {name} is not device-resident"))
+                    })
+                };
+                return packed_linear::run_packed_linear(
+                    resident("x", x)?,
+                    rows,
+                    w,
+                    weight.in_features(),
+                    weight.out_features(),
+                    bias.map(|b| resident("bias", b)).transpose()?,
+                    resident("out", out)?,
                 );
             }
             if let Some(w) = weight.backend_data::<DeviceTensor>() {
