@@ -6,7 +6,8 @@ measured, on what, and whether it is a gate result or a diagnosis.
 ## Gemma4 on the GPU (gate results)
 
 **Date:** 2026-12-22. **Branch:** `gemma4/gpu-path`. **Verdict:** Q4_K_M
-passes; Q8_0 fails narrowly both ways it was run, so the GPU model refuses it.
+passes; Q8_0 fails narrowly both ways it was run. It is accepted without the
+rounding because it is closer to the original model than llama.cpp is.
 Tables: `docs/validation/parity.md`, "The GPU path".
 
 - `gemma4-q4-k-m-gpu-gate.json`, `gemma4-q4-k-m-gpu-gate-positions.csv`: all 16
@@ -14,6 +15,8 @@ Tables: `docs/validation/parity.md`, "The GPU path".
 - `gemma4-q8-0-gpu-gate-unrounded.json`: at 3573795. Fails p99 only.
 - `gemma4-q8-0-gpu-gate-rounded.json`: at 51f8207, activations rounded to Q8_0.
   Fails top-1 and two confident counts.
+- `gemma4-against-original-positions.csv`: six runs against Google's original
+  weights, per position. Summarize with `tools/gemma4-against-original.py`.
 
 ## Gemma4 Q4_K_M: re-baseline after the BF16 and RoPE change (gate result)
 

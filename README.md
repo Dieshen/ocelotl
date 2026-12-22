@@ -16,7 +16,8 @@ parity evidence at the release commit:
 
 Whisper ASR and Gemma4 text generation are present in-tree but **deferred to
 0.2.0**. Whisper does not meet its parity contract yet. Gemma4 passes its logit
-gate against llama.cpp on the CPU (Q4_K_M, Q8_0) and on the GPU (Q4_K_M only);
+gate against llama.cpp on the CPU (Q4_K_M, Q8_0) and on the GPU (Q4_K_M; Q8_0
+runs there too, see [parity](docs/validation/parity.md));
 its generated-token contract is still open. See [CHANGELOG.md](CHANGELOG.md) for the full support boundary.
 
 It is not an internet-facing server: M8 server work has not started.

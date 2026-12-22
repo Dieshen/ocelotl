@@ -164,16 +164,9 @@ fn packed_format(kind: &Gemma4NativeProjectionKind) -> Result<PackedFormat> {
 impl Gemma4DeviceModel {
     /// Move `model`'s weights to the GPU. The host copies are dropped as each
     /// is placed, except the two embedding tables. Only a quantization whose
-    /// GPU logits passed the llama.cpp gate is accepted.
+    /// GPU logits have been validated is accepted.
     pub fn place(model: Gemma4TextModel, backend: CubeClKernelBackend) -> Result<Self> {
         ensure_gpu_validated(&model.config.quantization)?;
-        Self::place_unvalidated(model, backend)
-    }
-
-    /// [`Self::place`] without the quantization check, for the tests that
-    /// decide what that check accepts.
-    #[doc(hidden)]
-    pub fn place_unvalidated(model: Gemma4TextModel, backend: CubeClKernelBackend) -> Result<Self> {
         let Gemma4TextModel {
             config,
             weights,
@@ -540,8 +533,9 @@ impl Gemma4DeviceModel {
     }
 }
 
-/// `x` through `w`. Activations meeting Q8_0 weights are rounded to Q8_0 first,
-/// as llama.cpp does and as `Q8_0Activations::QuantizedQ8_0` does on the CPU.
+/// `x` through `w`. Activations are not rounded to 8 bits first, as llama.cpp's
+/// CPU does: without it the Q8_0 logits are closer to the original model's
+/// (docs/validation/parity.md, "Q8_0 against the original model").
 fn project(
     b: &CubeClKernelBackend,
     x: &DeviceTensor,
@@ -549,11 +543,7 @@ fn project(
     w: &DeviceLinear,
 ) -> Result<DeviceTensor> {
     let out = b.alloc(rows * w.out_features())?;
-    if w.kind() == PackedFormat::Q8_0.kind() {
-        b.linear_placed_d(&b.round_to_q8_0_d(x)?, rows, w, None, &out)?;
-    } else {
-        b.linear_placed_d(x, rows, w, None, &out)?;
-    }
+    b.linear_placed_d(x, rows, w, None, &out)?;
     Ok(out)
 }
 

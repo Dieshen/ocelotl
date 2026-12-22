@@ -603,7 +603,8 @@ CUDA's 493, while mean, p99 and max are inside CUDA's chunk-1 row. The MSVC
 build of llama.cpp is also below CUDA on chunk-1 top-1 (96.282% against
 96.477%). Top-1 is judged on all 16 chunks.
 
-**The GPU path (2026-12-22): Q4_K_M passes, Q8_0 does not and is refused.**
+**The GPU path (2026-12-22): Q4_K_M passes, Q8_0 misses p99 and is accepted on
+other evidence.**
 The same 16 chunks, base files, rule and limits, with the forward pass on the
 GPU (RTX 4080 SUPER, Vulkan; Q4_K_M at 4e061c0, Q8_0 at the commits named):
 
@@ -616,20 +617,54 @@ GPU (RTX 4080 SUPER, Vulkan; Q4_K_M at 4e061c0, Q8_0 at the commits named):
 | confident, p50 / p90 / p99 | 126 / 20 / 5 | 290.1 / 66.4 / 10.9 | 107 / 22 / 2 | **125 / 30, fail** / 3 | 120.0 / 28.9 / 4.8 |
 
 The two Q8_0 columns fail different metrics, each narrowly. The rounding copies
-llama.cpp's CPU, equals `quantize_activations_q8_0` on 128,064 of 128,064 test
-values, and both variants pass the layer check below, so no fault has been
-found, but this gate cannot show that there is none. The limits stay, and no
-further variants were tried: choosing one because it passes would make the pass
-meaningless. `Gemma4DeviceModel::place` therefore accepts only Q4_K_M and
-returns an unsupported error for anything else; Q8_0 runs on the CPU.
+llama.cpp's CPU and matched `quantize_activations_q8_0` on every one of 128,064
+test values; it is not in the tree any more. Both variants passed the layer
+check below. No limit was changed.
+
+**Q8_0 against the original model.** The gate measures distance from llama.cpp's
+CPU, which itself approximates: it rounds activations to 8 bits. So every run
+was also scored against Google's own weights: `google/gemma-4-E4B-it` revision
+`4ecc2ba63bcac23ba4a767fc87025b1450f84c9c` (`model.safetensors` SHA-256
+`cfbd3d2f1cd71bd471c37fe2bf8546d5028d41e5736f64e1ca6c6b8893125503`), converted
+to BF16 by b11606's converter and run by b11606's CPU build with the reference
+settings. Same corpus, 8,176 positions. How the result would be read was
+written down before any was seen.
+
+| against the original | mean KLD | p99 KLD | max KLD | top-1 disagreements |
+|---|---|---|---|---|
+| **ocelotl GPU, Q8_0, activations as they are** | 0.002717 | 0.026291 | 0.902 | 190 |
+| llama.cpp CUDA, Q8_0 | 0.004504 | 0.042453 | 2.441 | 232 |
+| ocelotl GPU, Q8_0, activations rounded | 0.005434 | 0.042255 | 4.228 | 243 |
+| llama.cpp CPU, Q8_0 | 0.005689 | 0.047492 | 3.939 | 262 |
+| ocelotl GPU, Q4_K_M | 0.127544 | 0.973246 | 5.740 | 1,401 |
+| llama.cpp CPU, Q4_K_M | 0.132826 | 1.032337 | 7.816 | 1,440 |
+
+On mean and top-1 the first row is closer than both llama.cpp Q8_0 runs, with
+paired 95% intervals that exclude zero; on p99 the intervals include zero. The
+rounding moves ocelotl towards llama.cpp's CPU and away from the model. On this
+evidence the project owner accepted Q8_0 on the GPU without the rounding
+(2026-12-22), although it misses the gate's p99 limit.
+
+- The Q8_0 upload is the same model: 636 of its 720 tensors equal the original
+  after b11606's `llama-quantize`, bit for bit, and the other 84, kept as F32,
+  have equal values.
+- The reference runs in llama.cpp, so a mistake in its Gemma4 graph would be in
+  every llama.cpp row and in the reference, and would not show here.
+- Data and script: `bench-results/gemma4-against-original-positions.csv`,
+  `tools/gemma4-against-original.py report`.
+
+**The GPU gate test is therefore expected to fail on Q8_0**, on p99 alone, at
+0.035982. Any other failure, or a different value, is a change to look into.
+`Gemma4DeviceModel::place` accepts Q4_K_M and Q8_0 and returns an unsupported
+error for anything else.
 
 **Layer check.** The gate cannot see a 10% error in one layer, so
 `gemma4_device_layers.rs` compares each of the 42 GPU layers with the CPU's on
 the CPU layer's own inputs (576 tokens). The limit is a normalized mean squared
 error of 5e-4 per stage, which is llama.cpp's own `test-backend-ops` limit for
-a matrix product. The worst stage was 4e-7 on Q4_K_M. Layer 20's attention
+a matrix product. The worst stage was 4e-7 on both uploads. Layer 20's attention
 output scaled by 1.10 is caught (1.0e-2); scaled by 1.02 it trips one stage
-(7.2e-4), so about 2% is what this check can see. For Q4_K_M both sides run
+(7.2e-4), so about 2% is what this check can see. Both sides run
 without the 8-bit activation rounding that the CPU path and llama.cpp apply.
 
 Neither test runs in CI, which has no GPU or model file. Run both before
