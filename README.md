@@ -9,7 +9,7 @@ and tokenizer path is Rust.
 **0.1.0 supports two surfaces**, chosen because they have independent-reference
 parity evidence at the release commit:
 
-- **Text embeddings** (EmbeddingGemma, pplx-embed) — cosine ≥ 0.9999997 vs
+- **Text embeddings** (EmbeddingGemma, pplx-embed; Harrier 270m and 0.6b since) — cosine ≥ 0.9999997 vs
   `llama-embedding`; 2.4× faster than llama.cpp on bulk CPU.
 - **Parakeet TDT 0.6B ASR** — token-exact against *two* independent
   implementations; RTF 0.095 on 12 threads.
