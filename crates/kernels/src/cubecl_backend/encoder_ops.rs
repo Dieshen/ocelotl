@@ -415,8 +415,8 @@ impl CubeClKernelBackend {
     /// `spans` attends only to itself; `shape.rows` is the rows of all of them.
     /// `head_dim` must be a multiple of four.
     ///
-    /// With `shape.past`, `spans` holds one text, the new rows, and `k` and `v`
-    /// may be longer than `past + rows`: a cache with room left.
+    /// With `shape.past`, `spans` holds one text, the new rows. `k` and `v` may
+    /// be longer than `past + rows`: a cache with room left.
     ///
     /// Scores take `texts * q_heads * longest^2` values, so batch texts of
     /// similar length together.
@@ -455,7 +455,7 @@ impl CubeClKernelBackend {
             .and_then(|n| n.checked_mul(kv_heads * head_dim));
         check_len(OP, "q", q, q_len)?;
         for (name, buf) in [("k", k), ("v", v)] {
-            if past == 0 || kv_len.is_none_or(|n| buf.len_f32 < n) {
+            if kv_len.is_none_or(|n| buf.len_f32 < n) {
                 check_len(OP, name, buf, kv_len)?;
             }
         }

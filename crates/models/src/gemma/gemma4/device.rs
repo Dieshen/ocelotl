@@ -73,10 +73,50 @@ struct RopeTables {
     sin: DeviceTensor,
 }
 
+/// Cosines and sines of positions `0..n` on the host, `[n][head_dim / 2]`.
+struct HostRope {
+    half: usize,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+/// The keys and values of the tokens a [`Gemma4DeviceModel`] has read, with room
+/// for `capacity` of them. Make it with [`Gemma4DeviceModel::new_cache`].
+pub struct Gemma4DeviceCache {
+    len: usize,
+    capacity: usize,
+    /// One for each layer that makes its own, `[capacity][kv_heads * head_dim]`.
+    layers: Vec<Option<DeviceKv>>,
+    global_rope: HostRope,
+    window_rope: HostRope,
+}
+
+impl Gemma4DeviceCache {
+    /// Tokens read so far.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Forget everything after the first `len` tokens.
+    pub fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
 /// Per-prompt state shared by the layers.
 #[doc(hidden)]
 pub struct DevicePrompt {
     rows: usize,
+    /// Tokens before these, held in a cache.
+    past: usize,
     /// The prompt as attention wants it: one text.
     spans: TextSpans,
     /// `[rows][block_count * embedding_length_per_layer_input]`.
@@ -324,9 +364,115 @@ impl Gemma4DeviceModel {
         self.logits(&hidden, tokens.len(), first_position)
     }
 
-    /// The scaled token embeddings and the state every layer reads.
+    /// An empty cache for up to `capacity` tokens.
+    pub fn new_cache(&self, capacity: usize) -> Result<Gemma4DeviceCache> {
+        if capacity == 0 || capacity > self.config.context_length {
+            return Err(OcelotlError::InvalidRequest(InvalidRequestError {
+                field: "capacity".to_string(),
+                message: format!(
+                    "a cache of {capacity} tokens for a context of {}",
+                    self.config.context_length
+                ),
+            }));
+        }
+        let kv_heads = self.config.attention_head_count_kv;
+        let layers = self
+            .layers
+            .iter()
+            .map(|layer| {
+                let len = capacity * kv_heads * layer.attention.key_length;
+                layer
+                    .kv
+                    .as_ref()
+                    .map(|_| {
+                        Ok(DeviceKv {
+                            k: self.backend.alloc(len)?,
+                            v: self.backend.alloc(len)?,
+                        })
+                    })
+                    .transpose()
+            })
+            .collect::<Result<_>>()?;
+        let (global_rope, window_rope) = self.host_ropes(capacity)?;
+        Ok(Gemma4DeviceCache {
+            len: 0,
+            capacity,
+            layers,
+            global_rope,
+            window_rope,
+        })
+    }
+
+    /// Read `tokens` after those in `cache`, and return the logits that follow
+    /// the last of them, `[vocab]`. On an error the cache keeps what it held.
+    pub fn extend(&self, cache: &mut Gemma4DeviceCache, tokens: &[TokenId]) -> Result<Vec<f32>> {
+        validate_prompt_tokens(&self.config, tokens)?;
+        if tokens.len() > cache.capacity - cache.len {
+            return Err(OcelotlError::InvalidRequest(InvalidRequestError {
+                field: "tokens".to_string(),
+                message: format!(
+                    "{} tokens after {} in a cache of {}",
+                    tokens.len(),
+                    cache.len,
+                    cache.capacity
+                ),
+            }));
+        }
+        let mut past = cache.len;
+        let mut last = None;
+        for part in tokens.chunks(MAX_PREFILL_ROWS) {
+            let ropes = (&cache.global_rope, &cache.window_rope);
+            let (hidden, prompt) = self.start_after(part, past, ropes)?;
+            for index in 0..self.layers.len() {
+                let held = self.layers[index].kv_source.unwrap_or(index);
+                let kv = cache.layers[held].as_ref();
+                self.layer(index, &hidden, &prompt, kv, &mut |_, _| Ok(()))?;
+            }
+            past += part.len();
+            last = Some((hidden, part.len()));
+        }
+        let (hidden, rows) = last.expect("validated as not empty");
+        let logits = self.logits(&hidden, rows, rows - 1)?;
+        cache.len = past;
+        Ok(logits)
+    }
+
+    /// The tables of the global and of the sliding-window layers.
+    fn host_ropes(&self, positions: usize) -> Result<(HostRope, HostRope)> {
+        let cfg = &self.config;
+        let rope = |head_dim: usize, theta, factors| -> Result<HostRope> {
+            let (cos, sin) = rope_tables_ggml(head_dim, positions, theta, factors)?;
+            Ok(HostRope {
+                half: head_dim / 2,
+                cos,
+                sin,
+            })
+        };
+        // Global layers use rope_freqs, SWA layers none, as llama.cpp does.
+        Ok((
+            rope(
+                cfg.attention_key_length,
+                cfg.rope_freq_base,
+                Some(self.rope_freqs.as_slice()),
+            )?,
+            rope(cfg.attention_key_length_swa, cfg.rope_freq_base_swa, None)?,
+        ))
+    }
+
+    /// The scaled token embeddings and the state every layer reads, for a text
+    /// that starts with `tokens`.
     #[doc(hidden)]
     pub fn start(&self, tokens: &[TokenId]) -> Result<(DeviceTensor, DevicePrompt)> {
+        let (global, window) = self.host_ropes(tokens.len())?;
+        self.start_after(tokens, 0, (&global, &window))
+    }
+
+    fn start_after(
+        &self,
+        tokens: &[TokenId],
+        past: usize,
+        (global, window): (&HostRope, &HostRope),
+    ) -> Result<(DeviceTensor, DevicePrompt)> {
         let cfg = &self.config;
         let b = &self.backend;
         let (rows, h) = (tokens.len(), cfg.embedding_length);
@@ -357,24 +503,19 @@ impl Gemma4DeviceModel {
         b.add_inplace_d(&per_layer_inputs, &token_inputs)?;
         b.scale_inplace_d(&per_layer_inputs, 1.0 / 2.0_f32.sqrt())?;
 
-        let rope = |head_dim, theta, factors| -> Result<RopeTables> {
-            let (cos, sin) = rope_tables_ggml(head_dim, rows, theta, factors)?;
+        let rope = |host: &HostRope| -> Result<RopeTables> {
+            let here = past * host.half..(past + rows) * host.half;
             Ok(RopeTables {
-                cos: b.upload(&cos)?,
-                sin: b.upload(&sin)?,
+                cos: b.upload(&host.cos[here.clone()])?,
+                sin: b.upload(&host.sin[here])?,
             })
         };
-        // Global layers use rope_freqs, SWA layers none, as llama.cpp does.
-        let global_rope = rope(
-            cfg.attention_key_length,
-            cfg.rope_freq_base,
-            Some(self.rope_freqs.as_slice()),
-        )?;
-        let window_rope = rope(cfg.attention_key_length_swa, cfg.rope_freq_base_swa, None)?;
+        let (global_rope, window_rope) = (rope(global)?, rope(window)?);
         Ok((
             hidden,
             DevicePrompt {
                 rows,
+                past,
                 spans: b.text_spans(&[rows])?,
                 per_layer_inputs,
                 global_rope,
@@ -389,15 +530,16 @@ impl Gemma4DeviceModel {
         self.layers[index].kv_source
     }
 
-    /// Run one layer on `hidden` in place. Returns the keys and values it
-    /// produced, unless it reads `shared_kv`.
+    /// Run one layer on `hidden` in place. `kv` is what a layer that shares
+    /// reads, or the cache that one with its own adds to and reads; without it,
+    /// that layer sees only these rows. Returns the keys and values it made.
     #[doc(hidden)]
     pub fn layer(
         &self,
         index: usize,
         hidden: &DeviceTensor,
         prompt: &DevicePrompt,
-        shared_kv: Option<&DeviceKv>,
+        kv: Option<&DeviceKv>,
         observe: &mut StageObserver<'_>,
     ) -> Result<Option<DeviceKv>> {
         let cfg = &self.config;
@@ -426,17 +568,22 @@ impl Gemma4DeviceModel {
         b.rope_tables_d(&q, &rope.cos, &rope.sin, head_dim, q_heads)?;
         observe("Qcur_pos", &q)?;
         let produced = match &layer.kv {
-            Some(kv) => {
-                let k = norm(&project(&normed, &kv.k)?, head_dim, &kv.k_norm)?;
+            Some(own) => {
+                let k = norm(&project(&normed, &own.k)?, head_dim, &own.k_norm)?;
                 b.rope_tables_d(&k, &rope.cos, &rope.sin, head_dim, kv_heads)?;
                 observe("Kcur_pos", &k)?;
-                let v = norm(&project(&normed, &kv.v)?, head_dim, &kv.v_norm)?;
+                let v = norm(&project(&normed, &own.v)?, head_dim, &own.v_norm)?;
                 observe("Vcur_normed", &v)?;
+                if let Some(cache) = kv {
+                    let at = prompt.past * kv_heads * head_dim;
+                    b.copy_into_d(&k, &cache.k, at)?;
+                    b.copy_into_d(&v, &cache.v, at)?;
+                }
                 Some(DeviceKv { k, v })
             }
             None => None,
         };
-        let kv = produced.as_ref().or(shared_kv).ok_or_else(|| {
+        let kv = kv.or(produced.as_ref()).ok_or_else(|| {
             invalid(
                 "gemma4.attention.shared_kv_layers",
                 &format!("layer {index} needs another layer's keys and values"),
@@ -450,7 +597,7 @@ impl Gemma4DeviceModel {
             &prompt.spans,
             FullAttentionShape {
                 rows,
-                past: 0,
+                past: prompt.past,
                 q_heads,
                 kv_heads,
                 head_dim,

@@ -1,0 +1,151 @@
+//! The GPU Gemma4 model with a key/value cache, against whole passes without
+//! one. Needs a GPU and a model file, so ignored by default:
+//!
+//! `OCELOTL_GEMMA4_GGUF_PATH=... cargo test --release -p ocelotl-models
+//! --features cubecl-vulkan --test gemma4_device_cache -- --ignored --nocapture
+//! --test-threads 1`
+
+#![cfg(feature = "_gpu")]
+
+use std::time::Instant;
+
+use ocelotl_core::TokenId;
+use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend};
+use ocelotl_loader::inspect_gguf;
+use ocelotl_models::gemma::gemma4::device::Gemma4DeviceModel;
+use ocelotl_models::gemma::{Gemma4Config, load_gemma4_text_model_from_gguf};
+
+/// llama.cpp's limit for a backend's matrix product against its CPU.
+const NMSE: f64 = 5e-4;
+/// A top token may differ only where the whole pass prefers its own by less
+/// than this. Chosen, not measured.
+const TIE_NATS: f32 = 0.01;
+
+fn model() -> Gemma4DeviceModel {
+    let path = std::env::var("OCELOTL_GEMMA4_GGUF_PATH").expect("GGUF path");
+    let mut config = Gemma4Config::try_from(&inspect_gguf(path.as_ref()).unwrap()).unwrap();
+    config.multimodal = false;
+    let cpu = std::sync::Arc::new(CpuKernelBackend::scalar());
+    let model = load_gemma4_text_model_from_gguf(&path, config, cpu).unwrap();
+    Gemma4DeviceModel::place(model, CubeClKernelBackend::new_gpu(0)).unwrap()
+}
+
+/// Ordinary vocabulary without repeats, after the start token.
+fn text(len: usize) -> Vec<TokenId> {
+    (0..len as u32)
+        .map(|i| TokenId(if i == 0 { 2 } else { 1000 + 97 * i % 250_000 }))
+        .collect()
+}
+
+fn top(logits: &[f32]) -> usize {
+    (0..logits.len())
+        .max_by(|a, b| logits[*a].total_cmp(&logits[*b]))
+        .unwrap()
+}
+
+/// The NMSE of `got`, after checking it and the top token.
+fn check(what: &str, got: &[f32], want: &[f32]) -> f64 {
+    let error: f64 = got
+        .iter()
+        .zip(want)
+        .map(|(g, w)| f64::from(g - w).powi(2))
+        .sum();
+    let nmse = error / want.iter().map(|w| f64::from(*w).powi(2)).sum::<f64>();
+    assert!(nmse <= NMSE, "{what}: NMSE {nmse:e}");
+    let (g, w) = (top(got), top(want));
+    if g != w {
+        let lead = want[w] - want[g];
+        println!("{what}: top token {g}, not {w}, which leads by {lead:.4} nats");
+        assert!(lead < TIE_NATS, "{what}: another top token");
+    }
+    nmse
+}
+
+#[test]
+#[ignore = "needs a GPU and a pinned Gemma4 GGUF"]
+fn cached_steps_give_the_logits_of_whole_passes() {
+    let model = model();
+    let vocab = model.config().tokenizer_token_count;
+
+    // One new token at a time, across the 512-row window and a block of 64.
+    let (prompt, steps) = (1024, 256);
+    let tokens = text(prompt + steps);
+    let whole = model.prefill_logits_from(&tokens, prompt - 1).unwrap();
+    let mut cache = model.new_cache(tokens.len()).unwrap();
+    let logits = model.extend(&mut cache, &tokens[..prompt]).unwrap();
+    assert!(
+        logits == model.prefill(&tokens[..prompt]).unwrap(),
+        "a prompt into an empty cache is not the pass without one"
+    );
+    let mut worst = 0.0_f64;
+    for i in 0..steps {
+        let logits = model
+            .extend(&mut cache, &tokens[prompt + i..][..1])
+            .unwrap();
+        let want = &whole[(i + 1) * vocab..][..vocab];
+        worst = worst.max(check(&format!("step {i}"), &logits, want));
+    }
+    assert_eq!(cache.len(), tokens.len());
+    println!("{steps} single tokens after {prompt}: worst NMSE {worst:.2e}");
+    let full = model.extend(&mut cache, &tokens[..1]);
+    assert!(full.is_err(), "a full cache took another token");
+
+    // The same text however it is cut.
+    let tokens = text(700);
+    let want = model.prefill(&tokens).unwrap();
+    for cuts in [&[1, 699][..], &[350, 350], &[513, 100, 87], &[63, 1, 636]] {
+        let mut cache = model.new_cache(900).unwrap();
+        let mut at = 0;
+        let mut logits = Vec::new();
+        for n in cuts {
+            logits = model.extend(&mut cache, &tokens[at..at + n]).unwrap();
+            at += n;
+        }
+        let nmse = check(&format!("cut {cuts:?}"), &logits, &want);
+        println!("cut {cuts:?}: NMSE {nmse:.2e}");
+        // Going back and reading the end again gives the same bits.
+        cache.truncate(at - cuts[cuts.len() - 1]);
+        let again = model
+            .extend(&mut cache, &tokens[at - cuts[cuts.len() - 1]..])
+            .unwrap();
+        assert!(
+            again == logits,
+            "cut {cuts:?}: a repeat after truncate differs"
+        );
+    }
+}
+
+/// Tokens written a second, at least `SECONDS` of steady work for each context.
+#[test]
+#[ignore = "needs an idle GPU and the pinned Q4_K_M Gemma4 GGUF"]
+fn cached_decode_timing() {
+    const SECONDS: f64 = 20.0;
+    let model = model();
+    for context in [128, 1024, 4096] {
+        let room = 512;
+        let mut cache = model.new_cache(context + room).unwrap();
+        let started = Instant::now();
+        let mut next = top(&model.extend(&mut cache, &text(context)).unwrap());
+        let prompt = started.elapsed().as_secs_f64();
+        let mut steps = Vec::new();
+        let started = Instant::now();
+        while started.elapsed().as_secs_f64() < SECONDS {
+            if cache.len() == cache.capacity() {
+                cache.truncate(context);
+            }
+            let step = Instant::now();
+            let logits = model.extend(&mut cache, &[TokenId(next as u32)]).unwrap();
+            next = top(&logits);
+            steps.push(step.elapsed().as_secs_f64() * 1e3);
+        }
+        let average = steps.len() as f64 / started.elapsed().as_secs_f64();
+        steps.sort_by(f64::total_cmp);
+        println!(
+            "{context} tokens of context: {average:.1} tokens/s, median step {:.1} ms, 99th \
+             percentile {:.1}, slowest {:.1}; the prompt took {prompt:.2} s",
+            steps[steps.len() / 2],
+            steps[steps.len() * 99 / 100],
+            steps[steps.len() - 1],
+        );
+    }
+}
