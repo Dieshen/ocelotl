@@ -9,7 +9,7 @@ use std::mem::size_of_val;
 #[cfg(feature = "_gpu")]
 use std::sync::Mutex;
 
-use cubecl::__private::Runtime;
+use cubecl::Device as CubeDevice;
 use cubecl::prelude::*;
 use ocelotl_core::{DType, Device, KernelError, OcelotlError, Result};
 
@@ -18,24 +18,18 @@ use crate::rope::{rope_trig_tables, validate_rope_shape};
 use crate::tensor::{DeviceBuffer, DeviceTensor};
 use crate::{DeviceLinear, KernelBackend, KernelContext, LinearWeight};
 
-// The GPU runtime is selected at compile time. All device launchers and the
-// device buffer are written against `GpuRuntime`/`GpuDevice`, so the exact same
-// code runs on WGPU (→ Vulkan on AMD) or HIP (→ ROCm). Pick exactly one backend
-// feature; HIP wins if both are (accidentally) enabled.
-#[cfg(feature = "cubecl-cuda")]
-use cubecl::cuda::{CudaDevice as GpuDevice, CudaRuntime as GpuRuntime};
-#[cfg(all(feature = "cubecl-hip", not(feature = "cubecl-cuda")))]
-use cubecl::hip::{AmdDevice as GpuDevice, HipRuntime as GpuRuntime};
-#[cfg(all(
-    feature = "cubecl-wgpu",
-    not(any(feature = "cubecl-hip", feature = "cubecl-cuda"))
-))]
-use cubecl::wgpu::WgpuDevice as GpuDevice;
-#[cfg(all(
-    feature = "cubecl-wgpu",
-    not(any(feature = "cubecl-hip", feature = "cubecl-cuda"))
-))]
-type GpuRuntime = cubecl::wgpu::WgpuRuntime;
+/// The device every launcher and buffer here uses, on the one runtime the crate
+/// features select. The same kernels run on all of them. With several features
+/// on, CUDA comes before HIP and HIP before WGPU.
+#[cfg(feature = "_gpu")]
+fn gpu_device() -> CubeDevice {
+    #[cfg(feature = "cubecl-cuda")]
+    return CubeDevice::Cuda(Default::default());
+    #[cfg(all(feature = "cubecl-hip", not(feature = "cubecl-cuda")))]
+    return CubeDevice::Hip(Default::default());
+    #[cfg(not(any(feature = "cubecl-hip", feature = "cubecl-cuda")))]
+    return CubeDevice::Wgpu(Default::default());
+}
 
 const CUBECL_BACKEND: &str = "cubecl";
 
@@ -423,7 +417,7 @@ impl KernelBackend for CubeClKernelBackend {
         #[cfg(feature = "_gpu")]
         {
             let values = weight.to_f32();
-            let client = GpuRuntime::client(&GpuDevice::default());
+            let client = gpu_device().client();
             if self.allow_cmma && cmma_f16_fits(&client, out_features, in_features) {
                 let bytes: Vec<u8> = values
                     .iter()
@@ -1518,7 +1512,7 @@ fn run_linear_d_wgpu(
     // and "the buffer we just wrote into".
     let output_handle = client.empty(out_buf.len_f32() * std::mem::size_of::<f32>());
 
-    launch_linear_out_by_in_kernel::<GpuRuntime>(
+    launch_linear_out_by_in_kernel(
         client,
         x_buf.clone_handle(),
         x_buf.len_f32(),
@@ -1577,9 +1571,9 @@ fn cmma_f16_fits(client: &Client, out_features: usize, in_features: usize) -> bo
     out_features % CMMA_TILE == 0
         && in_features % CMMA_TILE == 0
         && client.features().matmul.cmma.contains(&MmaConfig {
-            a_type: ElemType::Float(FloatKind::F16).into(),
-            b_type: ElemType::Float(FloatKind::F16).into(),
-            cd_type: ElemType::Float(FloatKind::F32).into(),
+            a_type: ElemType::Float(FloatKind::F16),
+            b_type: ElemType::Float(FloatKind::F16),
+            cd_type: ElemType::Float(FloatKind::F32),
             m: 16,
             k: 16,
             n: 16,
@@ -1631,7 +1625,7 @@ fn gemm_f16_cmma(
             16usize,
             16usize,
             cmma::MatrixLayout::RowMajor,
-            &x.slice(row0 * k + kk, x.len()),
+            x.slice(row0 * k + kk, x.len()),
             k as u32,
         );
         let b = cmma::Matrix::<half::f16>::from_slice(
@@ -1640,7 +1634,7 @@ fn gemm_f16_cmma(
             16usize,
             16usize,
             cmma::MatrixLayout::ColMajor,
-            &w.slice(col0 * k + kk, w.len()),
+            w.slice(col0 * k + kk, w.len()),
             k as u32,
         );
         cmma::execute::<half::f16, half::f16, f32, f32, _>(&a, &b, &acc, &acc);
@@ -3485,7 +3479,7 @@ fn attention_decoder_incremental_f32(
     }
     let inv_denom = f32::new(1.0) / denom;
     for ki in 0..visible_us {
-        scores_scratch[scores_base + ki] = scores_scratch[scores_base + ki] * inv_denom;
+        scores_scratch[scores_base + ki] *= inv_denom;
     }
 
     // Pass 3: P · V accumulation.
@@ -3758,6 +3752,7 @@ fn attention_decoder_incremental_cache_append_f32(
     let visible_us = visible as usize;
     let q_base = head * head_dim;
     let append_base = past_seq_us * state + head * head_dim;
+    #[allow(clippy::manual_memcpy)] // Kernel code: there is no slice copy on a GPU.
     for d in 0..head_dim {
         key_cache[append_base + d] = new_k[q_base + d];
         value_cache[append_base + d] = new_v[q_base + d];
@@ -4080,14 +4075,14 @@ fn run_attention_decoder_cross_d_wgpu(
 /// This is a portability spike, not a performance path. It copies one CPU
 /// slice to the selected CubeCL runtime, launches a simple f32 kernel, then
 /// copies the result back. The CPU RoPE kernel remains the parity oracle.
-pub fn rope_apply_inplace_cubecl<R: Runtime>(
-    device: &R::Device,
+pub fn rope_apply_inplace_cubecl(
+    device: &CubeDevice,
     x: &mut [f32],
     head_dim: usize,
     position: usize,
     theta: f32,
 ) -> Result<()> {
-    rope_apply_inplace_cubecl_with_layout::<R>(
+    rope_apply_inplace_cubecl_with_layout(
         device,
         x,
         CubeClRopeLayout::contiguous_f32(head_dim),
@@ -4101,8 +4096,8 @@ pub fn rope_apply_inplace_cubecl<R: Runtime>(
 /// Unsupported dtype and non-contiguous row stride are rejected before the
 /// CubeCL runtime client is requested, so invalid layouts fail even on hosts
 /// without a working WGPU device.
-pub fn rope_apply_inplace_cubecl_with_layout<R: Runtime>(
-    device: &R::Device,
+pub fn rope_apply_inplace_cubecl_with_layout(
+    device: &CubeDevice,
     x: &mut [f32],
     layout: CubeClRopeLayout,
     position: usize,
@@ -4137,7 +4132,7 @@ pub fn rope_apply_inplace_cubecl_with_layout<R: Runtime>(
 
     let (cos, sin) = rope_trig_tables(head_dim, position, theta);
 
-    let client = R::client(device);
+    let client = device.client();
     let input = client.create_from_slice(f32::as_bytes(x));
     let cos = client.create_from_slice(f32::as_bytes(&cos));
     let sin = client.create_from_slice(f32::as_bytes(&sin));
@@ -4179,7 +4174,7 @@ pub fn rope_apply_inplace_wgpu(
     position: usize,
     theta: f32,
 ) -> Result<()> {
-    rope_apply_inplace_cubecl::<GpuRuntime>(&Default::default(), x, head_dim, position, theta)
+    rope_apply_inplace_cubecl(&gpu_device(), x, head_dim, position, theta)
 }
 
 #[cube(launch_unchecked)]
@@ -4621,7 +4616,7 @@ fn prepare_linear_launch(
 /// call into this helper, so swapping the kernel here is the single
 /// point of dispatch.
 #[allow(clippy::too_many_arguments)]
-fn launch_linear_out_by_in_kernel<R: Runtime>(
+fn launch_linear_out_by_in_kernel(
     client: &Client,
     x_handle: cubecl::server::Handle,
     x_len: usize,
@@ -4678,8 +4673,8 @@ fn launch_linear_out_by_in_kernel<R: Runtime>(
 /// `DeviceTensor`-based `CubeClKernelBackend::linear_d` override skips the
 /// upload/readback when the caller already holds device-resident handles.
 #[allow(clippy::too_many_arguments)]
-pub fn linear_out_by_in_cubecl<R: Runtime>(
-    device: &R::Device,
+pub fn linear_out_by_in_cubecl(
+    device: &CubeDevice,
     x: &[f32],
     rows: usize,
     in_features: usize,
@@ -4698,7 +4693,7 @@ pub fn linear_out_by_in_cubecl<R: Runtime>(
         out,
     )?;
 
-    let client = R::client(device);
+    let client = device.client();
     let x_handle = client.create_from_slice(f32::as_bytes(x));
     let weight_handle = client.create_from_slice(f32::as_bytes(weight_out_by_in));
     let (bias_handle, bias_len, has_bias) = match bias {
@@ -4710,7 +4705,7 @@ pub fn linear_out_by_in_cubecl<R: Runtime>(
     };
     let output_handle = client.empty(size_of_val(out));
 
-    launch_linear_out_by_in_kernel::<R>(
+    launch_linear_out_by_in_kernel(
         &client,
         x_handle,
         x.len(),
@@ -4755,8 +4750,8 @@ pub fn linear_out_by_in_wgpu(
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) -> Result<()> {
-    linear_out_by_in_cubecl::<GpuRuntime>(
-        &Default::default(),
+    linear_out_by_in_cubecl(
+        &gpu_device(),
         x,
         rows,
         in_features,
@@ -4818,8 +4813,7 @@ impl std::fmt::Debug for WgpuDeviceBuffer {
 impl WgpuDeviceBuffer {
     /// Build a new buffer by uploading `host` to the default WGPU device.
     pub fn upload_default(host: &[f32]) -> Self {
-        let device = GpuDevice::default();
-        let client = GpuRuntime::client(&device);
+        let client = gpu_device().client();
         let handle = client.create_from_slice(f32::as_bytes(host));
         Self {
             client,
@@ -4834,8 +4828,7 @@ impl WgpuDeviceBuffer {
     /// wgpu backend, but callers shouldn't rely on a specific bit pattern
     /// until the kernel writes into it).
     pub fn alloc_default(len: usize) -> Self {
-        let device = GpuDevice::default();
-        let client = GpuRuntime::client(&device);
+        let client = gpu_device().client();
         let handle = client.empty(len * std::mem::size_of::<f32>());
         Self {
             client,
@@ -5001,14 +4994,9 @@ mod tests {
             row_stride: 4,
         };
 
-        let err = rope_apply_inplace_cubecl_with_layout::<GpuRuntime>(
-            &Default::default(),
-            &mut actual,
-            layout,
-            1,
-            10_000.0,
-        )
-        .expect_err("unsupported dtype must be rejected before CubeCL launch");
+        let err =
+            rope_apply_inplace_cubecl_with_layout(&gpu_device(), &mut actual, layout, 1, 10_000.0)
+                .expect_err("unsupported dtype must be rejected before CubeCL launch");
 
         match err {
             OcelotlError::Kernel(KernelError { backend, message }) => {
@@ -5029,14 +5017,9 @@ mod tests {
             row_stride: 8,
         };
 
-        let err = rope_apply_inplace_cubecl_with_layout::<GpuRuntime>(
-            &Default::default(),
-            &mut actual,
-            layout,
-            1,
-            10_000.0,
-        )
-        .expect_err("non-contiguous layout must be rejected before CubeCL launch");
+        let err =
+            rope_apply_inplace_cubecl_with_layout(&gpu_device(), &mut actual, layout, 1, 10_000.0)
+                .expect_err("non-contiguous layout must be rejected before CubeCL launch");
 
         match err {
             OcelotlError::Kernel(KernelError { backend, message }) => {

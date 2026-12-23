@@ -3159,6 +3159,7 @@ dependencies = [
  "criterion",
  "cubecl",
  "half",
+ "llvm-sys",
  "ocelotl-core",
  "rayon",
  "serde_json",

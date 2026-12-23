@@ -109,6 +109,11 @@ try {
             -Arguments @('test', '--workspace', '--locked')
 
         Invoke-CheckedCommand `
+            -Label 'Pin the prebuilt LLVM of the CUDA and HIP builds' `
+            -Executable 'pwsh' `
+            -Arguments @('-NoProfile', '-File', (Join-Path $RepoRoot 'ci/pin-llvm.ps1'))
+
+        Invoke-CheckedCommand `
             -Label 'All-feature no-launch check' `
             -Executable 'cargo' `
             -Arguments @(

@@ -49,6 +49,16 @@ impl Q8_0MatrixRef<'_> {
     }
 }
 
+/// Raw `block_q8_0` bytes as f32 values.
+pub fn dequantize_rows(data: &[u8]) -> Vec<f32> {
+    data.chunks_exact(Q8_0_BLOCK_BYTES)
+        .flat_map(|block| {
+            let scale = block_scale(block);
+            block[2..].iter().map(move |q| f32::from(*q as i8) * scale)
+        })
+        .collect()
+}
+
 /// Shape check shared by every mode.
 pub(crate) fn validate_linear_q8_0(
     x: &[f32],

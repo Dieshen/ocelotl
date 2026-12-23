@@ -19,15 +19,15 @@
 
 use std::time::Instant;
 
+use cubecl::Device;
 use cubecl::prelude::*;
-use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
 use half::f16;
 use ocelotl_kernels::{CpuKernelBackend, CpuKernelMode};
 
 const TILE: usize = 16;
 
 #[cube(launch_unchecked)]
-fn cast_f32_to_f16(input: &Array<f32>, out: &mut Array<f16>) {
+fn cast_f32_to_f16(input: &[f32], out: &mut [f16]) {
     if ABSOLUTE_POS < out.len() {
         out[ABSOLUTE_POS] = f16::cast_from(input[ABSOLUTE_POS]);
     }
@@ -35,7 +35,7 @@ fn cast_f32_to_f16(input: &Array<f32>, out: &mut Array<f16>) {
 
 /// `out[rows][n] = x[rows][k] · w[n][k]ᵀ`. One plane computes one 16x16 tile.
 #[cube(launch_unchecked)]
-fn gemm_cmma_16(x: &Array<f16>, w: &Array<f16>, out: &mut Array<f32>, k: usize, n: usize) {
+fn gemm_cmma_16(x: &[f16], w: &[f16], out: &mut [f32], k: usize, n: usize) {
     let col0 = CUBE_POS_X as usize * 16;
     let row0 = CUBE_POS_Y as usize * 16;
     let acc = cmma::Matrix::<f32>::from_value(
@@ -54,7 +54,7 @@ fn gemm_cmma_16(x: &Array<f16>, w: &Array<f16>, out: &mut Array<f32>, k: usize, 
             16usize,
             16usize,
             cmma::MatrixLayout::RowMajor,
-            &x.slice(row0 * k + kk, x.len()),
+            x.slice(row0 * k + kk, x.len()),
             k as u32,
         );
         let b = cmma::Matrix::<f16>::from_slice(
@@ -63,13 +63,13 @@ fn gemm_cmma_16(x: &Array<f16>, w: &Array<f16>, out: &mut Array<f32>, k: usize, 
             16usize,
             16usize,
             cmma::MatrixLayout::ColMajor,
-            &w.slice(col0 * k + kk, w.len()),
+            w.slice(col0 * k + kk, w.len()),
             k as u32,
         );
-        cmma::execute::<f16, f16, f32, f32>(&a, &b, &acc, &acc);
+        cmma::execute::<f16, f16, f32, f32, _>(&a, &b, &acc, &acc);
     }
     cmma::store(
-        &mut out.slice_mut(row0 * n + col0, out.len()),
+        out.slice_mut(row0 * n + col0, out.len()),
         &acc,
         n as u32,
         cmma::MatrixLayout::RowMajor,
@@ -90,7 +90,7 @@ fn deterministic(len: usize, seed: u32) -> Vec<f32> {
 #[ignore = "GPU spike: needs cubecl-wgpu + cubecl/vulkan and an idle machine"]
 fn cmma_gemm_at_parakeet_window_shapes() {
     const CALLS: usize = 50;
-    let client = WgpuRuntime::client(&WgpuDevice::default());
+    let client = Device::Wgpu(Default::default()).client();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let cpu = CpuKernelBackend::with_mode_and_threads(CpuKernelMode::Avx2, threads).expect("cpu");
 
@@ -118,12 +118,12 @@ fn cmma_gemm_at_parakeet_window_shapes() {
             let src = client.create_from_slice(f32::as_bytes(host));
             let dst = client.empty(host.len() * 2);
             unsafe {
-                cast_f32_to_f16::launch_unchecked::<WgpuRuntime>(
+                cast_f32_to_f16::launch_unchecked(
                     &client,
                     CubeCount::Static((host.len() as u32).div_ceil(256), 1, 1),
                     CubeDim::new_1d(256),
-                    ArrayArg::from_raw_parts(src, host.len()),
-                    ArrayArg::from_raw_parts(dst.clone(), host.len()),
+                    BufferArg::from_raw_parts(src, host.len()),
+                    BufferArg::from_raw_parts(dst.clone(), host.len()),
                 );
             }
             dst
@@ -131,13 +131,13 @@ fn cmma_gemm_at_parakeet_window_shapes() {
         let (xh, wh) = (to_f16(&x), to_f16(&w));
         let out = client.empty(rows_p * n * 4);
         let launch = || unsafe {
-            gemm_cmma_16::launch_unchecked::<WgpuRuntime>(
+            gemm_cmma_16::launch_unchecked(
                 &client,
                 CubeCount::Static((n / TILE) as u32, (rows_p / TILE) as u32, 1),
                 CubeDim::new_1d(32),
-                ArrayArg::from_raw_parts(xh.clone(), rows_p * k),
-                ArrayArg::from_raw_parts(wh.clone(), n * k),
-                ArrayArg::from_raw_parts(out.clone(), rows_p * n),
+                BufferArg::from_raw_parts(xh.clone(), rows_p * k),
+                BufferArg::from_raw_parts(wh.clone(), n * k),
+                BufferArg::from_raw_parts(out.clone(), rows_p * n),
                 k,
                 n,
             );

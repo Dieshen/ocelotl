@@ -10,14 +10,13 @@
 
 use std::sync::Mutex;
 
-use cubecl::__private::Runtime;
 use cubecl::prelude::*;
 use ocelotl_core::Result;
 
 use super::decoder_ops::{cell_count, cell_dim};
 use super::{
-    CmmaF16Weight, CubeClKernelBackend, GpuDevice, GpuRuntime, WgpuDeviceBuffer, cmma_f16_fits,
-    cubecl_wgpu_err, run_linear_cmma_f16, run_linear_d_wgpu,
+    CmmaF16Weight, CubeClKernelBackend, WgpuDeviceBuffer, cmma_f16_fits, cubecl_wgpu_err,
+    gpu_device, run_linear_cmma_f16, run_linear_d_wgpu,
 };
 use crate::DeviceLinear;
 
@@ -92,7 +91,7 @@ impl CubeClKernelBackend {
         }
         let mut bytes = data.to_vec();
         bytes.resize(data.len().next_multiple_of(4), 0);
-        let client = GpuRuntime::client(&GpuDevice::default());
+        let client = gpu_device().client();
         let tensor_core = self.allow_cmma && cmma_f16_fits(&client, out_features, in_features);
         let handle = client.create_from_slice(&bytes);
         Ok(DeviceLinear::backend(
@@ -117,7 +116,7 @@ fn byte_at(data: &[u32], index: usize) -> u32 {
 
 /// Sign-extend the low 8 bits.
 #[cube]
-fn signed_byte(value: u32) -> f32 {
+pub(super) fn signed_byte(value: u32) -> f32 {
     f32::cast_from(value) - f32::cast_from((value >> 7) * 256)
 }
 

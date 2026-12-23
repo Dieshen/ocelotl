@@ -1,10 +1,18 @@
 //! What the text-embedding models have in common: how one pass over a sequence
 //! becomes one vector.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use ocelotl_core::{OcelotlError, Result, RuntimeError, TokenId};
 use ocelotl_kernels::CpuKernelBackend;
+use ocelotl_kernels::encoder::PackedLinear;
 use ocelotl_kernels::pooling::{l2_normalize, mean_pool};
-use ocelotl_loader::{GgufManifest, GgufMetadataValue};
+use ocelotl_kernels::q8_0::{Q8_0_BLOCK_BYTES, QK8_0, dequantize_rows};
+use ocelotl_loader::{
+    GgmlTensorType, GgufManifest, GgufMetadataValue, load_gguf_k_quant_tensors_bytes,
+    load_gguf_tensors_f32,
+};
 use rayon::prelude::*;
 
 fn rt(message: String) -> OcelotlError {
@@ -179,20 +187,77 @@ fn batches(limit: usize, lengths: &[usize]) -> Vec<Vec<usize>> {
     out
 }
 
+/// A tensor as an embedder keeps it.
+pub(crate) enum Weights {
+    F32(Vec<f32>),
+    /// Raw `block_q8_0` rows.
+    Q8(Vec<u8>),
+}
+
+/// The tensors `names` of a GGUF, each left in 8 bits if it is Q8_0.
+pub(crate) fn load_weights(
+    path: &Path,
+    manifest: &GgufManifest,
+    names: &[String],
+) -> Result<BTreeMap<String, Weights>> {
+    let (q8, dense): (Vec<&String>, Vec<&String>) = names.iter().partition(|name| {
+        let tensor = manifest.tensors.iter().find(|t| t.name == **name);
+        tensor.is_some_and(|t| t.tensor_type == GgmlTensorType::Q8_0)
+    });
+    let mut all: BTreeMap<_, _> = load_gguf_tensors_f32(path, &dense)?
+        .into_iter()
+        .map(|t| (t.name, Weights::F32(t.values)))
+        .collect();
+    for t in load_gguf_k_quant_tensors_bytes(path, &q8)? {
+        all.insert(t.name, Weights::Q8(t.data));
+    }
+    Ok(all)
+}
+
+impl Weights {
+    pub(crate) fn into_f32(self) -> Vec<f32> {
+        match self {
+            Self::F32(v) => v,
+            Self::Q8(raw) => dequantize_rows(&raw),
+        }
+    }
+
+    pub(crate) fn into_linear(self, in_dim: usize, out_dim: usize) -> Result<PackedLinear> {
+        match self {
+            Self::F32(v) => PackedLinear::new(&v, in_dim, out_dim),
+            Self::Q8(raw) => PackedLinear::from_q8_0(&raw, in_dim, out_dim),
+        }
+    }
+
+    /// Append row `index` of a table `dim` wide, times `scale`.
+    fn push_row(&self, index: usize, dim: usize, scale: f32, out: &mut Vec<f32>) -> Option<()> {
+        match self {
+            Self::F32(v) => {
+                let row = v.get(index * dim..(index + 1) * dim)?;
+                out.extend(row.iter().map(|x| x * scale));
+            }
+            Self::Q8(raw) => {
+                let bytes = dim / QK8_0 * Q8_0_BLOCK_BYTES;
+                let row = raw.get(index * bytes..(index + 1) * bytes)?;
+                out.extend(dequantize_rows(row).iter().map(|x| x * scale));
+            }
+        }
+        Some(())
+    }
+}
+
 /// The embedding rows of every text, end to end, times `scale`.
 pub(crate) fn gather_rows(
-    table: &[f32],
+    table: &Weights,
     dim: usize,
     scale: f32,
     texts: &[&[TokenId]],
 ) -> Result<Vec<f32>> {
     let mut rows = Vec::with_capacity(texts.iter().map(|t| t.len()).sum::<usize>() * dim);
     for token in texts.iter().copied().flatten() {
-        let from = token.0 as usize * dim;
-        let row = table
-            .get(from..from + dim)
+        table
+            .push_row(token.0 as usize, dim, scale, &mut rows)
             .ok_or_else(|| rt(format!("token id {} out of vocab range", token.0)))?;
-        rows.extend(row.iter().map(|x| x * scale));
     }
     Ok(rows)
 }

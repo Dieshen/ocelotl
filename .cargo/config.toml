@@ -1,0 +1,5 @@
+# The CUDA and HIP builds unpack a prebuilt LLVM. Its build script would fetch
+# the expected hash from the server the archive comes from. With this set it uses
+# the reviewed one that ci/pin-llvm.ps1 puts in place, and fails without it.
+[env]
+TRACEL_LLVM_BUNDLER_SKIP_CHECKSUM_DOWNLOAD = "1"

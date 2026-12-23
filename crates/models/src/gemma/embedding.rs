@@ -40,12 +40,12 @@ use std::collections::BTreeMap;
 use ocelotl_core::{OcelotlError, Result, RuntimeError, TokenId};
 use ocelotl_kernels::CpuKernelBackend;
 use ocelotl_kernels::encoder::{FullAttentionShape, PackedLinear, RopeTables};
-use ocelotl_loader::{
-    GgufManifest, GgufMetadataValue, LoadedTensor, inspect_gguf, load_gguf_tensors_f32,
-};
+use ocelotl_loader::{GgufManifest, GgufMetadataValue, inspect_gguf};
 
 use crate::cpu_embedding_backend;
-use crate::embedding::{Pooling, embed_on_cpu, gather_rows, is_causal, pool_texts};
+use crate::embedding::{
+    Pooling, Weights, embed_on_cpu, gather_rows, is_causal, load_weights, pool_texts,
+};
 
 fn rt<S: Into<String>>(message: S) -> OcelotlError {
     OcelotlError::Runtime(RuntimeError {
@@ -173,37 +173,31 @@ pub type Harrier270mModel = EmbeddingGemmaModel;
 /// A loaded Gemma-3 embedder. `embed` runs the model, pools and L2-normalizes.
 pub struct EmbeddingGemmaModel {
     config: EmbeddingGemmaConfig,
-    token_embd: Vec<f32>,
+    token_embd: Weights,
     output_norm: Vec<f32>,
     layers: Vec<Layer>,
     kernels: CpuKernelBackend,
 }
 
-fn take(map: &mut BTreeMap<String, LoadedTensor>, name: &str) -> Result<Vec<f32>> {
+fn take(map: &mut BTreeMap<String, Weights>, name: &str) -> Result<Weights> {
     map.remove(name)
-        .map(|t| t.values)
         .ok_or_else(|| rt(format!("EmbeddingGemma GGUF missing tensor `{name}`")))
 }
 
 /// Take a `[out_features][in_features]` weight, check its length and pack it.
 fn take_linear(
-    map: &mut BTreeMap<String, LoadedTensor>,
+    map: &mut BTreeMap<String, Weights>,
     name: &str,
     out_dim: usize,
     in_dim: usize,
 ) -> Result<PackedLinear> {
-    let raw = take(map, name)?;
-    if raw.len() != out_dim * in_dim {
-        return Err(rt(format!(
-            "EmbeddingGemma tensor `{name}` len {} != out*in = {out_dim}*{in_dim}",
-            raw.len()
-        )));
-    }
-    PackedLinear::new(&raw, in_dim, out_dim)
+    take(map, name)?
+        .into_linear(in_dim, out_dim)
+        .map_err(|e| rt(format!("tensor `{name}`: {e}")))
 }
 
 impl EmbeddingGemmaModel {
-    /// Load a dense GGUF (F32, F16 or BF16).
+    /// Load a GGUF in F32, F16, BF16 or Q8_0. Q8_0 tensors stay in 8 bits.
     pub fn load_from_gguf(path: &std::path::Path) -> Result<Self> {
         let manifest = inspect_gguf(path)?;
         let config = EmbeddingGemmaConfig::from_manifest(&manifest)?;
@@ -229,12 +223,10 @@ impl EmbeddingGemmaModel {
                 names.push(format!("blk.{il}.{suffix}.weight"));
             }
         }
-        let loaded = load_gguf_tensors_f32(path, &names)?;
-        let mut map: BTreeMap<String, LoadedTensor> =
-            loaded.into_iter().map(|t| (t.name.clone(), t)).collect();
+        let mut map = load_weights(path, &manifest, &names)?;
 
         let token_embd = take(&mut map, "token_embd.weight")?;
-        let output_norm = take(&mut map, "output_norm.weight")?;
+        let output_norm = take(&mut map, "output_norm.weight")?.into_f32();
         // Dimensions for the raw [out][in] linear layouts.
         let h = config.embedding_length;
         let hd = config.head_dim;
@@ -246,19 +238,19 @@ impl EmbeddingGemmaModel {
             let g = |s: &str| format!("blk.{il}.{s}.weight");
             // 1D norms load raw; 2D linears transpose GGUF [out][in] → [in][out].
             layers.push(Layer {
-                attn_norm: take(&mut map, &g("attn_norm"))?,
+                attn_norm: take(&mut map, &g("attn_norm"))?.into_f32(),
                 attn_q: take_linear(&mut map, &g("attn_q"), q_dim, h)?,
                 attn_k: take_linear(&mut map, &g("attn_k"), kv_dim, h)?,
                 attn_v: take_linear(&mut map, &g("attn_v"), kv_dim, h)?,
-                attn_q_norm: take(&mut map, &g("attn_q_norm"))?,
-                attn_k_norm: take(&mut map, &g("attn_k_norm"))?,
+                attn_q_norm: take(&mut map, &g("attn_q_norm"))?.into_f32(),
+                attn_k_norm: take(&mut map, &g("attn_k_norm"))?.into_f32(),
                 attn_output: take_linear(&mut map, &g("attn_output"), h, q_dim)?,
-                post_attention_norm: take(&mut map, &g("post_attention_norm"))?,
-                ffn_norm: take(&mut map, &g("ffn_norm"))?,
+                post_attention_norm: take(&mut map, &g("post_attention_norm"))?.into_f32(),
+                ffn_norm: take(&mut map, &g("ffn_norm"))?.into_f32(),
                 ffn_gate: take_linear(&mut map, &g("ffn_gate"), f, h)?,
                 ffn_up: take_linear(&mut map, &g("ffn_up"), f, h)?,
                 ffn_down: take_linear(&mut map, &g("ffn_down"), h, f)?,
-                post_ffw_norm: take(&mut map, &g("post_ffw_norm"))?,
+                post_ffw_norm: take(&mut map, &g("post_ffw_norm"))?.into_f32(),
             });
         }
 
@@ -418,7 +410,7 @@ mod gpu {
     pub struct EmbeddingGemmaGpu {
         config: EmbeddingGemmaConfig,
         backend: CubeClKernelBackend,
-        token_embd: Vec<f32>,
+        token_embd: Weights,
         output_norm: DeviceTensor,
         layers: Vec<GpuLayer>,
     }
@@ -429,14 +421,21 @@ mod gpu {
             Self::load_with_precision(path, Precision::F32)
         }
 
-        /// [`Self::load_from_gguf`] with the linears in `precision`.
+        /// [`Self::load_from_gguf`] with the linears in `precision`, unless the
+        /// file has them in Q8_0. Those stay in 8 bits.
         pub fn load_with_precision(path: &std::path::Path, precision: Precision) -> Result<Self> {
             let cpu = EmbeddingGemmaModel::load_from_gguf(path)?;
             let backend = CubeClKernelBackend::new_gpu(0);
             let up = |v: &[f32]| backend.upload(v);
             let place = |w: &PackedLinear| {
                 let (inputs, outputs) = (w.in_features(), w.out_features());
-                backend.place_rows_weight(&w.to_out_by_in(), inputs, outputs, precision)
+                match w.to_q8_0() {
+                    Some(rows) => backend.place_rows_q8_0(&rows, inputs, outputs),
+                    None => {
+                        let weights = w.to_out_by_in();
+                        backend.place_rows_weight(&weights, inputs, outputs, precision)
+                    }
+                }
             };
             let output_norm = up(&cpu.output_norm)?;
             let mut layers = Vec::with_capacity(cpu.layers.len());

@@ -24,11 +24,10 @@
 
 use std::sync::Arc;
 
-use cubecl::__private::Runtime;
 use cubecl::prelude::*;
 use ocelotl_core::Result;
 
-use super::{GpuDevice, GpuRuntime, cubecl_wgpu_err, extract_wgpu_buf};
+use super::{cubecl_wgpu_err, extract_wgpu_buf, gpu_device};
 use crate::DeviceTensor;
 use crate::transducer::{
     DeviceTransducer, TransducerOutput, TransducerShape, TransducerStep, TransducerWeights,
@@ -277,7 +276,7 @@ fn tdt_control(
             records[r + 4] = duration;
             state[NSTEPS] = step + 1;
             if state[NEED] == 1u32 {
-                state[EVALS] = state[EVALS] + 1;
+                state[EVALS] += 1;
             }
             let mut emitted = state[EMITTED];
             if token != blank {
@@ -339,7 +338,7 @@ pub(super) struct GpuTransducer {
 impl GpuTransducer {
     pub(super) fn place(shape: &TransducerShape, w: &TransducerWeights<'_>) -> Result<Self> {
         w.validate(shape)?;
-        let client = GpuRuntime::client(&GpuDevice::default());
+        let client = gpu_device().client();
         let up = |v: &[f32]| client.create_from_slice(f32::as_bytes(v));
         let durations: Vec<u32> = shape.durations.iter().map(|&d| d as u32).collect();
         Ok(Self {

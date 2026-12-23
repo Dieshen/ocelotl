@@ -2,16 +2,17 @@
 
 use ocelotl_core::Result;
 
+use super::packed_q8::PanelsQ8;
 use crate::cpu_backend::CpuKernelBackend;
 use crate::{CpuKernelMode, LinearSplit, kernel_err, linear_split, split_columns_by, split_rows};
 
 /// Outputs per panel: two AVX2 registers.
-const PANEL: usize = 16;
+pub(super) const PANEL: usize = 16;
 /// Rows computed together. Six rows by two registers of sums, two of weights and
 /// one input use 15 of AVX2's 16 registers.
-const ROWS: usize = 6;
+pub(super) const ROWS: usize = 6;
 /// Inputs per pass over a panel: 16 KiB of weights, half of a usual L1.
-const DEPTH: usize = 256;
+pub(super) const DEPTH: usize = 256;
 
 /// `[out][in]` weights repacked as panels of [`PANEL`] outputs, each `[in][PANEL]`.
 ///
@@ -22,8 +23,14 @@ const DEPTH: usize = 256;
 pub struct PackedLinear {
     in_features: usize,
     out_features: usize,
+    panels: Panels,
+}
+
+#[derive(Debug, Clone)]
+enum Panels {
     /// `out_features` rounded up to a panel, times `in_features`.
-    panels: Vec<f32>,
+    F32(Vec<f32>),
+    Q8(PanelsQ8),
 }
 
 impl PackedLinear {
@@ -47,8 +54,25 @@ impl PackedLinear {
         Ok(Self {
             in_features,
             out_features,
-            panels,
+            panels: Panels::F32(panels),
         })
+    }
+
+    /// From raw GGUF `block_q8_0` rows, kept in 8 bits.
+    pub fn from_q8_0(data: &[u8], in_features: usize, out_features: usize) -> Result<Self> {
+        Ok(Self {
+            in_features,
+            out_features,
+            panels: Panels::Q8(PanelsQ8::new(data, in_features, out_features)?),
+        })
+    }
+
+    /// The raw `block_q8_0` rows, if that is what it was made from.
+    pub fn to_q8_0(&self) -> Option<Vec<u8>> {
+        match &self.panels {
+            Panels::F32(_) => None,
+            Panels::Q8(q) => Some(q.to_q8_0()),
+        }
     }
 
     pub fn in_features(&self) -> usize {
@@ -59,26 +83,37 @@ impl PackedLinear {
         self.out_features
     }
 
-    /// The weights as they were given, for a device upload.
+    /// The weights as `[out][in]` f32, for a device upload.
     pub fn to_out_by_in(&self) -> Vec<f32> {
         let size = PANEL * self.in_features;
-        (0..self.out_features)
-            .flat_map(|out| {
-                let panel = &self.panels[out / PANEL * size..][..size];
-                panel.iter().skip(out % PANEL).step_by(PANEL).copied()
-            })
-            .collect()
+        match &self.panels {
+            Panels::F32(panels) => (0..self.out_features)
+                .flat_map(|out| {
+                    let panel = &panels[out / PANEL * size..][..size];
+                    panel.iter().skip(out % PANEL).step_by(PANEL).copied()
+                })
+                .collect(),
+            Panels::Q8(q) => crate::q8_0::dequantize_rows(&q.to_q8_0()),
+        }
     }
 
     /// `out[rows][cols]` for outputs `first..first + cols`, `first` on a panel.
-    fn block(&self, mode: CpuKernelMode, x: &[f32], first: usize, cols: usize, out: &mut [f32]) {
+    fn block_f32(
+        &self,
+        panels: &[f32],
+        mode: CpuKernelMode,
+        x: &[f32],
+        first: usize,
+        cols: usize,
+        out: &mut [f32],
+    ) {
         let n = self.in_features;
         let rows = x.len() / n;
         out.fill(0.0);
         for from in (0..n).step_by(DEPTH) {
             let depth = DEPTH.min(n - from);
             for col in (0..cols).step_by(PANEL) {
-                let panel = &self.panels[((first + col) * n + from * PANEL)..][..depth * PANEL];
+                let panel = &panels[((first + col) * n + from * PANEL)..][..depth * PANEL];
                 let width = PANEL.min(cols - col);
                 let mut row = 0;
                 while row < rows {
@@ -95,7 +130,7 @@ impl PackedLinear {
 
 /// Add `count` rows times one panel to `out`, whose rows are `stride` apart.
 #[allow(clippy::too_many_arguments)]
-fn tile(
+pub(super) fn tile(
     mode: CpuKernelMode,
     count: usize,
     x: &[f32],
@@ -188,19 +223,32 @@ impl CpuKernelBackend {
             )));
         }
         let mode = self.mode();
+        let rounded = match &weight.panels {
+            Panels::Q8(q) => q.round(self, x),
+            Panels::F32(_) => None,
+        };
+        let block = |row: usize, count: usize, first: usize, cols: usize, out: &mut [f32]| {
+            let x = &x[row * n..(row + count) * n];
+            match &weight.panels {
+                Panels::F32(p) => weight.block_f32(p, mode, x, first, cols, out),
+                Panels::Q8(q) => q.block(mode, x, rounded.as_ref(), row, first, cols, out),
+            }
+        };
         match (self.pool(), linear_split(rows, n, m)) {
             (Some(pool), LinearSplit::Columns) => {
                 // About four tasks a thread, each a whole number of panels.
-                let block = m.div_ceil(pool.current_num_threads() * 4);
-                let block = block.next_multiple_of(PANEL);
-                split_columns_by(block, pool, rows, m, out, |first, cols, out| {
-                    weight.block(mode, x, first, cols, out);
+                let size = m.div_ceil(pool.current_num_threads() * 4);
+                let size = size.next_multiple_of(PANEL);
+                split_columns_by(size, pool, rows, m, out, |first, cols, out| {
+                    block(0, rows, first, cols, out);
                 });
             }
-            (Some(pool), LinearSplit::Rows) => split_rows(pool, rows, m, out, |row, count, out| {
-                weight.block(mode, &x[row * n..(row + count) * n], 0, m, out);
-            }),
-            _ => weight.block(mode, x, 0, m, out),
+            (Some(pool), LinearSplit::Rows) => {
+                split_rows(pool, rows, m, out, |row, count, out| {
+                    block(row, count, 0, m, out)
+                });
+            }
+            _ => block(0, rows, 0, m, out),
         }
         Ok(())
     }
@@ -250,5 +298,79 @@ mod tests {
             }
         }
         assert!(PackedLinear::new(&[0.0; 5], 2, 3).is_err());
+    }
+
+    #[test]
+    fn q8_0_weights_give_what_their_f32_values_give() {
+        for (rows, n, m) in [(1, 32, 1), (5, 64, 16), (7, 544, 33), (129, 640, 70)] {
+            let (raw, wide) = crate::q8_0::tests::random_q8_0(m, n, 7);
+            let packed = PackedLinear::from_q8_0(&raw, n, m).unwrap();
+            assert_eq!(packed.to_q8_0().unwrap(), raw);
+            assert_eq!(packed.to_out_by_in(), wide);
+            let x: Vec<f32> = (0..rows * n).map(|i| (i as f32 * 0.7).sin()).collect();
+            let mut want = vec![0.0; rows * m];
+            let scalar = CpuKernelBackend::scalar();
+            scalar
+                .linear_out_by_in(&x, rows, n, &wide, m, None, &mut want)
+                .unwrap();
+            let size = want.iter().map(|w| w * w).sum::<f32>().sqrt();
+            let mut backends = vec![(scalar, 1e-6)];
+            for threads in [1, 6] {
+                // Inputs rounded to 8 bits, where the host has VNNI.
+                let avx2 = CpuKernelBackend::with_mode_and_threads(CpuKernelMode::Avx2, threads);
+                backends.extend(avx2.ok().map(|b| (b, 0.01)));
+            }
+            for (b, limit) in backends {
+                let mut got = vec![f32::NAN; rows * m];
+                b.linear_packed(&x, &packed, &mut got).unwrap();
+                let error: f32 = got.iter().zip(&want).map(|(g, w)| (g - w).powi(2)).sum();
+                let error = error.sqrt() / size;
+                assert!(error < limit, "{rows}x{n}->{m} {:?}: {error}", b.mode());
+            }
+        }
+        assert!(PackedLinear::from_q8_0(&[0; 34], 31, 1).is_err());
+        assert!(PackedLinear::from_q8_0(&[0; 33], 32, 1).is_err());
+    }
+
+    #[test]
+    fn rounded_inputs_match_ggml_and_the_integer_sums_are_exact() {
+        // The same sums done one at a time in i32, from ggml's own rounding.
+        let (rows, n, m) = (13, 96, 35);
+        let (raw, _) = crate::q8_0::tests::random_q8_0(m, n, 11);
+        let mut x: Vec<f32> = (0..rows * n)
+            .map(|i| (i as f32 * 1.7).sin() * 9.0)
+            .collect();
+        // A silent block, and both ends of the range.
+        x[..32].fill(0.0);
+        x[32..64].fill(-9.0);
+        x[64..96].fill(9.0);
+        let Ok(b) = CpuKernelBackend::with_mode(CpuKernelMode::Avx2) else {
+            return;
+        };
+        let packed = PackedLinear::from_q8_0(&raw, n, m).unwrap();
+        let Panels::Q8(q) = &packed.panels else {
+            unreachable!()
+        };
+        if q.round(&b, &x).is_none() {
+            return;
+        }
+        let mut got = vec![0.0; rows * m];
+        b.linear_packed(&x, &packed, &mut got).unwrap();
+        let xq = crate::q8_0::quantize_activations_q8_0(&x);
+        let scale = |b: &[u8]| half::f16::from_le_bytes([b[0], b[1]]).to_f32();
+        for row in 0..rows {
+            for out in 0..m {
+                let a = xq[row * n / 32 * 34..].chunks_exact(34);
+                let w = raw[out * n / 32 * 34..].chunks_exact(34);
+                let want = a.zip(w).take(n / 32).fold(0.0_f32, |total, (a, w)| {
+                    let pairs = a[2..].iter().zip(&w[2..]);
+                    let sum: i32 = pairs
+                        .map(|(a, w)| *a as i8 as i32 * (*w as i8 as i32))
+                        .sum();
+                    (sum as f32).mul_add(scale(w) * scale(a), total)
+                });
+                assert_eq!(got[row * m + out], want, "row {row} output {out}");
+            }
+        }
     }
 }

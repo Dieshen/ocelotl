@@ -107,11 +107,7 @@ fn gemm_f16_cmma<N: Size>(
                     )
                 };
                 let from = (plane_col + j * 16) * CMMA_LINE + at;
-                cmma::load(
-                    &mut operand,
-                    &ws.slice(from, block_cols * CMMA_LINE),
-                    stride,
-                );
+                cmma::load(&mut operand, ws.slice(from, block_cols * CMMA_LINE), stride);
                 b.push(operand);
             }
             #[unroll]
@@ -126,7 +122,7 @@ fn gemm_f16_cmma<N: Size>(
                     )
                 };
                 let from = (plane_row + i * 16) * CMMA_LINE + at;
-                cmma::load(&mut a, &xs.slice(from, block_rows * CMMA_LINE), stride);
+                cmma::load(&mut a, xs.slice(from, block_rows * CMMA_LINE), stride);
                 #[unroll]
                 for j in 0..CMMA_COL_TILES {
                     let acc = accs.index(i * CMMA_COL_TILES + j);
@@ -142,7 +138,7 @@ fn gemm_f16_cmma<N: Size>(
     #[unroll]
     for t in 0..row_tiles * CMMA_COL_TILES {
         cmma::store(
-            &mut tiles.slice_mut(mine, mine + 256),
+            tiles.slice_mut(mine, mine + 256),
             accs.index(t),
             16u32,
             cmma::MatrixLayout::RowMajor,

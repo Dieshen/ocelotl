@@ -14,8 +14,8 @@
 
 use std::time::Instant;
 
+use cubecl::Device;
 use cubecl::prelude::*;
-use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
 
 const GROUP: u32 = 32;
 const OUTS_PER_CUBE: u32 = 8;
@@ -25,12 +25,12 @@ const OUTS_PER_CUBE: u32 = 8;
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemv2(
-    w1: &Array<f32>,
-    x1: &Array<f32>,
-    w2: &Array<f32>,
-    x2: &Array<f32>,
-    b: &Array<f32>,
-    y: &mut Array<f32>,
+    w1: &[f32],
+    x1: &[f32],
+    w2: &[f32],
+    x2: &[f32],
+    b: &[f32],
+    y: &mut [f32],
     in1: usize,
     in2: usize,
     outs: usize,
@@ -38,7 +38,7 @@ fn gemv2(
     let lane = UNIT_POS as usize % 32;
     let g = UNIT_POS as usize / 32;
     let o = CUBE_POS_X as usize * 8 + g;
-    let mut red = SharedMemory::<f32>::new(256usize);
+    let mut red = Shared::<[f32]>::new_slice(256usize);
     let mut acc = f32::new(0.0);
     if o < outs {
         for i in range_stepped(lane, in1, 32usize) {
@@ -64,13 +64,7 @@ fn gemv2(
 }
 
 #[cube(launch_unchecked)]
-fn lstm_point(
-    gates: &Array<f32>,
-    c: &Array<f32>,
-    h_out: &mut Array<f32>,
-    c_out: &mut Array<f32>,
-    hidden: usize,
-) {
+fn lstm_point(gates: &[f32], c: &[f32], h_out: &mut [f32], c_out: &mut [f32], hidden: usize) {
     let k = ABSOLUTE_POS;
     if k < hidden {
         let i = f32::new(1.0) / (f32::new(1.0) + f32::exp(-gates[k]));
@@ -85,10 +79,10 @@ fn lstm_point(
 
 /// One cube: argmax over the first `vocab` logits, written to `state[0]`.
 #[cube(launch_unchecked)]
-fn argmax_step(logits: &Array<f32>, state: &mut Array<f32>, vocab: usize) {
+fn argmax_step(logits: &[f32], state: &mut [f32], vocab: usize) {
     let tid = UNIT_POS as usize;
-    let mut best = SharedMemory::<f32>::new(256usize);
-    let mut at = SharedMemory::<f32>::new(256usize);
+    let mut best = Shared::<[f32]>::new_slice(256usize);
+    let mut at = Shared::<[f32]>::new_slice(256usize);
     let mut bv = f32::new(-3.0e38);
     let mut bi = f32::new(0.0);
     for j in range_stepped(tid, vocab, 256usize) {
@@ -129,7 +123,7 @@ fn data(len: usize, seed: u32, amp: f32) -> Vec<f32> {
 #[test]
 #[ignore = "needs a GPU; timing only"]
 fn decode_step_on_the_gpu() {
-    let client = WgpuRuntime::client(&WgpuDevice::default());
+    let client = Device::Wgpu(Default::default()).client();
     let up = |v: &[f32]| client.create_from_slice(f32::as_bytes(v));
     let (h, vocab_all, vocab) = (640usize, 8198usize, 8193usize);
     let g = 4 * h;
@@ -162,16 +156,16 @@ fn decode_step_on_the_gpu() {
                 b: &cubecl::server::Handle,
                 y: &cubecl::server::Handle,
                 outs: usize| unsafe {
-        gemv2::launch_unchecked::<WgpuRuntime>(
+        gemv2::launch_unchecked(
             &client,
             CubeCount::Static((outs as u32).div_ceil(OUTS_PER_CUBE), 1, 1),
             CubeDim::new_1d(GROUP * OUTS_PER_CUBE),
-            ArrayArg::from_raw_parts(w1.clone(), outs * in1),
-            ArrayArg::from_raw_parts(x1.clone(), in1),
-            ArrayArg::from_raw_parts(w2.clone(), (outs * in2).max(1)),
-            ArrayArg::from_raw_parts(x2.clone(), in2.max(1)),
-            ArrayArg::from_raw_parts(b.clone(), outs),
-            ArrayArg::from_raw_parts(y.clone(), outs),
+            BufferArg::from_raw_parts(w1.clone(), outs * in1),
+            BufferArg::from_raw_parts(x1.clone(), in1),
+            BufferArg::from_raw_parts(w2.clone(), (outs * in2).max(1)),
+            BufferArg::from_raw_parts(x2.clone(), in2.max(1)),
+            BufferArg::from_raw_parts(b.clone(), outs),
+            BufferArg::from_raw_parts(y.clone(), outs),
             in1,
             in2,
             outs,
@@ -182,14 +176,14 @@ fn decode_step_on_the_gpu() {
             let xin = if l == 0 { &x } else { &h_new[0] };
             gemv(&w_ih[l], xin, h, &w_hh[l], &hs[l], h, &b_g[l], &gates, g);
             unsafe {
-                lstm_point::launch_unchecked::<WgpuRuntime>(
+                lstm_point::launch_unchecked(
                     &client,
                     CubeCount::Static((h as u32).div_ceil(256), 1, 1),
                     CubeDim::new_1d(256),
-                    ArrayArg::from_raw_parts(gates.clone(), g),
-                    ArrayArg::from_raw_parts(cs[l].clone(), h),
-                    ArrayArg::from_raw_parts(h_new[l].clone(), h),
-                    ArrayArg::from_raw_parts(c_new[l].clone(), h),
+                    BufferArg::from_raw_parts(gates.clone(), g),
+                    BufferArg::from_raw_parts(cs[l].clone(), h),
+                    BufferArg::from_raw_parts(h_new[l].clone(), h),
+                    BufferArg::from_raw_parts(c_new[l].clone(), h),
                     h,
                 );
             }
@@ -201,12 +195,12 @@ fn decode_step_on_the_gpu() {
             &w_head, &hidden, h, &w_none, &w_none, 0, &b_head, &logits, vocab_all,
         );
         unsafe {
-            argmax_step::launch_unchecked::<WgpuRuntime>(
+            argmax_step::launch_unchecked(
                 &client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(256),
-                ArrayArg::from_raw_parts(logits.clone(), vocab_all),
-                ArrayArg::from_raw_parts(state.clone(), 4),
+                BufferArg::from_raw_parts(logits.clone(), vocab_all),
+                BufferArg::from_raw_parts(state.clone(), 4),
                 vocab,
             );
         }
