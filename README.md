@@ -10,7 +10,8 @@ and tokenizer path is Rust.
 parity evidence at the release commit:
 
 - **Text embeddings** (EmbeddingGemma, pplx-embed; Harrier 270m and 0.6b since) — cosine ≥ 0.9999997 vs
-  `llama-embedding`; 2.4× faster than llama.cpp on bulk CPU.
+  `llama-embedding`; speed against llama.cpp is in
+  [the benchmarks](docs/benchmarks/embeddings.md).
 - **Parakeet TDT 0.6B ASR** — token-exact against *two* independent
   implementations; RTF 0.095 on 12 threads.
 

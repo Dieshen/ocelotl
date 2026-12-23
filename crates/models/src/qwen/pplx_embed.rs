@@ -38,16 +38,10 @@
 //! (which honors `causal = false`), cosine/ranking rather than bit-exact.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use ocelotl_core::{OcelotlError, Result, RuntimeError, TokenId};
-use ocelotl_kernels::KernelBackend;
-use ocelotl_kernels::attention::{
-    scaled_dot_product_attention_bidirectional_with_scale, scaled_dot_product_attention_with_scale,
-};
-use ocelotl_kernels::mlp::silu_inplace;
-use ocelotl_kernels::rmsnorm::rmsnorm;
-use ocelotl_kernels::rope::rope_apply_inplace;
+use ocelotl_kernels::CpuKernelBackend;
+use ocelotl_kernels::encoder::{FullAttentionShape, RopeTables};
 use ocelotl_loader::{
     GgufManifest, GgufMetadataValue, LoadedTensor, inspect_gguf, load_gguf_tensors_f32,
 };
@@ -135,7 +129,7 @@ pub struct PplxEmbedModel {
     token_embd: Vec<f32>,
     output_norm: Vec<f32>,
     layers: Vec<Layer>,
-    kernels: Arc<dyn KernelBackend>,
+    kernels: CpuKernelBackend,
 }
 
 fn take(map: &mut BTreeMap<String, LoadedTensor>, name: &str) -> Result<Vec<f32>> {
@@ -235,6 +229,11 @@ impl PplxEmbedModel {
     /// (Qwen3: `add_bos = false`). With last-token pooling the EOS is not a
     /// detail: it is the token the vector is read from.
     pub fn embed(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+        self.kernels.install(|| self.forward(tokens))
+    }
+
+    fn forward(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+        let kern = &self.kernels;
         let cfg = &self.config;
         let seq = tokens.len();
         cfg.pooling.check(tokens)?;
@@ -246,8 +245,14 @@ impl PplxEmbedModel {
         let kv_dim = nkv * hd;
         let f = cfg.feed_forward_length;
         let eps = cfg.rms_norm_eps;
-        let theta = cfg.rope_freq_base;
-        let attn_scale = 1.0_f32 / (hd as f32).sqrt();
+        let shape = FullAttentionShape {
+            rows: seq,
+            q_heads: nq,
+            kv_heads: nkv,
+            head_dim: hd,
+            causal: cfg.causal,
+            scale: 1.0 / (hd as f32).sqrt(),
+        };
 
         // Token embedding — no Gemma-style √n_embd scaling for Qwen.
         let mut hidden = vec![0.0_f32; seq * h];
@@ -258,6 +263,8 @@ impl PplxEmbedModel {
             }
             hidden[pos * h..pos * h + h].copy_from_slice(&self.token_embd[src..src + h]);
         }
+
+        let rope = RopeTables::new(hd, seq, cfg.rope_freq_base)?;
 
         // Reused scratch buffers.
         let mut norm = vec![0.0_f32; seq * h];
@@ -277,44 +284,27 @@ impl PplxEmbedModel {
             // --- attention sublayer (pre-norm, no post-norm) ---
             // Projections use `linear_out_by_in` on the raw GGUF [out][in]
             // weights so the AVX2 microkernel applies.
-            rmsnorm(&hidden, seq, h, &layer.attn_norm, eps, &mut norm)?;
-            let kern = self.kernels.as_ref();
+            kern.rmsnorm_rows(&hidden, h, &layer.attn_norm, eps, &mut norm)?;
             kern.linear_out_by_in(&norm, seq, h, &layer.attn_q, q_dim, None, &mut q)?;
             kern.linear_out_by_in(&norm, seq, h, &layer.attn_k, kv_dim, None, &mut k)?;
             kern.linear_out_by_in(&norm, seq, h, &layer.attn_v, kv_dim, None, &mut v)?;
             // QK-norm: per-head RMSNorm over head_dim, weight shared across heads.
-            rmsnorm(&q, seq * nq, hd, &layer.attn_q_norm, eps, &mut qn)?;
-            rmsnorm(&k, seq * nkv, hd, &layer.attn_k_norm, eps, &mut kn)?;
+            kern.rmsnorm_rows(&q, hd, &layer.attn_q_norm, eps, &mut qn)?;
+            kern.rmsnorm_rows(&k, hd, &layer.attn_k_norm, eps, &mut kn)?;
             // RoPE (NEOX) per (position, head); single global base.
-            for pos in 0..seq {
-                for head in 0..nq {
-                    let base = pos * q_dim + head * hd;
-                    rope_apply_inplace(&mut qn[base..base + hd], hd, pos, theta)?;
-                }
-                for head in 0..nkv {
-                    let base = pos * kv_dim + head * hd;
-                    rope_apply_inplace(&mut kn[base..base + hd], hd, pos, theta)?;
-                }
-            }
-            let attend = if cfg.causal {
-                scaled_dot_product_attention_with_scale
-            } else {
-                scaled_dot_product_attention_bidirectional_with_scale
-            };
-            attend(&qn, &kn, &v, seq, nq, nkv, hd, attn_scale, &mut attn)?;
+            kern.rope_rows(&mut qn, nq, &rope)?;
+            kern.rope_rows(&mut kn, nkv, &rope)?;
+            kern.attention_full(&qn, &kn, &v, shape, &mut attn)?;
             kern.linear_out_by_in(&attn, seq, q_dim, &layer.attn_output, h, None, &mut o)?;
             for i in 0..seq * h {
                 hidden[i] += o[i];
             }
 
             // --- FFN sublayer (SwiGLU, pre-norm, no post-norm, [out][in]) ---
-            rmsnorm(&hidden, seq, h, &layer.ffn_norm, eps, &mut ffn_in)?;
+            kern.rmsnorm_rows(&hidden, h, &layer.ffn_norm, eps, &mut ffn_in)?;
             kern.linear_out_by_in(&ffn_in, seq, h, &layer.ffn_gate, f, None, &mut gate_buf)?;
             kern.linear_out_by_in(&ffn_in, seq, h, &layer.ffn_up, f, None, &mut up_buf)?;
-            silu_inplace(&mut gate_buf);
-            for (g, u) in gate_buf.iter_mut().zip(up_buf.iter()) {
-                *g *= *u;
-            }
+            kern.silu_gate(&mut gate_buf, &up_buf)?;
             kern.linear_out_by_in(&gate_buf, seq, f, &layer.ffn_down, h, None, &mut mlp_out)?;
             for i in 0..seq * h {
                 hidden[i] += mlp_out[i];
@@ -323,8 +313,8 @@ impl PplxEmbedModel {
 
         // Final norm over the rows the pooling reads → pool → L2.
         let from = cfg.pooling.first_row(seq);
-        let (rows, out) = (seq - from, &mut norm[from * h..]);
-        rmsnorm(&hidden[from * h..], rows, h, &self.output_norm, eps, out)?;
+        let out = &mut norm[from * h..];
+        kern.rmsnorm_rows(&hidden[from * h..], h, &self.output_norm, eps, out)?;
         cfg.pooling.finish(out, h)
     }
 }
@@ -337,8 +327,7 @@ impl PplxEmbedModel {
 mod gpu {
     use super::*;
     use crate::embedding::rope_tables;
-    use ocelotl_kernels::cubecl_backend::CausalAttentionShape;
-    use ocelotl_kernels::{CubeClKernelBackend, DeviceTensor};
+    use ocelotl_kernels::{CubeClKernelBackend, DeviceTensor, KernelBackend};
 
     struct GpuLayer {
         attn_norm: DeviceTensor,
@@ -412,7 +401,14 @@ mod gpu {
             let kv_dim = nkv * hd;
             let f = cfg.feed_forward_length;
             let eps = cfg.rms_norm_eps;
-            let scale = 1.0_f32 / (hd as f32).sqrt();
+            let shape = FullAttentionShape {
+                rows: seq,
+                q_heads: nq,
+                kv_heads: nkv,
+                head_dim: hd,
+                causal: cfg.causal,
+                scale: 1.0 / (hd as f32).sqrt(),
+            };
             let b = &self.backend;
 
             let mut hidden_host = vec![0.0_f32; seq * h];
@@ -433,8 +429,6 @@ mod gpu {
             let v = b.alloc(seq * kv_dim)?;
             let qn = b.alloc(seq * q_dim)?;
             let kn = b.alloc(seq * kv_dim)?;
-            let kn_exp = b.alloc(seq * q_dim)?;
-            let v_exp = b.alloc(seq * q_dim)?;
             let attn = b.alloc(seq * q_dim)?;
             let o = b.alloc(seq * h)?;
             let gate = b.alloc(seq * f)?;
@@ -442,42 +436,28 @@ mod gpu {
 
             for layer in &self.layers {
                 // Attention.
-                b.rmsnorm_d(&hidden, seq, h, &layer.attn_norm, eps, &norm)?;
-                b.linear_d(&norm, seq, h, &layer.attn_q, q_dim, None, &q)?;
-                b.linear_d(&norm, seq, h, &layer.attn_k, kv_dim, None, &k)?;
-                b.linear_d(&norm, seq, h, &layer.attn_v, kv_dim, None, &v)?;
-                b.rmsnorm_d(&q, seq * nq, hd, &layer.attn_q_norm, eps, &qn)?;
-                b.rmsnorm_d(&k, seq * nkv, hd, &layer.attn_k_norm, eps, &kn)?;
+                b.rmsnorm_rows_d(&hidden, h, &layer.attn_norm, eps, &norm)?;
+                b.linear_rows_d(&norm, h, &layer.attn_q, q_dim, &q)?;
+                b.linear_rows_d(&norm, h, &layer.attn_k, kv_dim, &k)?;
+                b.linear_rows_d(&norm, h, &layer.attn_v, kv_dim, &v)?;
+                b.rmsnorm_rows_d(&q, hd, &layer.attn_q_norm, eps, &qn)?;
+                b.rmsnorm_rows_d(&k, hd, &layer.attn_k_norm, eps, &kn)?;
                 b.rope_tables_d(&qn, &cos, &sin, hd, nq)?;
                 b.rope_tables_d(&kn, &cos, &sin, hd, nkv)?;
-                if cfg.causal {
-                    let shape = CausalAttentionShape {
-                        rows: seq,
-                        q_heads: nq,
-                        kv_heads: nkv,
-                        head_dim: hd,
-                        window: None,
-                        scale,
-                    };
-                    b.attention_causal_d(&qn, &kn, &v, shape, &attn)?;
-                } else {
-                    b.expand_kv_heads_d(&kn, &kn_exp, hd, nq, nkv)?;
-                    b.expand_kv_heads_d(&v, &v_exp, hd, nq, nkv)?;
-                    b.attention_encoder_d(&qn, &kn_exp, &v_exp, seq, nq, hd, scale, &attn)?;
-                }
-                b.linear_d(&attn, seq, q_dim, &layer.attn_output, h, None, &o)?;
+                b.attention_full_d(&qn, &kn, &v, shape, &attn)?;
+                b.linear_rows_d(&attn, q_dim, &layer.attn_output, h, &o)?;
                 b.add_inplace_d(&hidden, &o)?;
                 // SwiGLU.
-                b.rmsnorm_d(&hidden, seq, h, &layer.ffn_norm, eps, &norm)?;
-                b.linear_d(&norm, seq, h, &layer.ffn_gate, f, None, &gate)?;
-                b.linear_d(&norm, seq, h, &layer.ffn_up, f, None, &up)?;
+                b.rmsnorm_rows_d(&hidden, h, &layer.ffn_norm, eps, &norm)?;
+                b.linear_rows_d(&norm, h, &layer.ffn_gate, f, &gate)?;
+                b.linear_rows_d(&norm, h, &layer.ffn_up, f, &up)?;
                 b.silu_inplace_d(&gate)?;
                 b.mul_inplace_d(&gate, &up)?;
-                b.linear_d(&gate, seq, f, &layer.ffn_down, h, None, &o)?;
+                b.linear_rows_d(&gate, f, &layer.ffn_down, h, &o)?;
                 b.add_inplace_d(&hidden, &o)?;
             }
 
-            b.rmsnorm_d(&hidden, seq, h, &self.output_norm, eps, &norm)?;
+            b.rmsnorm_rows_d(&hidden, h, &self.output_norm, eps, &norm)?;
             let normed = norm.to_host_owned()?;
             cfg.pooling
                 .finish(&normed[cfg.pooling.first_row(seq) * h..], h)

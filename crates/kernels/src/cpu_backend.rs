@@ -82,6 +82,10 @@ impl CpuKernelBackend {
         })
     }
 
+    pub(crate) fn pool(&self) -> Option<&rayon::ThreadPool> {
+        self.pool.as_deref()
+    }
+
     pub fn mode(&self) -> CpuKernelMode {
         self.mode
     }
