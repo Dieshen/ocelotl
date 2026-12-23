@@ -58,8 +58,14 @@ pass on CUDA and on Vulkan, and Parakeet's GPU tests pass on CUDA and Vulkan.
 
 Run `pwsh ci/pin-llvm.ps1` once, or build through `tools/verify.ps1`. It puts the reviewed hash where the LLVM
 build script looks, and `.cargo/config.toml` stops that script from fetching another. Without the hash the build
-fails, and it accepts no other archive. Checked by leaving the hash out, by flipping a bit in the archive (it
+fails, and it accepts no other archive. Checked on Windows and Linux by leaving the hash out, by flipping a bit in the archive (it
 is downloaded again) and by offering a hash the server's file does not have.
+
+Without PowerShell, copy the file by hand: on Linux, `ci/llvm/linux-x64.checksums.json` to
+`~/.cache/tracel/tracel-llvm-23.1.0-4-linux-x64.checksums.json`.
+
+An LLVM that is already unpacked is used without a check. If one was unpacked before the hash was pinned,
+delete it first: `tracel/tracel-llvm-23.1.0-4` under `%LOCALAPPDATA%` or `~/.local/share`.
 
 **A project that depends on ocelotl does not inherit this.** It should copy the hash file and the
 `TRACEL_LLVM_BUNDLER_SKIP_CHECKSUM_DOWNLOAD=1` setting, or it trusts the server.

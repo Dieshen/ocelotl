@@ -5,7 +5,7 @@
 //! `cargo test --release -p ocelotl-kernels --features cubecl-vulkan
 //! --test conformer_ops_gpu -- --ignored --nocapture`
 
-#![cfg(feature = "cubecl-wgpu")]
+#![cfg(feature = "_gpu")]
 
 use ocelotl_kernels::conformer::{RelPosAttentionShape, depthwise_affine_silu, relpos_attention};
 use ocelotl_kernels::{CubeClKernelBackend, DeviceTensor, KernelBackend, activation};
