@@ -14,14 +14,16 @@ Gemma4 E4B Q4_K_M, a 1,024-token prompt, tokens/s averaged over 60 s, versions a
 | CUDA | 3,912 to 3,994 | 2,975 to 3,012 | 4,069 to 4,072 |
 | Vulkan | 1,895, 1,896 | 1,934, 1,940 | the same |
 
+The merged version (9af42e9) gave 3,957 and 4,034 on CUDA, 1,875 and 1,892 on Vulkan: level with 0.10.
+
 **CUDA keeps CubeCL's older C++ code generator.** 0.11 builds CUDA kernels through LLVM by default, and that
 runs our tensor-core product at about half the speed: 1.10 ms against 0.69 on 0.10 for 1,024 rows of 2560 to
 10240, and 0.62 with `cuda-cpp`. Norm and attention are the same either way. ROCm keeps the default, where C++
 is up to 40% slower in f32 and level in f16. Try `cuda-cpp` off again after a CubeCL update.
 
 On CUDA the logits of both Gemma4 uploads are bit-identical to 0.10 at all 8,176 gate positions. On Vulkan
-the last bits change and the gate gives the same verdicts. 25 of 25 parallel runs of the 248 library tests
-pass on CUDA, and Parakeet's GPU tests pass on CUDA and Vulkan.
+the last bits change and the gate gives the same verdicts. 25 of 25 parallel runs of the 250 library tests
+pass on CUDA and on Vulkan, and Parakeet's GPU tests pass on CUDA and Vulkan.
 
 ## AMD
 
