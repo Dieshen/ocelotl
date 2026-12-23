@@ -21,9 +21,14 @@ use crate::{DeviceLinear, KernelBackend, KernelContext, LinearWeight};
 // device buffer are written against `GpuRuntime`/`GpuDevice`, so the exact same
 // code runs on WGPU (→ Vulkan on AMD) or HIP (→ ROCm). Pick exactly one backend
 // feature; HIP wins if both are (accidentally) enabled.
-#[cfg(feature = "cubecl-hip")]
+#[cfg(feature = "cubecl-cuda")]
+use cubecl::cuda::{CudaDevice as GpuDevice, CudaRuntime as GpuRuntime};
+#[cfg(all(feature = "cubecl-hip", not(feature = "cubecl-cuda")))]
 use cubecl::hip::{AmdDevice as GpuDevice, HipRuntime as GpuRuntime};
-#[cfg(all(feature = "cubecl-wgpu", not(feature = "cubecl-hip")))]
+#[cfg(all(
+    feature = "cubecl-wgpu",
+    not(any(feature = "cubecl-hip", feature = "cubecl-cuda"))
+))]
 use cubecl::wgpu::{WgpuDevice as GpuDevice, WgpuRuntime as GpuRuntime};
 
 const CUBECL_BACKEND: &str = "cubecl";
@@ -34,6 +39,10 @@ mod decoder_ops;
 mod encoder_ops;
 #[cfg(feature = "_gpu")]
 mod packed_linear;
+#[cfg(feature = "cubecl-cuda")]
+mod staged_linear;
+#[cfg(feature = "cubecl-cuda")]
+use staged_linear::run_linear_cmma_f16;
 #[cfg(feature = "_gpu")]
 mod transducer_gpu;
 #[cfg(feature = "_gpu")]
@@ -1577,7 +1586,7 @@ fn cmma_f16_fits(
 }
 
 /// `out[i] = f16(x[i])` for `i < valid`, zero for the padding after it.
-#[cfg(feature = "_gpu")]
+#[cfg(all(feature = "_gpu", not(feature = "cubecl-cuda")))]
 #[cube(launch_unchecked)]
 fn cast_pad_f16(x: &Array<f32>, out: &mut Array<half::f16>, valid: usize) {
     if ABSOLUTE_POS < out.len() {
@@ -1591,7 +1600,7 @@ fn cast_pad_f16(x: &Array<f32>, out: &mut Array<half::f16>, valid: usize) {
 
 /// `out[rows][n] = x[rows_p][k] · w[n][k]ᵀ (+ bias)`. One plane per 16x16
 /// output tile; `x` is padded to `rows_p`, `out` holds only `rows`.
-#[cfg(feature = "_gpu")]
+#[cfg(all(feature = "_gpu", not(feature = "cubecl-cuda")))]
 #[cube(launch_unchecked)]
 fn gemm_f16_cmma(
     x: &Array<half::f16>,
@@ -1656,7 +1665,7 @@ fn gemm_f16_cmma(
     }
 }
 
-#[cfg(feature = "_gpu")]
+#[cfg(all(feature = "_gpu", not(feature = "cubecl-cuda")))]
 fn run_linear_cmma_f16(
     x_buf: &WgpuDeviceBuffer,
     rows: usize,

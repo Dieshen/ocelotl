@@ -12,7 +12,7 @@ readme = "../../README.md"
 default = []
 cubecl = ["dep:cubecl"]
 # `_gpu` is the internal umbrella both GPU runtimes enable; the device code is
-# gated on it so a single cfg covers WGPU and HIP. Pick exactly one runtime.
+# gated on it so a single cfg covers WGPU, HIP and CUDA. Pick exactly one runtime.
 _gpu = []
 cubecl-wgpu = ["cubecl", "cubecl/wgpu", "_gpu"]
 # WGPU with the SPIR-V compiler on Vulkan adapters: unlocks f16 and tensor-core
@@ -22,6 +22,8 @@ cubecl-vulkan = ["cubecl-wgpu", "cubecl/vulkan"]
 # cubecl/std turns on cubecl-runtime's `multi_threading` cfg, which the hip
 # backend's stream imports require (the wgpu path pulls std transitively).
 cubecl-hip = ["cubecl", "cubecl/hip", "cubecl/std", "_gpu"]
+# Needs the CUDA toolkit to build and, for its runtime compiler, to run.
+cubecl-cuda = ["cubecl", "cubecl/cuda", "cubecl/std", "_gpu"]
 
 [dependencies]
 cubecl = { version = "0.10.0", default-features = false, optional = true }

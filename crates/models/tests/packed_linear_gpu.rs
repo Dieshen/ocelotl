@@ -4,7 +4,7 @@
 //! `cargo test --release -p ocelotl-models --features cubecl-vulkan
 //! --test packed_linear_gpu -- --ignored --nocapture`
 
-#![cfg(feature = "cubecl-wgpu")]
+#![cfg(feature = "_gpu")]
 
 use ocelotl_kernels::cubecl_backend::PackedFormat;
 use ocelotl_kernels::{CubeClKernelBackend, KernelBackend};

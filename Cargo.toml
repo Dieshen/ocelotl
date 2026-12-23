@@ -52,6 +52,8 @@ categories = ["science", "api-bindings"]
 default = []
 cubecl-wgpu = ["ocelotl-kernels/cubecl-wgpu", "ocelotl-models/cubecl-wgpu"]
 cubecl-vulkan = ["ocelotl-kernels/cubecl-vulkan", "ocelotl-models/cubecl-vulkan", "cubecl-wgpu"]
+# NVIDIA only; building and running it need the CUDA toolkit.
+cubecl-cuda = ["ocelotl-kernels/cubecl-cuda", "ocelotl-models/cubecl-cuda"]
 
 [dependencies]
 ocelotl-core.workspace = true

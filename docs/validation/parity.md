@@ -653,10 +653,30 @@ evidence the project owner accepted Q8_0 on the GPU without the rounding
 - Data and script: `bench-results/gemma4-against-original-positions.csv`,
   `tools/gemma4-against-original.py report`.
 
-**The GPU gate test is therefore expected to fail on Q8_0**, on p99 alone, at
-0.035982. Any other failure, or a different value, is a change to look into.
+**On Vulkan the GPU gate test is therefore expected to fail on Q8_0**, on p99
+alone, at 0.035982. Any other failure, or a different value, is a change to look into.
 `Gemma4DeviceModel::place` accepts Q4_K_M and Q8_0 and returns an unsupported
 error for anything else.
+
+**On CUDA** (`--features cubecl-cuda`, 2026-12-22, commit cfa974c, same card,
+chunks, rule and limits) the matrix products run a different kernel, so the
+last bits differ from Vulkan's:
+
+| metric vs llama.cpp CPU | Q4_K_M | limit | Q8_0 | limit |
+|---|---|---|---|---|
+| mean KL divergence | 0.011219 | 0.021078 | **0.003593, fail** | 0.003583 |
+| p99 KL divergence | 0.111717 | 0.199631 | **0.036780, fail** | 0.031942 |
+| max KL divergence | 1.806 | 4.097 | 1.597 | 2.087 |
+| top-1 disagreements | 371 | 564.6 | 195 | 229.4 |
+| confident, p50 / p90 / p99 | 128 / 21 / 5 | 290.1 / 66.4 / 10.9 | 106 / 22 / 2 | 120.0 / 28.9 / 4.8 |
+
+Q8_0 was scored against Google's weights as above, by the same reading: mean
+0.002702, p99 0.026539, max 0.896, 188 top-1 disagreements. The paired intervals
+of the difference to the Vulkan path include zero on all three metrics, and it
+is closer to the original than both llama.cpp Q8_0 runs on mean and top-1. On
+that evidence the project owner accepted Q8_0 on CUDA too, with both misses. No
+limit was changed. **On CUDA the Q8_0 gate is expected to fail on mean and p99,
+at those values.**
 
 **Layer check.** The gate cannot see a 10% error in one layer, so
 `gemma4_device_layers.rs` compares each of the 42 GPU layers with the CPU's on
