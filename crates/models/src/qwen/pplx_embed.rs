@@ -1,4 +1,16 @@
-//! pplx-embed-v1 — Perplexity's **Qwen3-based bidirectional text encoder**.
+//! Qwen3 text embedders: one pass over the sequence, one L2-normalized vector.
+//!
+//! | | pplx-embed-v1-0.6b | Harrier-OSS-v1-0.6b |
+//! |---|---|---|
+//! | attention | bidirectional (`causal = false` in the GGUF) | **causal** (no key, the default) |
+//! | pooled from | every token, averaged | **the last token (EOS)** |
+//! | query prefix | none | `Instruct: ...\nQuery: ` |
+//!
+//! Nothing else differs: same `qwen3` architecture, same shapes, same weights
+//! layout. A GGUF that loads therefore says nothing about which one it is, so
+//! both settings are read from the file and never assumed.
+//!
+//! # pplx-embed-v1, the first of the two
 //!
 //! A Qwen3 backbone (the GGUF carries `general.architecture = qwen3`) run
 //! *non-causally* (`qwen3.attention.causal = false`) as an embedding model:
@@ -30,9 +42,10 @@ use std::sync::Arc;
 
 use ocelotl_core::{OcelotlError, Result, RuntimeError, TokenId};
 use ocelotl_kernels::KernelBackend;
-use ocelotl_kernels::attention::scaled_dot_product_attention_bidirectional_with_scale;
+use ocelotl_kernels::attention::{
+    scaled_dot_product_attention_bidirectional_with_scale, scaled_dot_product_attention_with_scale,
+};
 use ocelotl_kernels::mlp::silu_inplace;
-use ocelotl_kernels::pooling::{l2_normalize, mean_pool};
 use ocelotl_kernels::rmsnorm::rmsnorm;
 use ocelotl_kernels::rope::rope_apply_inplace;
 use ocelotl_loader::{
@@ -40,6 +53,7 @@ use ocelotl_loader::{
 };
 
 use crate::cpu_embedding_backend;
+use crate::embedding::{Pooling, is_causal};
 
 fn rt<S: Into<String>>(message: S) -> OcelotlError {
     OcelotlError::Runtime(RuntimeError {
@@ -47,7 +61,7 @@ fn rt<S: Into<String>>(message: S) -> OcelotlError {
     })
 }
 
-/// pplx-embed runtime config, parsed from the GGUF `qwen3.*` keys.
+/// Config of a Qwen3 embedder, parsed from the GGUF `qwen3.*` keys.
 #[derive(Debug, Clone)]
 pub struct PplxEmbedConfig {
     pub context_length: usize,
@@ -57,6 +71,8 @@ pub struct PplxEmbedConfig {
     pub head_count: usize,
     pub head_count_kv: usize,
     pub head_dim: usize,
+    pub causal: bool,
+    pub pooling: Pooling,
     pub rms_norm_eps: f32,
     pub rope_freq_base: f32,
 }
@@ -87,6 +103,8 @@ impl PplxEmbedConfig {
             head_count: md_u32(m, "qwen3.attention.head_count")?,
             head_count_kv: md_u32(m, "qwen3.attention.head_count_kv")?,
             head_dim: md_u32(m, "qwen3.attention.key_length")?,
+            causal: is_causal(m, "qwen3")?,
+            pooling: Pooling::from_manifest(m, "qwen3")?,
             rms_norm_eps: md_f32(m, "qwen3.attention.layer_norm_rms_epsilon")?,
             rope_freq_base: md_f32(m, "qwen3.rope.freq_base")?,
         })
@@ -107,7 +125,11 @@ struct Layer {
     ffn_down: Vec<f32>,
 }
 
-/// A loaded pplx-embed model. `embed` runs the encoder + mean-pool + L2.
+/// Harrier-OSS-v1-0.6b: the same Qwen3 block, run causally and pooled from the
+/// last token. The GGUF says which; see the module docs.
+pub type Harrier06bModel = PplxEmbedModel;
+
+/// A loaded Qwen3 embedder. `embed` runs the model, pools and L2-normalizes.
 pub struct PplxEmbedModel {
     config: PplxEmbedConfig,
     token_embd: Vec<f32>,
@@ -142,7 +164,7 @@ fn take_linear(
 }
 
 impl PplxEmbedModel {
-    /// Load a pplx-embed GGUF (F16/F32 dense tensors).
+    /// Load a dense GGUF (F32, F16 or BF16).
     pub fn load_from_gguf(path: &std::path::Path) -> Result<Self> {
         let manifest = inspect_gguf(path)?;
         let config = PplxEmbedConfig::from_manifest(&manifest)?;
@@ -207,15 +229,15 @@ impl PplxEmbedModel {
         &self.config
     }
 
-    /// Run the encoder over `tokens` and return the mean-pooled, L2-normalized
-    /// embedding. `tokens` must already carry whatever BOS/EOS the reference
-    /// tokenizer emits (Qwen3: `add_bos = false`).
+    /// Run the model over `tokens` and return the pooled, L2-normalized embedding.
+    ///
+    /// `tokens` must already carry whatever BOS/EOS the reference tokenizer emits
+    /// (Qwen3: `add_bos = false`). With last-token pooling the EOS is not a
+    /// detail: it is the token the vector is read from.
     pub fn embed(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
         let cfg = &self.config;
         let seq = tokens.len();
-        if seq == 0 {
-            return Err(rt("pplx-embed embed requires at least one token"));
-        }
+        cfg.pooling.check(tokens)?;
         let h = cfg.embedding_length;
         let hd = cfg.head_dim;
         let nq = cfg.head_count;
@@ -274,9 +296,12 @@ impl PplxEmbedModel {
                     rope_apply_inplace(&mut kn[base..base + hd], hd, pos, theta)?;
                 }
             }
-            scaled_dot_product_attention_bidirectional_with_scale(
-                &qn, &kn, &v, seq, nq, nkv, hd, attn_scale, &mut attn,
-            )?;
+            let attend = if cfg.causal {
+                scaled_dot_product_attention_with_scale
+            } else {
+                scaled_dot_product_attention_bidirectional_with_scale
+            };
+            attend(&qn, &kn, &v, seq, nq, nkv, hd, attn_scale, &mut attn)?;
             kern.linear_out_by_in(&attn, seq, q_dim, &layer.attn_output, h, None, &mut o)?;
             for i in 0..seq * h {
                 hidden[i] += o[i];
@@ -296,17 +321,191 @@ impl PplxEmbedModel {
             }
         }
 
-        // Final norm → mean-pool (all tokens) → L2.
-        rmsnorm(&hidden, seq, h, &self.output_norm, eps, &mut norm)?;
-        let mut emb = mean_pool(&norm, seq, h)?;
-        l2_normalize(&mut emb);
-        Ok(emb)
+        // Final norm over the rows the pooling reads → pool → L2.
+        let from = cfg.pooling.first_row(seq);
+        let (rows, out) = (seq - from, &mut norm[from * h..]);
+        rmsnorm(&hidden[from * h..], rows, h, &self.output_norm, eps, out)?;
+        cfg.pooling.finish(out, h)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Device-resident (GPU) forward: weights uploaded once, every layer on-device,
+// one read back at the end. Same shape as `gemma::embedding`'s.
+// ---------------------------------------------------------------------------
+#[cfg(feature = "_gpu")]
+mod gpu {
+    use super::*;
+    use crate::embedding::rope_tables;
+    use ocelotl_kernels::cubecl_backend::CausalAttentionShape;
+    use ocelotl_kernels::{CubeClKernelBackend, DeviceTensor};
+
+    struct GpuLayer {
+        attn_norm: DeviceTensor,
+        attn_q: DeviceTensor,
+        attn_k: DeviceTensor,
+        attn_v: DeviceTensor,
+        attn_q_norm: DeviceTensor,
+        attn_k_norm: DeviceTensor,
+        attn_output: DeviceTensor,
+        ffn_norm: DeviceTensor,
+        ffn_gate: DeviceTensor,
+        ffn_up: DeviceTensor,
+        ffn_down: DeviceTensor,
+    }
+
+    /// A Qwen3 embedder with all weights resident on the GPU.
+    pub struct PplxEmbedGpu {
+        config: PplxEmbedConfig,
+        backend: CubeClKernelBackend,
+        token_embd: Vec<f32>,
+        output_norm: DeviceTensor,
+        layers: Vec<GpuLayer>,
+    }
+
+    impl PplxEmbedGpu {
+        /// Load the GGUF on CPU, then upload every weight to GPU ordinal 0.
+        pub fn load_from_gguf(path: &std::path::Path) -> Result<Self> {
+            let cpu = PplxEmbedModel::load_from_gguf(path)?;
+            let backend = CubeClKernelBackend::new_gpu(0);
+            let up = |v: &[f32]| backend.upload(v);
+            let output_norm = up(&cpu.output_norm)?;
+            let mut layers = Vec::with_capacity(cpu.layers.len());
+            for l in &cpu.layers {
+                layers.push(GpuLayer {
+                    attn_norm: up(&l.attn_norm)?,
+                    attn_q: up(&l.attn_q)?,
+                    attn_k: up(&l.attn_k)?,
+                    attn_v: up(&l.attn_v)?,
+                    attn_q_norm: up(&l.attn_q_norm)?,
+                    attn_k_norm: up(&l.attn_k_norm)?,
+                    attn_output: up(&l.attn_output)?,
+                    ffn_norm: up(&l.ffn_norm)?,
+                    ffn_gate: up(&l.ffn_gate)?,
+                    ffn_up: up(&l.ffn_up)?,
+                    ffn_down: up(&l.ffn_down)?,
+                });
+            }
+            Ok(Self {
+                config: cpu.config,
+                backend,
+                token_embd: cpu.token_embd,
+                output_norm,
+                layers,
+            })
+        }
+
+        pub fn config(&self) -> &PplxEmbedConfig {
+            &self.config
+        }
+
+        /// Device-resident [`PplxEmbedModel::embed`].
+        pub fn embed(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+            let cfg = &self.config;
+            cfg.pooling.check(tokens)?;
+            let seq = tokens.len();
+            let h = cfg.embedding_length;
+            let hd = cfg.head_dim;
+            let nq = cfg.head_count;
+            let nkv = cfg.head_count_kv;
+            let q_dim = nq * hd;
+            let kv_dim = nkv * hd;
+            let f = cfg.feed_forward_length;
+            let eps = cfg.rms_norm_eps;
+            let scale = 1.0_f32 / (hd as f32).sqrt();
+            let b = &self.backend;
+
+            let mut hidden_host = vec![0.0_f32; seq * h];
+            for (pos, tok) in tokens.iter().enumerate() {
+                let src = (tok.0 as usize) * h;
+                if src + h > self.token_embd.len() {
+                    return Err(rt(format!("token id {} out of vocab range", tok.0)));
+                }
+                hidden_host[pos * h..pos * h + h].copy_from_slice(&self.token_embd[src..src + h]);
+            }
+            let hidden = b.upload(&hidden_host)?;
+            let (cos, sin) = rope_tables(hd, seq, cfg.rope_freq_base);
+            let (cos, sin) = (b.upload(&cos)?, b.upload(&sin)?);
+
+            let norm = b.alloc(seq * h)?;
+            let q = b.alloc(seq * q_dim)?;
+            let k = b.alloc(seq * kv_dim)?;
+            let v = b.alloc(seq * kv_dim)?;
+            let qn = b.alloc(seq * q_dim)?;
+            let kn = b.alloc(seq * kv_dim)?;
+            let kn_exp = b.alloc(seq * q_dim)?;
+            let v_exp = b.alloc(seq * q_dim)?;
+            let attn = b.alloc(seq * q_dim)?;
+            let o = b.alloc(seq * h)?;
+            let gate = b.alloc(seq * f)?;
+            let up = b.alloc(seq * f)?;
+
+            for layer in &self.layers {
+                // Attention.
+                b.rmsnorm_d(&hidden, seq, h, &layer.attn_norm, eps, &norm)?;
+                b.linear_d(&norm, seq, h, &layer.attn_q, q_dim, None, &q)?;
+                b.linear_d(&norm, seq, h, &layer.attn_k, kv_dim, None, &k)?;
+                b.linear_d(&norm, seq, h, &layer.attn_v, kv_dim, None, &v)?;
+                b.rmsnorm_d(&q, seq * nq, hd, &layer.attn_q_norm, eps, &qn)?;
+                b.rmsnorm_d(&k, seq * nkv, hd, &layer.attn_k_norm, eps, &kn)?;
+                b.rope_tables_d(&qn, &cos, &sin, hd, nq)?;
+                b.rope_tables_d(&kn, &cos, &sin, hd, nkv)?;
+                if cfg.causal {
+                    let shape = CausalAttentionShape {
+                        rows: seq,
+                        q_heads: nq,
+                        kv_heads: nkv,
+                        head_dim: hd,
+                        window: None,
+                        scale,
+                    };
+                    b.attention_causal_d(&qn, &kn, &v, shape, &attn)?;
+                } else {
+                    b.expand_kv_heads_d(&kn, &kn_exp, hd, nq, nkv)?;
+                    b.expand_kv_heads_d(&v, &v_exp, hd, nq, nkv)?;
+                    b.attention_encoder_d(&qn, &kn_exp, &v_exp, seq, nq, hd, scale, &attn)?;
+                }
+                b.linear_d(&attn, seq, q_dim, &layer.attn_output, h, None, &o)?;
+                b.add_inplace_d(&hidden, &o)?;
+                // SwiGLU.
+                b.rmsnorm_d(&hidden, seq, h, &layer.ffn_norm, eps, &norm)?;
+                b.linear_d(&norm, seq, h, &layer.ffn_gate, f, None, &gate)?;
+                b.linear_d(&norm, seq, h, &layer.ffn_up, f, None, &up)?;
+                b.silu_inplace_d(&gate)?;
+                b.mul_inplace_d(&gate, &up)?;
+                b.linear_d(&gate, seq, f, &layer.ffn_down, h, None, &o)?;
+                b.add_inplace_d(&hidden, &o)?;
+            }
+
+            b.rmsnorm_d(&hidden, seq, h, &self.output_norm, eps, &norm)?;
+            let normed = norm.to_host_owned()?;
+            cfg.pooling
+                .finish(&normed[cfg.pooling.first_row(seq) * h..], h)
+        }
+    }
+}
+
+#[cfg(feature = "_gpu")]
+pub use gpu::PplxEmbedGpu;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// See the test of the same name in `gemma::embedding`.
+    #[test]
+    #[ignore = "requires OCELOTL_PPLX_GGUF + OCELOTL_BENCH_TOKENS + OCELOTL_EMBED_OUT"]
+    fn dump_embeddings_for_parity() {
+        let gguf = std::env::var("OCELOTL_PPLX_GGUF").expect("set OCELOTL_PPLX_GGUF");
+        let path = std::path::Path::new(&gguf);
+        #[cfg(feature = "_gpu")]
+        if std::env::var("OCELOTL_EMBED_GPU").is_ok() {
+            let model = PplxEmbedGpu::load_from_gguf(path).expect("GPU load");
+            return crate::embedding::dump_for_parity(|t| model.embed(t));
+        }
+        let model = PplxEmbedModel::load_from_gguf(path).expect("load");
+        crate::embedding::dump_for_parity(|t| model.embed(t));
+    }
 
     #[test]
     #[ignore = "requires OCELOTL_PPLX_GGUF; dumps an embedding for external cosine vs llama-embedding"]
@@ -331,6 +530,16 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
+    }
+
+    /// GPU counterpart of the bench below.
+    #[cfg(feature = "_gpu")]
+    #[test]
+    #[ignore = "requires OCELOTL_PPLX_GGUF + OCELOTL_BENCH_TOKENS + a GPU"]
+    fn pplx_embed_gpu_bench() {
+        let gguf = std::env::var("OCELOTL_PPLX_GGUF").expect("set OCELOTL_PPLX_GGUF");
+        let model = PplxEmbedGpu::load_from_gguf(std::path::Path::new(&gguf)).expect("GPU load");
+        crate::embedding::time_embeds("PPLX_GPU_BENCH", |t| model.embed(t));
     }
 
     /// Load-once, time-many CPU throughput bench. `OCELOTL_BENCH_TOKENS` points

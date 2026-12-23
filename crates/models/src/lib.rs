@@ -9,6 +9,7 @@
 //! - `ocelotl_models::whisper::WhisperModel`
 
 pub mod audio;
+pub mod embedding;
 pub mod eval;
 pub mod gemma;
 pub mod parakeet;
