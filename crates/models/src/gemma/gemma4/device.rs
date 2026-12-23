@@ -339,9 +339,8 @@ impl Gemma4DeviceModel {
         b.linear_placed_d(&hidden, rows, &self.per_layer_model_proj, None, &projected)?;
         b.scale_inplace_d(&projected, 1.0 / (h as f32).sqrt())?;
         let per_layer_inputs = b.alloc(rows * width)?;
-        b.rmsnorm_d(
+        b.rmsnorm_rows_d(
             &projected,
-            rows * cfg.block_count,
             epl,
             &self.per_layer_proj_norm,
             cfg.rms_norm_eps,
@@ -413,7 +412,7 @@ impl Gemma4DeviceModel {
         let project = |x: &DeviceTensor, w: &DeviceLinear| project(b, x, rows, w);
         let norm = |x: &DeviceTensor, width, w: &DeviceTensor| -> Result<DeviceTensor> {
             let out = b.alloc(x.len())?;
-            b.rmsnorm_d(x, x.len() / width, width, w, eps, &out)?;
+            b.rmsnorm_rows_d(x, width, w, eps, &out)?;
             Ok(out)
         };
 
@@ -492,14 +491,7 @@ impl Gemma4DeviceModel {
         let b = &self.backend;
         let (h, vocab) = (cfg.embedding_length, cfg.tokenizer_token_count);
         let normed = b.alloc(rows * h)?;
-        b.rmsnorm_d(
-            hidden,
-            rows,
-            h,
-            &self.output_norm,
-            cfg.rms_norm_eps,
-            &normed,
-        )?;
+        b.rmsnorm_rows_d(hidden, h, &self.output_norm, cfg.rms_norm_eps, &normed)?;
         let scored = rows - first;
         let normed = if first == 0 {
             normed

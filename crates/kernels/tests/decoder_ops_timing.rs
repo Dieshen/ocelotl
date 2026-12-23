@@ -65,7 +65,7 @@ fn decoder_ops_timing() {
     }
     let (x, w, out) = (ones(ROWS * 2560), ones(2560), ones(ROWS * 2560));
     per_call(&gpu, "RMS norm 2560", || {
-        gpu.rmsnorm_d(&x, ROWS, 2560, &w, 1e-6, &out).unwrap()
+        gpu.rmsnorm_rows_d(&x, 2560, &w, 1e-6, &out).unwrap()
     });
     for (head_dim, window) in [(256, Some(512)), (512, None)] {
         let (q, k) = (ones(ROWS * 8 * head_dim), ones(ROWS * 2 * head_dim));
