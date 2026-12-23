@@ -14,20 +14,25 @@ cubecl = ["dep:cubecl"]
 # `_gpu` is the internal umbrella both GPU runtimes enable; the device code is
 # gated on it so a single cfg covers WGPU, HIP and CUDA. Pick exactly one runtime.
 _gpu = []
-cubecl-wgpu = ["cubecl", "cubecl/wgpu", "_gpu"]
+cubecl-wgpu = ["cubecl", "cubecl/wgpu", "cubecl/std", "_gpu"]
 # WGPU with the SPIR-V compiler on Vulkan adapters: unlocks f16 and tensor-core
 # (CMMA) kernels. Every kernel on a Vulkan adapter then compiles through SPIR-V;
 # DX12 and Metal adapters stay on WGSL.
 cubecl-vulkan = ["cubecl-wgpu", "cubecl/vulkan"]
 # cubecl/std turns on cubecl-runtime's `multi_threading` cfg, which the hip
 # backend's stream imports require (the wgpu path pulls std transitively).
-cubecl-hip = ["cubecl", "cubecl/hip", "cubecl/std", "_gpu"]
+cubecl-hip = ["cubecl", "cubecl/hip", "cubecl/std", "dep:llvm-sys", "_gpu"]
 # Needs the CUDA toolkit to build and, for its runtime compiler, to run.
-cubecl-cuda = ["cubecl", "cubecl/cuda", "cubecl/std", "_gpu"]
+# `cuda-cpp` keeps CubeCL's C++ code generator: the LLVM one that 0.11 made the
+# default runs our tensor-core product at about half the speed.
+cubecl-cuda = ["cubecl", "cubecl/cuda", "cubecl/cuda-cpp", "cubecl/std", "dep:llvm-sys", "_gpu"]
 
 [dependencies]
-cubecl = { version = "0.10.0", default-features = false, optional = true }
+cubecl = { version = "0.11.4", default-features = false, optional = true }
 half = "2.7"
+# Not used directly. CubeCL asks for any 231, and its HIP backend does not build
+# with a later one than this.
+llvm-sys = { version = "=231.0.4", default-features = false, optional = true }
 ocelotl-core.workspace = true
 rayon = "1.10"
 

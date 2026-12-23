@@ -109,24 +109,12 @@ fn best_of(reps: usize, mut f: impl FnMut()) -> f64 {
 #[test]
 #[ignore = "GPU probe: needs a GPU feature and an idle machine"]
 fn parakeet_encoder_gemm_shapes_gpu_versus_threaded_cpu() {
-    #[cfg(all(
-        feature = "cubecl-wgpu",
-        not(any(feature = "cubecl-hip", feature = "cubecl-cuda"))
-    ))]
-    let device = cubecl::wgpu::WgpuDevice::default();
     #[cfg(feature = "cubecl-cuda")]
-    let device = cubecl::cuda::CudaDevice::default();
+    let device = cubecl::Device::Cuda(Default::default());
     #[cfg(all(feature = "cubecl-hip", not(feature = "cubecl-cuda")))]
-    let device = cubecl::hip::AmdDevice::default();
-    #[cfg(all(
-        feature = "cubecl-wgpu",
-        not(any(feature = "cubecl-hip", feature = "cubecl-cuda"))
-    ))]
-    type Rt = cubecl::wgpu::WgpuRuntime;
-    #[cfg(feature = "cubecl-cuda")]
-    type Rt = cubecl::cuda::CudaRuntime;
-    #[cfg(all(feature = "cubecl-hip", not(feature = "cubecl-cuda")))]
-    type Rt = cubecl::hip::HipRuntime;
+    let device = cubecl::Device::Hip(Default::default());
+    #[cfg(not(any(feature = "cubecl-hip", feature = "cubecl-cuda")))]
+    let device = cubecl::Device::Wgpu(Default::default());
 
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let cpu = CpuKernelBackend::with_mode_and_threads(CpuKernelMode::Avx2, threads)
@@ -158,7 +146,7 @@ fn parakeet_encoder_gemm_shapes_gpu_versus_threaded_cpu() {
                 .expect("cpu gemm");
         });
         let gpu_s = best_of(5, || {
-            ocelotl_kernels::linear_out_by_in_cubecl::<Rt>(
+            ocelotl_kernels::linear_out_by_in_cubecl(
                 &device,
                 &x,
                 rows,

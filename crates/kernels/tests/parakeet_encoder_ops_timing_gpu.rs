@@ -9,7 +9,7 @@
 //! `cargo test --release -p ocelotl-kernels --features cubecl-vulkan
 //! --test parakeet_encoder_ops_timing_gpu -- --ignored --nocapture`
 
-#![cfg(feature = "cubecl-wgpu")]
+#![cfg(feature = "_gpu")]
 
 use std::time::Instant;
 

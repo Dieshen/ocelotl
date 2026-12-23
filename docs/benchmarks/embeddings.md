@@ -163,22 +163,10 @@ cosine fell to 0.99986 and pplx overflowed.
 
 ## ROCm
 
-`cubecl-hip` does not run on ROCm 7.2.4 on this machine: CubeCL 0.10 allocates with
-`hipMallocAsync`, which returns out-of-memory for 4 KiB with 8 GB free. `hipMalloc`
-succeeds. A 15-line C program shows the same. It worked on ROCm 6.4.1.
+`cubecl-hip` works on ROCm 7.2.4 since the move to CubeCL 0.11.4: 25 of 25 parallel
+runs of the device tests pass, and the embedders agree with the CPU to 0.999999. Its
+speed against Vulkan is in [CubeCL 0.11.4](cubecl-0.11.md).
 
-Tried on 2026-12-22 with `hipMallocAsync` and `hipFreeAsync` replaced by the plain
-calls in a local copy of `cubecl-hip` 0.10:
-
-- All four embedders match llama.cpp, and 41 of 41 device tests pass one at a time.
-- **With tests on many threads, some fail with wrong values in most runs**: 10 of 12
-  at the default thread count, none of 12 with one thread or two. Do not use this
-  backend from several threads. The cause is not known. It is not the frees: with
-  nothing freed, 7 of 12 runs still failed. CubeCL's CUDA backend passed 25 of 25
-  parallel runs on an RTX 4080 SUPER.
-- Speed is close to Vulkan: 6.50 against 6.84 ms at 64 texts of 128 in F16, and
-  7.35 against 5.94 for one of 16.
-
-CubeCL 0.11.4 uses `hipMalloc` itself. Its HIP backend also downloads a prebuilt
-LLVM while building, with the checksum fetched from the same server, so moving to it
-is a decision and not a routine update. Until then use `cubecl-vulkan`.
+CubeCL 0.10 did not run there. It allocates with `hipMallocAsync`, which returns
+out-of-memory for 4 KiB with 8 GB free, and with that call replaced it gave wrong
+values in 10 of 12 runs with many threads. The cause of that was not found.

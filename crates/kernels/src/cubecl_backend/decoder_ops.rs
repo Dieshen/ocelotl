@@ -6,7 +6,7 @@
 use cubecl::prelude::*;
 use ocelotl_core::Result;
 
-use super::{CubeClKernelBackend, GpuRuntime, WgpuDeviceBuffer, cubecl_wgpu_err, extract_wgpu_buf};
+use super::{CubeClKernelBackend, WgpuDeviceBuffer, cubecl_wgpu_err, extract_wgpu_buf};
 use crate::DeviceTensor;
 
 const ELEMENT_THREADS: u32 = 256;
@@ -62,12 +62,12 @@ impl CubeClKernelBackend {
         let out = x.client.empty(n * size_of::<f32>());
         // SAFETY: both lengths are the allocated ones; cells past them end early.
         unsafe {
-            gelu_tanh_kernel::launch_unchecked::<GpuRuntime>(
+            gelu_tanh_kernel::launch_unchecked(
                 &x.client,
                 cell_count(n)?,
                 cell_dim(),
-                ArrayArg::from_raw_parts(x.clone_handle(), n),
-                ArrayArg::from_raw_parts(out.clone(), n),
+                BufferArg::from_raw_parts(x.clone_handle(), n),
+                BufferArg::from_raw_parts(out.clone(), n),
             );
         }
         swap(x, out);
@@ -81,12 +81,12 @@ impl CubeClKernelBackend {
         let out = x.client.empty(n * size_of::<f32>());
         // SAFETY: as in `gelu_tanh_inplace_d`.
         unsafe {
-            scale_kernel::launch_unchecked::<GpuRuntime>(
+            scale_kernel::launch_unchecked(
                 &x.client,
                 cell_count(n)?,
                 cell_dim(),
-                ArrayArg::from_raw_parts(x.clone_handle(), n),
-                ArrayArg::from_raw_parts(out.clone(), n),
+                BufferArg::from_raw_parts(x.clone_handle(), n),
+                BufferArg::from_raw_parts(out.clone(), n),
                 alpha,
             );
         }
@@ -116,13 +116,13 @@ impl CubeClKernelBackend {
         let out = x.client.empty(n * size_of::<f32>());
         // SAFETY: the column window was checked to lie inside each table row.
         unsafe {
-            mul_columns_kernel::launch_unchecked::<GpuRuntime>(
+            mul_columns_kernel::launch_unchecked(
                 &x.client,
                 cell_count(n)?,
                 cell_dim(),
-                ArrayArg::from_raw_parts(x.clone_handle(), n),
-                ArrayArg::from_raw_parts(table.clone_handle(), table.len_f32),
-                ArrayArg::from_raw_parts(out.clone(), n),
+                BufferArg::from_raw_parts(x.clone_handle(), n),
+                BufferArg::from_raw_parts(table.clone_handle(), table.len_f32),
+                BufferArg::from_raw_parts(out.clone(), n),
                 n / rows,
                 stride,
                 offset,
@@ -134,7 +134,7 @@ impl CubeClKernelBackend {
 }
 
 #[cube(launch_unchecked)]
-fn gelu_tanh_kernel(x: &Array<f32>, out: &mut Array<f32>) {
+fn gelu_tanh_kernel(x: &[f32], out: &mut [f32]) {
     let i = ABSOLUTE_POS;
     if i >= out.len() {
         terminate!();
@@ -147,7 +147,7 @@ fn gelu_tanh_kernel(x: &Array<f32>, out: &mut Array<f32>) {
 }
 
 #[cube(launch_unchecked)]
-fn scale_kernel(x: &Array<f32>, out: &mut Array<f32>, alpha: f32) {
+fn scale_kernel(x: &[f32], out: &mut [f32], alpha: f32) {
     let i = ABSOLUTE_POS;
     if i >= out.len() {
         terminate!();
@@ -157,9 +157,9 @@ fn scale_kernel(x: &Array<f32>, out: &mut Array<f32>, alpha: f32) {
 
 #[cube(launch_unchecked)]
 fn mul_columns_kernel(
-    x: &Array<f32>,
-    table: &Array<f32>,
-    out: &mut Array<f32>,
+    x: &[f32],
+    table: &[f32],
+    out: &mut [f32],
     width: usize,
     stride: usize,
     offset: usize,

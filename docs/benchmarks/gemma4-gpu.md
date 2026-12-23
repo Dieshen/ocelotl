@@ -1,6 +1,7 @@
 # Gemma4 on the GPU: prompt speed and memory
 
-*Measured 2026-12-22 and 23. RTX 4080 SUPER 16 GB (driver 617.14), i9-14900KF, Windows 11, CubeCL 0.10,
+*Measured 2026-12-22 and 23. RTX 4080 SUPER 16 GB (driver 617.14), i9-14900KF, Windows 11, CubeCL 0.10
+up to 22fcbc4 and 0.11.4 from 9af42e9,
 unsloth `gemma-4-E4B-it-Q4_K_M.gguf` (SHA-256 in `fixtures/gemma4/llama_cpp_reference.json`).*
 
 | 1,024-token prompt, Q4_K_M | average tokens/s | over |
@@ -27,6 +28,10 @@ llama.cpp ran with flash attention off.
 | CUDA support (cfa974c, 6f9319f) | 2,513 | about 1,546 to 1,599 |
 | RMS norm with a workgroup per row (d5bc6ae) | 2,915 | 1,609 |
 | attention as scores, softmax and values (22fcbc4) | 3,658 | 1,832 |
+| CubeCL 0.11.4 (9af42e9), two runs | 3,957 and 4,034 | 1,875 and 1,892 |
+
+The last row was measured on a quieter machine: the same session gave 22fcbc4 3,912 to 3,994 on CUDA and
+about 1,895 on Vulkan. So the CubeCL move changed the speed by a few percent at most.
 
 A layer's attention at 1,024 rows went from 1.6 to 0.3 ms with a window of 512, and from 4.4 to 0.6 ms
 without one. The old kernel recomputed every softmax weight for every output column.

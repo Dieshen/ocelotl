@@ -27,7 +27,7 @@ use std::sync::Arc;
 use cubecl::prelude::*;
 use ocelotl_core::Result;
 
-use super::{GpuDevice, GpuRuntime, cubecl_wgpu_err, extract_wgpu_buf};
+use super::{cubecl_wgpu_err, extract_wgpu_buf, gpu_device};
 use crate::DeviceTensor;
 use crate::transducer::{
     DeviceTransducer, TransducerOutput, TransducerShape, TransducerStep, TransducerWeights,
@@ -58,14 +58,14 @@ const CHUNK_MAX: usize = 32;
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn tdt_gemv(
-    w1: &Array<f32>,
-    x1: &Array<f32>,
-    w2: &Array<f32>,
-    x2: &Array<f32>,
-    b1: &Array<f32>,
-    b2: &Array<f32>,
-    out: &mut Array<f32>,
-    state: &Array<u32>,
+    w1: &[f32],
+    x1: &[f32],
+    w2: &[f32],
+    x2: &[f32],
+    b1: &[f32],
+    b2: &[f32],
+    out: &mut [f32],
+    state: &[u32],
     in1: usize,
     in2: usize,
     outs: usize,
@@ -84,7 +84,7 @@ fn tdt_gemv(
     let lane = UNIT_POS as usize % 32;
     let g = UNIT_POS as usize / 32;
     let o = CUBE_POS_X as usize * 8 + g;
-    let mut red = SharedMemory::<f32>::new(256usize);
+    let mut red = Shared::<[f32]>::new_slice(256usize);
     let mut x1_base = x1_offset;
     if embed {
         x1_base += state[PREV] as usize * in1;
@@ -121,11 +121,11 @@ fn tdt_gemv(
 /// `offset`, into the candidate `h`, `c` at the same offset.
 #[cube(launch_unchecked)]
 fn tdt_lstm_cell(
-    gates: &Array<f32>,
-    c: &Array<f32>,
-    cand_h: &mut Array<f32>,
-    cand_c: &mut Array<f32>,
-    state: &Array<u32>,
+    gates: &[f32],
+    c: &[f32],
+    cand_h: &mut [f32],
+    cand_c: &mut [f32],
+    state: &[u32],
     hidden: usize,
     offset: usize,
 ) {
@@ -149,12 +149,12 @@ fn tdt_lstm_cell(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn tdt_joint_head(
-    w: &Array<f32>,
-    b: &Array<f32>,
-    pp: &Array<f32>,
-    enc: &Array<f32>,
-    logits: &mut Array<f32>,
-    state: &Array<u32>,
+    w: &[f32],
+    b: &[f32],
+    pp: &[f32],
+    enc: &[f32],
+    logits: &mut [f32],
+    state: &[u32],
     jh: usize,
     outs: usize,
 ) {
@@ -165,7 +165,7 @@ fn tdt_joint_head(
     let g = UNIT_POS as usize / 32;
     let o = CUBE_POS_X as usize * 8 + g;
     let base = state[T] as usize * jh;
-    let mut red = SharedMemory::<f32>::new(256usize);
+    let mut red = Shared::<[f32]>::new_slice(256usize);
     let mut acc = f32::new(0.0);
     if o < outs {
         for i in range_stepped(lane, jh, 32usize) {
@@ -192,14 +192,14 @@ fn tdt_joint_head(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn tdt_control(
-    logits: &Array<f32>,
-    durations: &Array<u32>,
-    cand_h: &Array<f32>,
-    cand_c: &Array<f32>,
-    h: &mut Array<f32>,
-    c: &mut Array<f32>,
-    records: &mut Array<u32>,
-    state: &mut Array<u32>,
+    logits: &[f32],
+    durations: &[u32],
+    cand_h: &[f32],
+    cand_c: &[f32],
+    h: &mut [f32],
+    c: &mut [f32],
+    records: &mut [u32],
+    state: &mut [u32],
     vocab: usize,
     n_durations: usize,
     blank: u32,
@@ -212,9 +212,9 @@ fn tdt_control(
         terminate!();
     }
     let tid = UNIT_POS as usize;
-    let mut best = SharedMemory::<f32>::new(256usize);
-    let mut at = SharedMemory::<u32>::new(256usize);
-    let mut commit = SharedMemory::<u32>::new(1usize);
+    let mut best = Shared::<[f32]>::new_slice(256usize);
+    let mut at = Shared::<[u32]>::new_slice(256usize);
+    let mut commit = Shared::<[u32]>::new_slice(1usize);
 
     // Each thread's first maximum over its strided slice, then a halving
     // reduction that keeps the larger value, or on a tie the smaller index:
@@ -276,7 +276,7 @@ fn tdt_control(
             records[r + 4] = duration;
             state[NSTEPS] = step + 1;
             if state[NEED] == 1u32 {
-                state[EVALS] = state[EVALS] + 1;
+                state[EVALS] += 1;
             }
             let mut emitted = state[EMITTED];
             if token != blank {
@@ -323,7 +323,7 @@ struct Layer {
 
 /// The decoder's weights resident on the GPU.
 pub(super) struct GpuTransducer {
-    client: ComputeClient<GpuRuntime>,
+    client: Client,
     shape: TransducerShape,
     embedding: Handle,
     layers: Vec<Layer>,
@@ -338,7 +338,7 @@ pub(super) struct GpuTransducer {
 impl GpuTransducer {
     pub(super) fn place(shape: &TransducerShape, w: &TransducerWeights<'_>) -> Result<Self> {
         w.validate(shape)?;
-        let client = GpuRuntime::client(&GpuDevice::default());
+        let client = gpu_device().client();
         let up = |v: &[f32]| client.create_from_slice(f32::as_bytes(v));
         let durations: Vec<u32> = shape.durations.iter().map(|&d| d as u32).collect();
         Ok(Self {
@@ -379,21 +379,21 @@ impl GpuTransducer {
     ) {
         let (w2, x2, x2_len, off2, in2) = second.unwrap_or((&self.dummy, &self.dummy, 1, 0, 0));
         unsafe {
-            tdt_gemv::launch_unchecked::<GpuRuntime>(
+            tdt_gemv::launch_unchecked(
                 &self.client,
                 CubeCount::Static((outs as u32).div_ceil(GEMV_OUTS), 1, 1),
                 CubeDim::new_1d(32 * GEMV_OUTS),
-                ArrayArg::from_raw_parts(w1.clone(), outs * in1),
-                ArrayArg::from_raw_parts(x1.clone(), x1_len),
-                ArrayArg::from_raw_parts(w2.clone(), (outs * in2).max(1)),
-                ArrayArg::from_raw_parts(x2.clone(), x2_len),
-                ArrayArg::from_raw_parts(b1.clone(), outs),
-                ArrayArg::from_raw_parts(
+                BufferArg::from_raw_parts(w1.clone(), outs * in1),
+                BufferArg::from_raw_parts(x1.clone(), x1_len),
+                BufferArg::from_raw_parts(w2.clone(), (outs * in2).max(1)),
+                BufferArg::from_raw_parts(x2.clone(), x2_len),
+                BufferArg::from_raw_parts(b1.clone(), outs),
+                BufferArg::from_raw_parts(
                     b2.unwrap_or(&self.dummy).clone(),
                     if b2.is_some() { outs } else { 1 },
                 ),
-                ArrayArg::from_raw_parts(out.clone(), outs),
-                ArrayArg::from_raw_parts(state.clone(), STATE_LEN),
+                BufferArg::from_raw_parts(out.clone(), outs),
+                BufferArg::from_raw_parts(state.clone(), STATE_LEN),
                 in1,
                 in2,
                 outs,
@@ -466,15 +466,15 @@ impl DeviceTransducer for GpuTransducer {
                     l == 0,
                 );
                 unsafe {
-                    tdt_lstm_cell::launch_unchecked::<GpuRuntime>(
+                    tdt_lstm_cell::launch_unchecked(
                         client,
                         CubeCount::Static((h as u32).div_ceil(256), 1, 1),
                         CubeDim::new_1d(256),
-                        ArrayArg::from_raw_parts(gates.clone(), 4 * h),
-                        ArrayArg::from_raw_parts(cs.clone(), layers * h),
-                        ArrayArg::from_raw_parts(cand_h.clone(), layers * h),
-                        ArrayArg::from_raw_parts(cand_c.clone(), layers * h),
-                        ArrayArg::from_raw_parts(state.clone(), STATE_LEN),
+                        BufferArg::from_raw_parts(gates.clone(), 4 * h),
+                        BufferArg::from_raw_parts(cs.clone(), layers * h),
+                        BufferArg::from_raw_parts(cand_h.clone(), layers * h),
+                        BufferArg::from_raw_parts(cand_c.clone(), layers * h),
+                        BufferArg::from_raw_parts(state.clone(), STATE_LEN),
                         h,
                         l * h,
                     );
@@ -490,31 +490,31 @@ impl DeviceTransducer for GpuTransducer {
                 false,
             );
             unsafe {
-                tdt_joint_head::launch_unchecked::<GpuRuntime>(
+                tdt_joint_head::launch_unchecked(
                     client,
                     CubeCount::Static((width as u32).div_ceil(GEMV_OUTS), 1, 1),
                     CubeDim::new_1d(32 * GEMV_OUTS),
-                    ArrayArg::from_raw_parts(self.head_w.clone(), width * jh),
-                    ArrayArg::from_raw_parts(self.head_b.clone(), width),
-                    ArrayArg::from_raw_parts(pp.clone(), jh),
-                    ArrayArg::from_raw_parts(enc.clone(), (frames * jh).max(1)),
-                    ArrayArg::from_raw_parts(logits.clone(), width),
-                    ArrayArg::from_raw_parts(state.clone(), STATE_LEN),
+                    BufferArg::from_raw_parts(self.head_w.clone(), width * jh),
+                    BufferArg::from_raw_parts(self.head_b.clone(), width),
+                    BufferArg::from_raw_parts(pp.clone(), jh),
+                    BufferArg::from_raw_parts(enc.clone(), (frames * jh).max(1)),
+                    BufferArg::from_raw_parts(logits.clone(), width),
+                    BufferArg::from_raw_parts(state.clone(), STATE_LEN),
                     jh,
                     width,
                 );
-                tdt_control::launch_unchecked::<GpuRuntime>(
+                tdt_control::launch_unchecked(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(256),
-                    ArrayArg::from_raw_parts(logits.clone(), width),
-                    ArrayArg::from_raw_parts(self.durations.clone(), s.durations.len()),
-                    ArrayArg::from_raw_parts(cand_h.clone(), layers * h),
-                    ArrayArg::from_raw_parts(cand_c.clone(), layers * h),
-                    ArrayArg::from_raw_parts(hs.clone(), layers * h),
-                    ArrayArg::from_raw_parts(cs.clone(), layers * h),
-                    ArrayArg::from_raw_parts(records.clone(), capacity.max(1) * RECORD),
-                    ArrayArg::from_raw_parts(state.clone(), STATE_LEN),
+                    BufferArg::from_raw_parts(logits.clone(), width),
+                    BufferArg::from_raw_parts(self.durations.clone(), s.durations.len()),
+                    BufferArg::from_raw_parts(cand_h.clone(), layers * h),
+                    BufferArg::from_raw_parts(cand_c.clone(), layers * h),
+                    BufferArg::from_raw_parts(hs.clone(), layers * h),
+                    BufferArg::from_raw_parts(cs.clone(), layers * h),
+                    BufferArg::from_raw_parts(records.clone(), capacity.max(1) * RECORD),
+                    BufferArg::from_raw_parts(state.clone(), STATE_LEN),
                     s.vocab,
                     s.durations.len(),
                     s.blank,

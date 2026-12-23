@@ -5,7 +5,7 @@
 //! `cargo test --release -p ocelotl-kernels --features cubecl-vulkan
 //! --test conv_cl_gpu -- --ignored --nocapture`
 
-#![cfg(feature = "cubecl-wgpu")]
+#![cfg(feature = "_gpu")]
 
 use ocelotl_kernels::conv_cl::{Conv2dGeometry, conv2d_single_channel_cl, depthwise_conv2d_cl};
 use ocelotl_kernels::{CubeClKernelBackend, KernelBackend, activation};

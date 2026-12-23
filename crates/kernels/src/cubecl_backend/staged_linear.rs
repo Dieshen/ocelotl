@@ -9,7 +9,7 @@
 use cubecl::prelude::*;
 use ocelotl_core::Result;
 
-use super::{CMMA_TILE, CmmaF16Weight, GpuRuntime, WgpuDeviceBuffer};
+use super::{CMMA_TILE, CmmaF16Weight, WgpuDeviceBuffer};
 
 /// Values of the inner dimension staged through shared memory at a time.
 const CMMA_STAGE: usize = 32;
@@ -32,10 +32,10 @@ const CMMA_COL_PLANES: usize = 2;
 /// Every tile sums over `k` in order, whatever the block.
 #[cube(launch_unchecked)]
 fn gemm_f16_cmma<N: Size>(
-    x: &Array<Vector<f32, N>>,
-    w: &Array<Vector<half::f16, N>>,
-    bias: &Array<f32>,
-    out: &mut Array<f32>,
+    x: &[Vector<f32, N>],
+    w: &[Vector<half::f16, N>],
+    bias: &[f32],
+    out: &mut [f32],
     rows: usize,
     k: usize,
     width: usize,
@@ -53,8 +53,8 @@ fn gemm_f16_cmma<N: Size>(
     let tid = UNIT_POS as usize;
     let vectors = k / CMMA_LANES;
 
-    let mut xs = SharedMemory::<Vector<half::f16, N>>::new(block_rows * CMMA_LINE);
-    let mut ws = SharedMemory::<Vector<half::f16, N>>::new(block_cols * CMMA_LINE);
+    let mut xs = Shared::<[Vector<half::f16, N>]>::new_slice(block_rows * CMMA_LINE);
+    let mut ws = Shared::<[Vector<half::f16, N>]>::new_slice(block_cols * CMMA_LINE);
     let plane_row = PLANE_POS as usize / CMMA_COL_PLANES * row_tiles * 16;
     let plane_col = PLANE_POS as usize % CMMA_COL_PLANES * CMMA_COL_TILES * 16;
     let stride = comptime!((CMMA_LINE * CMMA_LANES) as u32);
@@ -97,7 +97,7 @@ fn gemm_f16_cmma<N: Size>(
             let mut b = Sequence::<cmma::Matrix<half::f16>>::new();
             #[unroll]
             for j in 0..CMMA_COL_TILES {
-                let operand = unsafe {
+                let mut operand = unsafe {
                     cmma::Matrix::<half::f16>::uninitialized(
                         cmma::MatrixIdent::B,
                         16usize,
@@ -107,12 +107,12 @@ fn gemm_f16_cmma<N: Size>(
                     )
                 };
                 let from = (plane_col + j * 16) * CMMA_LINE + at;
-                cmma::load(&operand, &ws.slice(from, block_cols * CMMA_LINE), stride);
+                cmma::load(&mut operand, ws.slice(from, block_cols * CMMA_LINE), stride);
                 b.push(operand);
             }
             #[unroll]
             for i in 0..row_tiles {
-                let a = unsafe {
+                let mut a = unsafe {
                     cmma::Matrix::<half::f16>::uninitialized(
                         cmma::MatrixIdent::A,
                         16usize,
@@ -122,23 +122,23 @@ fn gemm_f16_cmma<N: Size>(
                     )
                 };
                 let from = (plane_row + i * 16) * CMMA_LINE + at;
-                cmma::load(&a, &xs.slice(from, block_rows * CMMA_LINE), stride);
+                cmma::load(&mut a, xs.slice(from, block_rows * CMMA_LINE), stride);
                 #[unroll]
                 for j in 0..CMMA_COL_TILES {
                     let acc = accs.index(i * CMMA_COL_TILES + j);
-                    cmma::execute::<half::f16, half::f16, f32, f32>(&a, b.index(j), acc, acc);
+                    cmma::execute::<half::f16, half::f16, f32, f32, _>(&a, b.index(j), acc, acc);
                 }
             }
         }
         sync_cube();
     }
 
-    let mut tiles = SharedMemory::<f32>::new(comptime!(row_planes * CMMA_COL_PLANES * 256));
+    let mut tiles = Shared::<[f32]>::new_slice(comptime!(row_planes * CMMA_COL_PLANES * 256));
     let mine = PLANE_POS as usize * 256;
     #[unroll]
     for t in 0..row_tiles * CMMA_COL_TILES {
         cmma::store(
-            &mut tiles.slice_mut(mine, mine + 256),
+            tiles.slice_mut(mine, mine + 256),
             accs.index(t),
             16u32,
             cmma::MatrixLayout::RowMajor,
@@ -186,7 +186,7 @@ pub(super) fn run_linear_cmma_f16(
     };
     let output = client.empty(rows * out_features * size_of::<f32>());
     unsafe {
-        gemm_f16_cmma::launch_unchecked::<GpuRuntime>(
+        gemm_f16_cmma::launch_unchecked(
             client,
             CubeCount::Static(
                 out_features.div_ceil(block_cols) as u32,
@@ -195,13 +195,13 @@ pub(super) fn run_linear_cmma_f16(
             ),
             CubeDim::new_1d((row_planes * CMMA_COL_PLANES) as u32 * plane),
             CMMA_LANES,
-            ArrayArg::from_raw_parts(x_buf.clone_handle(), rows * in_features / CMMA_LANES),
-            ArrayArg::from_raw_parts(
+            BufferArg::from_raw_parts(x_buf.clone_handle(), rows * in_features / CMMA_LANES),
+            BufferArg::from_raw_parts(
                 weight.handle.clone(),
                 out_features * in_features / CMMA_LANES,
             ),
-            ArrayArg::from_raw_parts(bias_handle, bias_len),
-            ArrayArg::from_raw_parts(output.clone(), rows * out_features),
+            BufferArg::from_raw_parts(bias_handle, bias_len),
+            BufferArg::from_raw_parts(output.clone(), rows * out_features),
             rows,
             in_features,
             out_features,

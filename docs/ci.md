@@ -23,6 +23,7 @@ cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked
 pwsh -NoProfile -File ci/check-offline.ps1
 cargo test --workspace --locked
+pwsh -NoProfile -File ci/pin-llvm.ps1
 cargo check --workspace --all-targets --all-features --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy --workspace --all-targets --features ocelotl/cubecl-vulkan --locked -- -D warnings
@@ -34,7 +35,8 @@ real GPU proof. Hardware and local-artifact tests remain explicit opt-in work.
 ## Reproducible Toolchain And Dependencies
 
 - `rust-toolchain.toml` pins the development toolchain, rustfmt, and clippy.
-- `Cargo.toml` declares Rust 1.85 as the minimum supported Rust version (MSRV).
+- `Cargo.toml` declares Rust 1.85 as the minimum supported Rust version (MSRV)
+  of the default build. The GPU features need 1.87, as CubeCL does.
 - `Cargo.lock` is committed because the workspace ships the `ocelotl` binary.
 - Build, test, clippy, benchmark, and release commands use `--locked`.
 

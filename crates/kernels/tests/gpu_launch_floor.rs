@@ -10,11 +10,11 @@
 
 use std::time::Instant;
 
+use cubecl::Device;
 use cubecl::prelude::*;
-use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
 
 #[cube(launch_unchecked)]
-fn bump(x: &mut Array<f32>) {
+fn bump(x: &mut [f32]) {
     if ABSOLUTE_POS < x.len() {
         x[ABSOLUTE_POS] += 1.0;
     }
@@ -23,15 +23,15 @@ fn bump(x: &mut Array<f32>) {
 #[test]
 #[ignore = "needs a GPU"]
 fn launch_floor() {
-    let client = WgpuRuntime::client(&WgpuDevice::default());
+    let client = Device::Wgpu(Default::default()).client();
     let n = 188 * 1024;
     let buf = client.create_from_slice(f32::as_bytes(&vec![0.0_f32; n]));
     let launch = || unsafe {
-        bump::launch_unchecked::<WgpuRuntime>(
+        bump::launch_unchecked(
             &client,
             CubeCount::Static((n as u32).div_ceil(256), 1, 1),
             CubeDim::new_1d(256),
-            ArrayArg::from_raw_parts(buf.clone(), n),
+            BufferArg::from_raw_parts(buf.clone(), n),
         );
     };
     // Warm-up: pipeline compilation lands here, and is reported on its own.

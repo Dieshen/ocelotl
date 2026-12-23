@@ -677,24 +677,25 @@ is closer to the original than both llama.cpp Q8_0 runs on mean and top-1. On
 that evidence the project owner accepted Q8_0 on CUDA too, with both misses. No
 limit was changed.
 
-**The GPU path today** (2026-12-23, commit 22fcbc4). RMS norm and attention moved
-to the kernels the embedders use. They add in another order, which changes the
-last bits on both runtimes:
+**The GPU path today** (2026-12-23, commit 9af42e9). Two changes moved the last
+bits since the tables above. RMS norm and attention use the embedders' kernels,
+which add in another order (22fcbc4). CubeCL 0.11.4 replaced 0.10 (9af42e9),
+which changed Vulkan only; CUDA is bit-identical to 22fcbc4.
 
 | metric vs llama.cpp CPU | Q4_K_M Vulkan | Q4_K_M CUDA | limit | Q8_0 Vulkan | Q8_0 CUDA | limit |
 |---|---|---|---|---|---|---|
-| mean KL divergence | 0.011276 | 0.011256 | 0.021078 | **0.003595, fail** | **0.003598, fail** | 0.003583 |
-| p99 KL divergence | 0.112831 | 0.112802 | 0.199631 | **0.036411, fail** | **0.036808, fail** | 0.031942 |
-| max KL divergence | 1.808 | 1.813 | 4.097 | 1.605 | 1.587 | 2.087 |
-| top-1 disagreements | 372 | 371 | 564.6 | 196 | 197 | 229.4 |
-| confident, p50 / p90 / p99 | 128 / 20 / 5 | 128 / 21 / 5 | 290.1 / 66.4 / 10.9 | 106 / 22 / 2 | 108 / 22 / 2 | 120.0 / 28.9 / 4.8 |
+| mean KL divergence | 0.011247 | 0.011256 | 0.021078 | **0.003592, fail** | **0.003598, fail** | 0.003583 |
+| p99 KL divergence | 0.112349 | 0.112802 | 0.199631 | **0.036156, fail** | **0.036808, fail** | 0.031942 |
+| max KL divergence | 1.808 | 1.813 | 4.097 | 1.592 | 1.587 | 2.087 |
+| top-1 disagreements | 369 | 371 | 564.6 | 194 | 197 | 229.4 |
+| confident, p50 / p90 / p99 | 126 / 20 / 5 | 128 / 21 / 5 | 290.1 / 66.4 / 10.9 | 105 / 22 / 2 | 108 / 22 / 2 | 120.0 / 28.9 / 4.8 |
 
 | Q8_0 against the original | mean KLD | p99 KLD | max KLD | top-1 disagreements |
 |---|---|---|---|---|
-| Vulkan | 0.002736 | 0.026939 | 0.891 | 185 |
+| Vulkan | 0.002720 | 0.026703 | 0.888 | 186 |
 | CUDA | 0.002691 | 0.026413 | 0.908 | 188 |
 
-Against the runs before the change, the paired intervals include zero on mean
+Against the runs before each change, the paired intervals include zero on mean
 and p99. Both runtimes stay closer to the original than llama.cpp's Q8_0 runs on
 mean and top-1. The project owner's rule for a small Q8_0 miss is that ocelotl
 must be as close to the original as llama.cpp is, or closer. The mean miss on
