@@ -40,7 +40,7 @@ pub(super) fn run_packed_rows(
     let (format, unit) = match weight.format {
         PackedFormat::Q4K => (Q4K, 8),
         PackedFormat::Q6K => (Q6K, 16),
-        PackedFormat::Q8_0 => (Q8_0, 32),
+        PackedFormat::Q8_0 => (Q8_0, 8),
     };
     let client = &weight.client;
     let output = client.empty(size_of::<f32>() * out.len_f32);
@@ -84,7 +84,8 @@ fn byte_of(word: u32, index: u32) -> u32 {
 }
 
 /// One cube per output. A unit is the values one step reads together: 8 for
-/// Q4_K, 16 for Q6_K, 32 for Q8_0.
+/// Q4_K and Q8_0, 16 for Q6_K. Threads side by side must read words side by
+/// side: with a whole Q8_0 block to a thread, a big product took 135 us, not 50.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn packed_rows_kernel(
@@ -169,18 +170,28 @@ fn packed_rows_kernel(
                 }
             }
         } else {
-            // 34 bytes: a half and 32 signed bytes.
-            let base = (output * (k / 32) + unit) * 34;
+            // 34 bytes: a half and 32 signed bytes, so every other block starts
+            // in the middle of a word.
+            let base = (output * (k / 32) + unit / 4) * 34;
             let scale = half_from_bits(word_at(data, base) & 0xffff);
+            let first = (base + 2) / 4 + unit % 4 * 2;
+            let aligned = base % 4 == 2;
+            let mut low = data[first];
             #[unroll]
-            for w in 0..8usize {
-                let word = word_at(data, base + 2 + w * 4);
+            for w in 0..2usize {
+                let high = data[first + w + 1];
+                let word = if aligned {
+                    low
+                } else {
+                    (low >> 16) | (high << 16)
+                };
+                low = high;
                 #[unroll]
                 for i in 0..4usize {
                     let value = scale * signed_byte(byte_of(word, i as u32));
                     #[unroll]
                     for r in 0..rows {
-                        sums[r] += value * x[r * k + unit * 32 + w * 4 + i];
+                        sums[r] += value * x[r * k + unit * 8 + w * 4 + i];
                     }
                 }
             }
