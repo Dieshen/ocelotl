@@ -22,8 +22,8 @@ versions may make breaking changes.
 - `ocelotl_kernels::encoder`: whole-sequence CPU stages, with device counterparts
   `rmsnorm_rows_d`, `linear_rows_d` and `attention_full_d`.
 - `cubecl-cuda` feature: the GPU kernels and the Gemma4 GPU model on CUDA. It
-  needs the CUDA toolkit. Checked with Gemma4 and the kernel tests; Parakeet and
-  the embedders have not been checked on it.
+  needs the CUDA toolkit. Checked with Gemma4, Parakeet and the kernel tests; the
+  embedders have not been checked on it.
 
 ### Performance
 
@@ -37,6 +37,9 @@ versions may make breaking changes.
 
 ### Changed
 
+- CubeCL 0.10 to 0.11.4. The `cubecl-hip` feature gives right results again on
+  ROCm 7.2.4. The GPU features need Rust 1.87. CUDA and HIP builds unpack a
+  prebuilt LLVM: run `ci/pin-llvm.ps1` first. See `docs/benchmarks/cubecl-0.11.md`.
 - `FullAttentionShape` gains `window`, a sliding window for causal attention on
   the CPU and the GPU. Gemma4's GPU path uses it.
 - An embedding that is not finite is an error. It was returned before.

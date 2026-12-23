@@ -1,6 +1,29 @@
-# CubeCL 0.11.4: what the bump does
+# CubeCL 0.11.4: what moving from 0.10 did
 
-*2026-12-22. A trial in a container on Cortex (RX 6600M, ROCm 7.2.4). Not adopted.*
+*2026-12-22 and 23. Vulkan and ROCm on an RX 6600M (ROCm 7.2.4), CUDA and Vulkan on an RTX 4080 SUPER
+(driver 617.14, Windows 11).*
+
+One set of kernels now runs on Vulkan, CUDA and ROCm. On 0.10, ROCm 7.2.4 did not run at all, and with that patched it gave wrong values in most parallel runs.
+
+## NVIDIA
+
+Gemma4 E4B Q4_K_M, a 1,024-token prompt, tokens/s averaged over 60 s, versions alternated:
+
+| | 0.10 | 0.11.4 | 0.11.4 with `cuda-cpp` (used) |
+|---|---:|---:|---:|
+| CUDA | 3,912 to 3,994 | 2,975 to 3,012 | 4,069 to 4,072 |
+| Vulkan | 1,895, 1,896 | 1,934, 1,940 | the same |
+
+**CUDA keeps CubeCL's older C++ code generator.** 0.11 builds CUDA kernels through LLVM by default, and that
+runs our tensor-core product at about half the speed: 1.10 ms against 0.69 on 0.10 for 1,024 rows of 2560 to
+10240, and 0.62 with `cuda-cpp`. Norm and attention are the same either way. ROCm keeps the default, where C++
+is up to 40% slower in f32 and level in f16. Try `cuda-cpp` off again after a CubeCL update.
+
+On CUDA the logits of both Gemma4 uploads are bit-identical to 0.10 at all 8,176 gate positions. On Vulkan
+the last bits change and the gate gives the same verdicts. 25 of 25 parallel runs of the 248 library tests
+pass on CUDA, and Parakeet's GPU tests pass on CUDA and Vulkan.
+
+## AMD
 
 - `cubecl-hip` works again on ROCm 7.2.4 with no patch. 25 of 25 parallel runs of the
   41 device tests pass. A patched 0.10 failed 10 of 12.
@@ -20,16 +43,24 @@
 
 - Every kernel changes: `&Array<T>` to `&[T]`, `ArrayArg` to `BufferArg`,
   `SharedMemory` to `Shared`, vector indexing to `extract`. Almost all mechanical.
-- This port opens devices through `cubecl::__private::Runtime`. A real one should use
-  `cubecl::Device`.
 - The HIP and CUDA builds download prebuilt LLVM, 43 to 57 MB and 320 MB unpacked,
-  checked against a checksum from the same server. The Vulkan build does not. See
-  the audit below.
+  checked against the hashes in `ci/llvm`. The Vulkan build does not. See the audit
+  below.
 - 299 new or changed packages in the lock file; wgpu goes from 29 to 30.
 - Two problems in the release: `llvm-sys` must stay at 231.0.4 for HIP, and Vulkan
-  needs the `cubecl/std` feature.
+  needs the `cubecl/std` feature. The features here do both.
+- The GPU features need Rust 1.87. The default build still needs only 1.85.
+- RustSec: `chrono` is new and unmaintained. `stable-vec` (unsound) and a yanked `enumset` are gone.
 
-Not checked: Gemma 4 and Parakeet as whole models, Windows, CUDA, tensor cores.
+## Building for CUDA or HIP
+
+Run `pwsh ci/pin-llvm.ps1` once, or build through `tools/verify.ps1`. It puts the reviewed hash where the LLVM
+build script looks, and `.cargo/config.toml` stops that script from fetching another. Without the hash the build
+fails, and it accepts no other archive. Checked by leaving the hash out, by flipping a bit in the archive (it
+is downloaded again) and by offering a hash the server's file does not have.
+
+**A project that depends on ocelotl does not inherit this.** It should copy the hash file and the
+`TRACEL_LLVM_BUNDLER_SKIP_CHECKSUM_DOWNLOAD=1` setting, or it trusts the server.
 
 ## Audit of what the build runs, 2026-12-23
 
@@ -61,9 +92,9 @@ file that Git fills in when it exports.
 | `linux-x64.tar.xz` | `c394bb1b10ac785f16d3d92d688a9343ba869f720e9cf9ca3f1abf2f401f165f` |
 | `windows-x64.tar.xz` | `6639be1a76a8e48ce1bd5b698a13882a169b914c585eaa3b11fdffe62832d915` |
 
-The build does not check these values: it trusts whatever checksum the server gives
-it, and the release has no signed build record. Compare them before building, and
-again after any version change, because the audit covers this version only.
+Left alone, the build trusts whatever checksum the server gives it, and the release has
+no signed build record. That is why the hashes are pinned here. The audit covers this
+version only: review the archive again before pinning another.
 
 **Packages.** 299 are new or changed, and 117 are compiled on Linux.
 - One build script uses the network, the LLVM downloader. It does what it says.
@@ -71,4 +102,4 @@ again after any version change, because the audit covers this version only.
 - The published source of all 21 CubeCL crates and 11 small packages from it and
   its dependencies matches the public repositories, README copies aside. The other packages were scanned
   and not compared.
-- No known advisories. All were at least 7 days old when pinned.
+- No known vulnerabilities. All were at least 7 days old when pinned.
