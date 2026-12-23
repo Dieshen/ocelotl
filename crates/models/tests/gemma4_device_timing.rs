@@ -4,7 +4,7 @@
 //! `OCELOTL_GEMMA4_GGUF_PATH=... cargo test --release -p ocelotl-models
 //! --features cubecl-vulkan --test gemma4_device_timing -- --ignored --nocapture`
 
-#![cfg(feature = "cubecl-wgpu")]
+#![cfg(feature = "_gpu")]
 
 use std::time::Instant;
 

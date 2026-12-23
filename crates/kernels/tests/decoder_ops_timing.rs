@@ -5,7 +5,7 @@
 //! CubeCL's own profiler syncs around every kernel; this queues many and syncs
 //! once, as a model pass does.
 
-#![cfg(feature = "cubecl-wgpu")]
+#![cfg(feature = "_gpu")]
 
 use std::time::Instant;
 

@@ -6,7 +6,7 @@
 //! `cargo test --release -p ocelotl-kernels --features cubecl-vulkan
 //! --test linear_placed_gpu -- --ignored --nocapture`
 
-#![cfg(feature = "cubecl-wgpu")]
+#![cfg(feature = "_gpu")]
 
 use half::f16;
 use ocelotl_kernels::cubecl_backend::{CMMA_F16_KIND, GPU_F32_KIND};

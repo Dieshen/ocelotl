@@ -17,7 +17,7 @@
 //! `OCELOTL_GEMMA4_GGUF_PATH=... cargo test --release -p ocelotl-models
 //! --features cubecl-vulkan --test gemma4_device_layers -- --ignored --nocapture`
 
-#![cfg(feature = "cubecl-wgpu")]
+#![cfg(feature = "_gpu")]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
