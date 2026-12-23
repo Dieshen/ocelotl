@@ -133,6 +133,23 @@ try {
                 'warnings'
             )
 
+        # With every feature on, CUDA is the runtime and code only the other
+        # runtimes use is compiled out. Vulkan is the default GPU: lint it too.
+        Invoke-CheckedCommand `
+            -Label 'Clippy (all targets, Vulkan)' `
+            -Executable 'cargo' `
+            -Arguments @(
+                'clippy',
+                '--workspace',
+                '--all-targets',
+                '--features',
+                'ocelotl/cubecl-vulkan',
+                '--locked',
+                '--',
+                '-D',
+                'warnings'
+            )
+
         # Regression locks (docs/validation/parity.md, Gemma4 Logit Contract):
         # chunk-1 logits of each pinned Gemma4 upload must match its pinned
         # fingerprint. Each needs its model file (5 or 8 GB); without it that
