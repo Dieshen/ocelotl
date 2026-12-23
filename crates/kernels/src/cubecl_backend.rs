@@ -39,7 +39,7 @@ mod transducer_gpu;
 #[cfg(feature = "_gpu")]
 pub use decoder_ops::CausalAttentionShape;
 #[cfg(feature = "_gpu")]
-pub use encoder_ops::TextSpans;
+pub use encoder_ops::{Precision, RowsWeight, TextSpans};
 #[cfg(feature = "_gpu")]
 pub use packed_linear::PackedFormat;
 

@@ -51,6 +51,14 @@ impl PackedLinear {
         })
     }
 
+    pub fn in_features(&self) -> usize {
+        self.in_features
+    }
+
+    pub fn out_features(&self) -> usize {
+        self.out_features
+    }
+
     /// The weights as they were given, for a device upload.
     pub fn to_out_by_in(&self) -> Vec<f32> {
         let size = PANEL * self.in_features;

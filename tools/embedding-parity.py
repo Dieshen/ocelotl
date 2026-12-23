@@ -5,7 +5,7 @@ llama.cpp tokenizes, so this isolates the model from the tokenizer. Texts cover
 short and long input, several scripts, and a query with the model's prefix.
 
     tools/embedding-parity.py --gguf M.gguf --model harrier-270m --llama DIR/bin
-    ... --gpu cubecl-vulkan        also run ocelotl's device path
+    ... --gpu cubecl-vulkan        also run ocelotl's device path, in f32 and f16
 
 Exit 1 when any cosine is below the bar, or the two rank the corpus differently.
 """
@@ -90,13 +90,15 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         tokens = pathlib.Path(tmp) / "tokens"
         tokens.write_text("".join(" ".join(map(str, r)) + "\n" for r in ids))
-        for gpu in [False, True] if a.gpu else [False]:
+        for gpu in [False, "F32", "F16"] if a.gpu else [False]:
             out = pathlib.Path(tmp) / "out"
             out.unlink(missing_ok=True)
             env = dict(os.environ, OCELOTL_BENCH_TOKENS=str(tokens), OCELOTL_EMBED_OUT=str(out), **{env_gguf: gguf})
             cmd = ["cargo", "test", "--release", "-q", "-p", "ocelotl-models"]
             if gpu:
                 env["OCELOTL_EMBED_GPU"] = "1"
+                if gpu == "F16":
+                    env["OCELOTL_EMBED_F16"] = "1"
                 cmd += ["--features", a.gpu]
             cmd += ["--lib", f"{module}::tests::dump_embeddings_for_parity", "--", "--ignored", "--exact"]
             r = subprocess.run(cmd, env=env, capture_output=True, text=True)
@@ -109,7 +111,7 @@ def main():
             same = order(got) == order(ref)
             ok = min(cos) >= a.bar and same
             failed |= not ok
-            print(f"{a.model} {'GPU' if gpu else 'CPU'}: {'PASS' if ok else 'FAIL'}  worst cosine {min(cos):.7f} "
+            print(f"{a.model} {f'GPU {gpu}' if gpu else 'CPU'}: {'PASS' if ok else 'FAIL'}  worst cosine {min(cos):.7f} "
                   f"({len(ids[worst])} tokens)  same ranking: {same}  texts {len(cos)}, "
                   f"{min(map(len, ids))}-{max(map(len, ids))} tokens", flush=True)
     sys.exit(failed)
