@@ -114,11 +114,33 @@ This needs VNNI: AVX-512 VNNI, tested here, or AVX-VNNI, **not yet tested**. Inp
 then rounded to 8 bits too, as llama.cpp does. Without VNNI the weights are widened to
 f32 as they are read, which saves the memory but should run at about the F32 speed.
 
-**On the GPU it saves memory and not time**: within 8% of F16 either way, except one
-128-token text on 0.6b, 45.6 ms against 58.0. llama.cpp's Q8_0 is 1.1 to 2.1 times faster
-than ours there. It multiplies bytes with an integer dot instruction. CubeCL 0.10
-returns that instruction's sum in 8 bits, where it overflows; 0.11.4 has `dp4a`, which
-does not.
+GPU, milliseconds per text, RX 6600M, 2026-12-23. "Before" widened each weight to a
+float, which ran at about the F16 speed. "Bytes" rounds the inputs to 8 bits as well and
+multiplies with the card's integer dot instruction, as llama.cpp does:
+
+| Model | Texts | Vulkan before | Vulkan bytes | llama.cpp Vulkan | ROCm before | ROCm bytes |
+|---|---|---:|---:|---:|---:|---:|
+| Harrier 270m | one, 16 tokens | 5.84 | 3.61 | 6.00 | 5.30 | 4.66 |
+| Harrier 270m | one, 128 | 15.0 | 9.16 | 8.33 | 11.8 | 9.80 |
+| Harrier 270m | one, 1024 | 75.6 | 47.0 | 38.4 | 69.4 | 54.9 |
+| Harrier 270m | 256 of 16 | 0.94 | 0.53 | 0.48 | 0.84 | 0.65 |
+| Harrier 270m | 64 of 128 | 7.43 | 4.16 | 3.61 | 6.67 | 5.12 |
+| Harrier 270m | 128 real paragraphs | 4.87 | 2.73 | 2.61 | 4.39 | 3.34 |
+| Harrier 0.6b | one, 16 | 14.7 | 10.1 | 14.0 | 14.9 | 11.7 |
+| Harrier 0.6b | one, 128 | 45.1 | 24.1 | 24.6 | 38.2 | 29.4 |
+| Harrier 0.6b | 128 of 16 | 3.66 | 1.86 | 1.94 | 3.35 | 2.49 |
+| Harrier 0.6b | 24 real paragraphs | 20.7 | 10.1 | 12.0 | 19.1 | 13.9 |
+
+ROCm gains less because CubeCL 0.11.4 writes `dp4a` out as shifts and multiplies for
+LLVM. LLVM finds the hardware instruction again, but leaves about 1,300 instructions of
+packing around 512 of them. Unrolled, that also took up to 10 s longer to compile at the
+first embed, so on ROCm one loop stays rolled. Plain WebGPU (`cubecl-wgpu` without
+`cubecl-vulkan`) has no such instruction in CubeCL and ran at half the speed with bytes,
+so it still widens the weights.
+
+CUDA gains as well. EmbeddingGemma 300M, RTX 4080 SUPER, median of three runs: one text
+of 128 tokens 10.5 to 6.2 ms, one of 1,024 33.3 to 24.8, 64 of 128 2.75 to 1.97. The
+kernel tests pass there; the embeddings themselves were not compared with llama.cpp.
 
 **Accuracy** on 400 real paragraphs, against ocelotl's F32 of the same model:
 
@@ -130,11 +152,22 @@ does not.
 | 0.6b, llama.cpp CPU | 0.99980 | 389 | 0.972 |
 | pplx, ocelotl CPU | 0.99904 | 386 | 0.974 |
 | pplx, llama.cpp CPU | 0.99904 | 388 | 0.975 |
-| pplx, ocelotl GPU | 0.99927 | 391 | 0.983 |
+
+On the GPU, same measure, a newer set of 400 paragraphs, all against F32 on the GPU:
+
+| | Before: mean | top-10 | Vulkan bytes: mean | top-10 | ROCm bytes: mean | top-10 |
+|---|---:|---:|---:|---:|---:|---:|
+| 270m | 0.99987 | 0.986 | 0.99972 | 0.977 | 0.99972 | 0.976 |
+| 0.6b | 0.99992 | 0.986 | 0.99981 | 0.976 | 0.99981 | 0.978 |
+| EmbeddingGemma | 0.99992 | 0.980 | 0.99984 | 0.966 | 0.99982 | 0.967 |
+| pplx | 0.99926 | 0.983 | 0.99903 | 0.976 | 0.99901 | 0.974 |
+
+So rounding the inputs costs about one top-10 match in a hundred and puts the GPU level
+with the CPU. Where that matters more than speed, use F16.
 
 For Harrier the two programs agree with each other to a mean cosine of 0.9999. pplx is
 more sensitive to rounding its inputs: the two differ by up to 0.0022 on single texts, and
-neither is closer to F32. The GPU keeps inputs in floating point and is closer than both.
+neither is closer to F32.
 EmbeddingGemma was only checked against llama.cpp, on 14 texts: 0.9997 at worst. Do not mix vectors from
 F32 and Q8_0 files in one index without testing it.
 
