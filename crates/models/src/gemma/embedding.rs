@@ -36,16 +36,10 @@
 //! bidirectional attention for longer inputs is a follow-up (see `is_global_layer`).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use ocelotl_core::{OcelotlError, Result, RuntimeError, TokenId};
-use ocelotl_kernels::KernelBackend;
-use ocelotl_kernels::attention::{
-    scaled_dot_product_attention_bidirectional_with_scale, scaled_dot_product_attention_with_scale,
-};
-use ocelotl_kernels::mlp::gelu_tanh_inplace;
-use ocelotl_kernels::rmsnorm::rmsnorm;
-use ocelotl_kernels::rope::rope_apply_inplace;
+use ocelotl_kernels::CpuKernelBackend;
+use ocelotl_kernels::encoder::{FullAttentionShape, RopeTables};
 use ocelotl_loader::{
     GgufManifest, GgufMetadataValue, LoadedTensor, inspect_gguf, load_gguf_tensors_f32,
 };
@@ -87,14 +81,6 @@ impl EmbeddingGemmaConfig {
     /// {5,11,17,23}) and the rest are windowed. Without one, all are global.
     fn is_global_layer(&self, il: usize) -> bool {
         self.sliding_window.is_none() || il % 6 == 5
-    }
-
-    fn rope_base(&self, il: usize) -> f32 {
-        if self.is_global_layer(il) {
-            self.rope_freq_base
-        } else {
-            self.rope_freq_base_swa
-        }
     }
 
     /// The window is not applied, so a causal model that has one is exact only
@@ -190,7 +176,7 @@ pub struct EmbeddingGemmaModel {
     token_embd: Vec<f32>,
     output_norm: Vec<f32>,
     layers: Vec<Layer>,
-    kernels: Arc<dyn KernelBackend>,
+    kernels: CpuKernelBackend,
 }
 
 fn take(map: &mut BTreeMap<String, LoadedTensor>, name: &str) -> Result<Vec<f32>> {
@@ -297,6 +283,11 @@ impl EmbeddingGemmaModel {
     /// `tokens` must already include BOS/EOS and any task prefix. With last-token
     /// pooling the EOS is not a detail: it is the token the vector is read from.
     pub fn embed(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+        self.kernels.install(|| self.forward(tokens))
+    }
+
+    fn forward(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+        let kern = &self.kernels;
         let cfg = &self.config;
         let seq = tokens.len();
         cfg.check_sequence(tokens)?;
@@ -308,7 +299,14 @@ impl EmbeddingGemmaModel {
         let kv_dim = nkv * hd;
         let f = cfg.feed_forward_length;
         let eps = cfg.rms_norm_eps;
-        let attn_scale = 1.0_f32 / (hd as f32).sqrt();
+        let shape = FullAttentionShape {
+            rows: seq,
+            q_heads: nq,
+            kv_heads: nkv,
+            head_dim: hd,
+            causal: cfg.causal,
+            scale: 1.0 / (hd as f32).sqrt(),
+        };
 
         // Token embedding + Gemma sqrt(n_embd) scaling.
         let mut hidden = vec![0.0_f32; seq * h];
@@ -323,6 +321,13 @@ impl EmbeddingGemmaModel {
         for x in &mut hidden {
             *x *= embed_scale;
         }
+
+        // One table per RoPE base; a model without windowed layers needs only one.
+        let global = RopeTables::new(hd, seq, cfg.rope_freq_base)?;
+        let windowed = match cfg.sliding_window {
+            Some(_) => Some(RopeTables::new(hd, seq, cfg.rope_freq_base_swa)?),
+            None => None,
+        };
 
         // Reused scratch buffers.
         let mut norm = vec![0.0_f32; seq * h];
@@ -340,53 +345,38 @@ impl EmbeddingGemmaModel {
         let mut mlp_out = vec![0.0_f32; seq * h];
 
         for (il, layer) in self.layers.iter().enumerate() {
-            let theta = cfg.rope_base(il);
+            let rope = match &windowed {
+                Some(windowed) if !cfg.is_global_layer(il) => windowed,
+                _ => &global,
+            };
 
             // --- attention sublayer ---
             // Projections use `linear_out_by_in` on the raw GGUF [out][in]
             // weights so the AVX2 microkernel (contiguous dot products) applies.
-            rmsnorm(&hidden, seq, h, &layer.attn_norm, eps, &mut norm)?;
-            let kern = self.kernels.as_ref();
+            kern.rmsnorm_rows(&hidden, h, &layer.attn_norm, eps, &mut norm)?;
             kern.linear_out_by_in(&norm, seq, h, &layer.attn_q, q_dim, None, &mut q)?;
             kern.linear_out_by_in(&norm, seq, h, &layer.attn_k, kv_dim, None, &mut k)?;
             kern.linear_out_by_in(&norm, seq, h, &layer.attn_v, kv_dim, None, &mut v)?;
             // QK-norm: per-head RMSNorm over head_dim, weight shared across heads.
-            rmsnorm(&q, seq * nq, hd, &layer.attn_q_norm, eps, &mut qn)?;
-            rmsnorm(&k, seq * nkv, hd, &layer.attn_k_norm, eps, &mut kn)?;
+            kern.rmsnorm_rows(&q, hd, &layer.attn_q_norm, eps, &mut qn)?;
+            kern.rmsnorm_rows(&k, hd, &layer.attn_k_norm, eps, &mut kn)?;
             // RoPE (NEOX) per (position, head).
-            for pos in 0..seq {
-                for head in 0..nq {
-                    let base = pos * q_dim + head * hd;
-                    rope_apply_inplace(&mut qn[base..base + hd], hd, pos, theta)?;
-                }
-                for head in 0..nkv {
-                    let base = pos * kv_dim + head * hd;
-                    rope_apply_inplace(&mut kn[base..base + hd], hd, pos, theta)?;
-                }
-            }
-            // Q pre-scaled via explicit scale.
-            let attend = if cfg.causal {
-                scaled_dot_product_attention_with_scale
-            } else {
-                scaled_dot_product_attention_bidirectional_with_scale
-            };
-            attend(&qn, &kn, &v, seq, nq, nkv, hd, attn_scale, &mut attn)?;
+            kern.rope_rows(&mut qn, nq, rope)?;
+            kern.rope_rows(&mut kn, nkv, rope)?;
+            kern.attention_full(&qn, &kn, &v, shape, &mut attn)?;
             kern.linear_out_by_in(&attn, seq, q_dim, &layer.attn_output, h, None, &mut o)?;
-            rmsnorm(&o, seq, h, &layer.post_attention_norm, eps, &mut post)?;
+            kern.rmsnorm_rows(&o, h, &layer.post_attention_norm, eps, &mut post)?;
             for i in 0..seq * h {
                 hidden[i] += post[i];
             }
 
             // --- FFN sublayer (gated-tanh-GELU, [out][in] projections) ---
-            rmsnorm(&hidden, seq, h, &layer.ffn_norm, eps, &mut ffn_in)?;
+            kern.rmsnorm_rows(&hidden, h, &layer.ffn_norm, eps, &mut ffn_in)?;
             kern.linear_out_by_in(&ffn_in, seq, h, &layer.ffn_gate, f, None, &mut gate_buf)?;
             kern.linear_out_by_in(&ffn_in, seq, h, &layer.ffn_up, f, None, &mut up_buf)?;
-            gelu_tanh_inplace(&mut gate_buf);
-            for (g, u) in gate_buf.iter_mut().zip(up_buf.iter()) {
-                *g *= *u;
-            }
+            kern.gelu_gate(&mut gate_buf, &up_buf)?;
             kern.linear_out_by_in(&gate_buf, seq, f, &layer.ffn_down, h, None, &mut mlp_out)?;
-            rmsnorm(&mlp_out, seq, h, &layer.post_ffw_norm, eps, &mut post)?;
+            kern.rmsnorm_rows(&mlp_out, h, &layer.post_ffw_norm, eps, &mut post)?;
             for i in 0..seq * h {
                 hidden[i] += post[i];
             }
@@ -394,8 +384,8 @@ impl EmbeddingGemmaModel {
 
         // Final norm over the rows the pooling reads → pool → L2.
         let from = cfg.pooling.first_row(seq);
-        let (rows, out) = (seq - from, &mut norm[from * h..]);
-        rmsnorm(&hidden[from * h..], rows, h, &self.output_norm, eps, out)?;
+        let out = &mut norm[from * h..];
+        kern.rmsnorm_rows(&hidden[from * h..], h, &self.output_norm, eps, out)?;
         cfg.pooling.finish(out, h)
     }
 }
@@ -751,10 +741,10 @@ mod tests {
         };
         // Harrier-270m: the 1e4 is in the file and belongs to no layer.
         let harrier = config(None);
-        assert!((0..18).all(|il| harrier.rope_base(il) == 1e6));
+        assert!((0..18).all(|il| harrier.is_global_layer(il)));
         // EmbeddingGemma: every 6th layer is global.
         let gemma = config(Some(512));
-        let global: Vec<usize> = (0..18).filter(|il| gemma.rope_base(*il) == 1e6).collect();
+        let global: Vec<usize> = (0..18).filter(|il| gemma.is_global_layer(*il)).collect();
         assert_eq!(global, [5, 11, 17]);
     }
 

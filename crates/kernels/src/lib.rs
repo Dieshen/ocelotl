@@ -46,6 +46,7 @@ pub mod conv_cl;
 #[cfg(target_arch = "x86_64")]
 mod cpu_avx2;
 mod cpu_backend;
+pub mod encoder;
 pub mod pooling;
 pub mod transducer;
 pub use cpu_backend::CpuKernelBackend;

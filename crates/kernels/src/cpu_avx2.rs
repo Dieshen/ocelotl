@@ -126,6 +126,35 @@ pub(crate) unsafe fn attention_value_weighted_sum_avx2(
     }
 }
 
+/// Dot products of two input rows with four weight rows over their first `len`
+/// values: `[x0·w0, x0·w1, .., x1·w3]`.
+///
+/// # Safety
+///
+/// - The host CPU must support AVX2 and FMA.
+/// - `len` is a multiple of 8 and every pointer is readable for `len` values.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn dot_2x4_avx2(x0: *const f32, x1: *const f32, w: [*const f32; 4], len: usize) -> [f32; 8] {
+    let mut acc = [_mm256_setzero_ps(); 8];
+    let mut k = 0;
+    while k < len {
+        let (a, b) = (_mm256_loadu_ps(x0.add(k)), _mm256_loadu_ps(x1.add(k)));
+        for (i, w) in w.iter().enumerate() {
+            let w = _mm256_loadu_ps(w.add(k));
+            acc[i] = _mm256_fmadd_ps(a, w, acc[i]);
+            acc[i + 4] = _mm256_fmadd_ps(b, w, acc[i + 4]);
+        }
+        k += 8;
+    }
+    let mut sums = [0.0; 8];
+    for (s, a) in sums.iter_mut().zip(acc) {
+        *s = hsum_ps_avx(a);
+    }
+    sums
+}
+
 /// AVX2 + FMA tiled compute body matching `linear_out_by_in_compute`.
 ///
 /// # Safety
@@ -168,76 +197,31 @@ pub(crate) unsafe fn linear_out_by_in_compute_avx2(
             let w2_base = w_ptr.add((out_dim + 2) * in_features);
             let w3_base = w_ptr.add((out_dim + 3) * in_features);
 
-            let mut acc00 = _mm256_setzero_ps();
-            let mut acc01 = _mm256_setzero_ps();
-            let mut acc02 = _mm256_setzero_ps();
-            let mut acc03 = _mm256_setzero_ps();
-            let mut acc10 = _mm256_setzero_ps();
-            let mut acc11 = _mm256_setzero_ps();
-            let mut acc12 = _mm256_setzero_ps();
-            let mut acc13 = _mm256_setzero_ps();
-            let mut acc20 = _mm256_setzero_ps();
-            let mut acc21 = _mm256_setzero_ps();
-            let mut acc22 = _mm256_setzero_ps();
-            let mut acc23 = _mm256_setzero_ps();
-            let mut acc30 = _mm256_setzero_ps();
-            let mut acc31 = _mm256_setzero_ps();
-            let mut acc32 = _mm256_setzero_ps();
-            let mut acc33 = _mm256_setzero_ps();
-
-            // SIMD K-loop: 8 lanes per FMA, 16 FMAs per K-tile of 8.
-            let mut k = 0;
-            while k < k_simd {
-                let x0 = _mm256_loadu_ps(x0_base.add(k));
-                let x1 = _mm256_loadu_ps(x1_base.add(k));
-                let x2 = _mm256_loadu_ps(x2_base.add(k));
-                let x3 = _mm256_loadu_ps(x3_base.add(k));
-
-                let w0 = _mm256_loadu_ps(w0_base.add(k));
-                let w1 = _mm256_loadu_ps(w1_base.add(k));
-                let w2 = _mm256_loadu_ps(w2_base.add(k));
-                let w3 = _mm256_loadu_ps(w3_base.add(k));
-
-                acc00 = _mm256_fmadd_ps(x0, w0, acc00);
-                acc01 = _mm256_fmadd_ps(x0, w1, acc01);
-                acc02 = _mm256_fmadd_ps(x0, w2, acc02);
-                acc03 = _mm256_fmadd_ps(x0, w3, acc03);
-
-                acc10 = _mm256_fmadd_ps(x1, w0, acc10);
-                acc11 = _mm256_fmadd_ps(x1, w1, acc11);
-                acc12 = _mm256_fmadd_ps(x1, w2, acc12);
-                acc13 = _mm256_fmadd_ps(x1, w3, acc13);
-
-                acc20 = _mm256_fmadd_ps(x2, w0, acc20);
-                acc21 = _mm256_fmadd_ps(x2, w1, acc21);
-                acc22 = _mm256_fmadd_ps(x2, w2, acc22);
-                acc23 = _mm256_fmadd_ps(x2, w3, acc23);
-
-                acc30 = _mm256_fmadd_ps(x3, w0, acc30);
-                acc31 = _mm256_fmadd_ps(x3, w1, acc31);
-                acc32 = _mm256_fmadd_ps(x3, w2, acc32);
-                acc33 = _mm256_fmadd_ps(x3, w3, acc33);
-
-                k += 8;
-            }
-
-            // Horizontal-reduce each accumulator to scalar f32.
-            let mut s00 = hsum_ps_avx(acc00);
-            let mut s01 = hsum_ps_avx(acc01);
-            let mut s02 = hsum_ps_avx(acc02);
-            let mut s03 = hsum_ps_avx(acc03);
-            let mut s10 = hsum_ps_avx(acc10);
-            let mut s11 = hsum_ps_avx(acc11);
-            let mut s12 = hsum_ps_avx(acc12);
-            let mut s13 = hsum_ps_avx(acc13);
-            let mut s20 = hsum_ps_avx(acc20);
-            let mut s21 = hsum_ps_avx(acc21);
-            let mut s22 = hsum_ps_avx(acc22);
-            let mut s23 = hsum_ps_avx(acc23);
-            let mut s30 = hsum_ps_avx(acc30);
-            let mut s31 = hsum_ps_avx(acc31);
-            let mut s32 = hsum_ps_avx(acc32);
-            let mut s33 = hsum_ps_avx(acc33);
+            // Two rows at a time: eight accumulators, two inputs and the
+            // weights fit in AVX2's 16 registers. All four rows at once needs
+            // 24 and spills on every step. Each output is still one 8-lane sum
+            // over `k`, so the values do not depend on the tile.
+            let w = [w0_base, w1_base, w2_base, w3_base];
+            let [
+                mut s00,
+                mut s01,
+                mut s02,
+                mut s03,
+                mut s10,
+                mut s11,
+                mut s12,
+                mut s13,
+            ] = dot_2x4_avx2(x0_base, x1_base, w, k_simd);
+            let [
+                mut s20,
+                mut s21,
+                mut s22,
+                mut s23,
+                mut s30,
+                mut s31,
+                mut s32,
+                mut s33,
+            ] = dot_2x4_avx2(x2_base, x3_base, w, k_simd);
 
             // K-tail (scalar). Keeps the AVX2 path correct when in_features
             // is not a multiple of 8.

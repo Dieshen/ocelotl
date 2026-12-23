@@ -144,7 +144,13 @@ pub fn rope_apply_inplace_with_factors(
     )
 }
 
-fn apply_rope_tables(x: &mut [f32], head_dim: usize, half: usize, cos: &[f32], sin: &[f32]) {
+pub(crate) fn apply_rope_tables(
+    x: &mut [f32],
+    head_dim: usize,
+    half: usize,
+    cos: &[f32],
+    sin: &[f32],
+) {
     for head_offset in (0..x.len()).step_by(head_dim) {
         for i in 0..half {
             let lo = head_offset + i;
