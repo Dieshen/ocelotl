@@ -39,12 +39,22 @@ All 2,381 objects are byte-identical once the compiler's patch version stamp is
 aside (Ubuntu's GCC 11.4.0 package `.3` against `.5`), and so are all the headers.
 Flipping one bit in one object was caught.
 
+**The source is the signed release.** LLVM's `llvm-project-23.1.0.src.tar.xz` and its
+Windows x64 archive carry good signatures from the release manager's key,
+`FFB33689 80F3E6BB 5737145A 316C56D0 64CACBA5`, as published on releases.llvm.org.
+180,572 of the 180,573 source files match the commit rebuilt here. The other is a
+file that Git fills in when it exports.
+
 **The Windows bundle is inspected, not reproduced.** It needs Microsoft's compiler.
 - It holds the same libraries built from the same source files as Linux, plus three
   import libraries and a precompiled-header stub in each.
 - Every networking, process and crypto call in it is in the official source file of
   the same name.
 - It contains no web address that our own build does not.
+- All 2,372 headers are in LLVM's signed Windows release. Nine differ: the enabled
+  targets and features, and the repository address.
+- Every one of its 2,212 objects outside the AMD GPU libraries has a namesake there.
+  The code cannot be compared: LLVM used Clang 23.1.0 and CubeCL used MSVC.
 
 | Bundle, release v23.1.0-4 | SHA-256 |
 |---|---|
@@ -58,7 +68,7 @@ again after any version change, because the audit covers this version only.
 **Packages.** 299 are new or changed, and 117 are compiled on Linux.
 - One build script uses the network, the LLVM downloader. It does what it says.
 - No new package has network code at run time.
-- The published source of all 21 CubeCL crates and the 11 smallest others matches
-  their public repositories, README copies aside. The other packages were scanned
+- The published source of all 21 CubeCL crates and 11 small packages from it and
+  its dependencies matches the public repositories, README copies aside. The other packages were scanned
   and not compared.
 - No known advisories. All were at least 7 days old when pinned.
