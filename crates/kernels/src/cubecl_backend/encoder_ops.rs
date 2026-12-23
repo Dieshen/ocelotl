@@ -635,7 +635,9 @@ fn gate_kernel<N: Size>(
     } else {
         // Below -88 silu is 0 to f32 precision and `exp(-v)` overflows.
         let z = <Vector<f32, N> as FloatOps>::max(v, Vector::<f32, N>::new(-88.0));
-        out[i] = z / (one + Vector::exp(-z)) * up[i];
+        // `-z` on a vector does not compile on CubeCL 0.10's HIP backend.
+        let minus_z = Vector::new(0.0) - z;
+        out[i] = z / (one + Vector::exp(minus_z)) * up[i];
     }
 }
 

@@ -16,6 +16,7 @@ versions may make breaking changes.
 - `tools/embedding-parity.py`: checks any of the four against `llama-embedding`.
 - `embed_batch` on all four embedder types, CPU and GPU: texts of any lengths,
   answered in the order given.
+- `load_with_precision` on the GPU embedders: optional f16 weights, 7 to 20% faster.
 - `ocelotl_kernels::encoder`: whole-sequence CPU stages, with device counterparts
   `rmsnorm_rows_d`, `linear_rows_d` and `attention_full_d`.
 
@@ -29,6 +30,7 @@ versions may make breaking changes.
 
 ### Changed
 
+- An embedding that is not finite is an error. It was returned before.
 - `EmbeddingGemmaConfig` and `PplxEmbedConfig` gain `causal` and `pooling`, and
   `EmbeddingGemmaConfig::sliding_window` is now an `Option`.
 - An embedding GGUF that states no supported `pooling_type` is refused, as is a

@@ -89,9 +89,44 @@ cache, and it chose a tile that made the real model slower at 128 tokens.
 The figures first published here labelled ocelotl's CPU rows "8 threads". They
 ran on 16: `RAYON_NUM_THREADS` does not reach the backend's own pool.
 
+## 16-bit on the GPU
+
+`load_with_precision(path, Precision::F16)` stores the weights as f16. F32 is the
+default. Milliseconds per text, Harrier 270m, Vulkan on the RX 6600M:
+
+| Texts | F32 | F16 | llama.cpp |
+|---|---:|---:|---:|
+| one, 16 tokens | 7.1 | 5.9 | 6.2 |
+| one, 128 | 17.2 | 14.5 | 9.9 |
+| one, 1024 | 77.4 | 69.7 | 50.8 |
+| 256 of 16 | 0.93 | 0.86 | 0.68 |
+| 64 of 128 | 7.36 | 6.84 | 5.27 |
+| 128 mixed | 6.17 | 5.40 | 4.34 |
+
+Worst cosine against llama.cpp's CPU over the 16 texts: 0.9999997 for Harrier 270m
+and EmbeddingGemma, 0.9999999 for Harrier 0.6b, 0.9999995 for pplx. Over 400 real
+paragraphs, F16 and ocelotl's own CPU chose the same best match for 398 (F32: 397).
+
+llama.cpp is 1.1 to 1.6 times faster with `GGML_VK_DISABLE_F16` unset than set, and
+without f16 it is slower than ocelotl's F32 in bulk. Like llama.cpp, ocelotl keeps
+sums in f32. Summing in f16 was faster still, 5.7 ms at 64 texts of 128, but the
+cosine fell to 0.99986 and pplx overflowed.
+
 ## ROCm
 
-`cubecl-hip` does not run on ROCm 7.2.4 on this machine, for any model:
-`hipMallocAsync` returns out-of-memory for 4 KiB with 8 GB free, while `hipMalloc`
-succeeds. A 15-line C program shows the same. It worked on ROCm 6.4.1. Use
-`cubecl-vulkan`.
+`cubecl-hip` does not run on ROCm 7.2.4 on this machine: CubeCL 0.10 allocates with
+`hipMallocAsync`, which returns out-of-memory for 4 KiB with 8 GB free. `hipMalloc`
+succeeds. A 15-line C program shows the same. It worked on ROCm 6.4.1.
+
+Tried on 2026-12-22 with `hipMallocAsync` and `hipFreeAsync` replaced by the plain
+calls in a local copy of `cubecl-hip` 0.10:
+
+- All four embedders match llama.cpp, and 41 of 41 device tests pass one at a time.
+- **With tests on several threads, one to four fail with wrong values every run.**
+  Do not use this backend from more than one thread. The cause is not known.
+- Speed is close to Vulkan: 6.50 against 6.84 ms at 64 texts of 128 in F16, and
+  7.35 against 5.94 for one of 16.
+
+CubeCL 0.11.4 uses `hipMalloc` itself. Its HIP backend also downloads a prebuilt
+LLVM while building, with the checksum fetched from the same server, so moving to it
+is a decision and not a routine update. Until then use `cubecl-vulkan`.
