@@ -89,76 +89,145 @@ pub(crate) fn is_causal(m: &GgufManifest, arch: &str) -> Result<bool> {
     }
 }
 
-/// Per-position NEOX cos/sin tables `[n_positions * head_dim/2]`.
+/// Most tokens in one device batch. Past it llama.cpp and ocelotl both stop
+/// gaining on the RX 6600, and scores take memory by the square of the length.
 #[cfg(feature = "_gpu")]
-pub(crate) fn rope_tables(head_dim: usize, n_positions: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
-    let half = head_dim / 2;
-    let mut cos = Vec::with_capacity(n_positions * half);
-    let mut sin = Vec::with_capacity(n_positions * half);
-    for pos in 0..n_positions {
-        for i in 0..half {
-            let inv_freq = theta.powf(-2.0 * (i as f32) / head_dim as f32);
-            let angle = pos as f32 * inv_freq;
-            cos.push(angle.cos());
-            sin.push(angle.sin());
+const MAX_BATCH_TOKENS: usize = 2048;
+
+/// Embed `texts` in batches of similar length, returning them in the order given.
+#[cfg(feature = "_gpu")]
+pub(crate) fn embed_in_batches(
+    texts: &[&[TokenId]],
+    forward: impl Fn(&[&[TokenId]]) -> Result<Vec<Vec<f32>>>,
+) -> Result<Vec<Vec<f32>>> {
+    let mut out = vec![Vec::new(); texts.len()];
+    for batch in batches(&texts.iter().map(|t| t.len()).collect::<Vec<_>>()) {
+        let members: Vec<&[TokenId]> = batch.iter().map(|i| texts[*i]).collect();
+        for (i, v) in batch.iter().zip(forward(&members)?) {
+            out[*i] = v;
         }
     }
-    (cos, sin)
+    Ok(out)
+}
+
+/// Group text indices, shortest first. The limit counts every text as long as
+/// its batch's longest, which is what attention pays for.
+#[cfg(feature = "_gpu")]
+fn batches(lengths: &[usize]) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_by_key(|i| lengths[*i]);
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for i in order {
+        match out.last_mut() {
+            Some(batch) if (batch.len() + 1) * lengths[i] <= MAX_BATCH_TOKENS => batch.push(i),
+            _ => out.push(vec![i]),
+        }
+    }
+    out
+}
+
+/// The embedding rows of every text, end to end, times `scale`.
+#[cfg(feature = "_gpu")]
+pub(crate) fn gather_rows(
+    table: &[f32],
+    dim: usize,
+    scale: f32,
+    texts: &[&[TokenId]],
+) -> Result<Vec<f32>> {
+    let mut rows = Vec::with_capacity(texts.iter().map(|t| t.len()).sum::<usize>() * dim);
+    for token in texts.iter().copied().flatten() {
+        let from = token.0 as usize * dim;
+        let row = table
+            .get(from..from + dim)
+            .ok_or_else(|| rt(format!("token id {} out of vocab range", token.0)))?;
+        rows.extend(row.iter().map(|x| x * scale));
+    }
+    Ok(rows)
+}
+
+/// NEOX cos/sin tables `[rows][head_dim / 2]` for texts laid end to end, each
+/// starting again at position 0.
+#[cfg(feature = "_gpu")]
+pub(crate) fn rope_tables(head_dim: usize, lengths: &[usize], theta: f32) -> (Vec<f32>, Vec<f32>) {
+    let half = head_dim / 2;
+    let longest = lengths.iter().copied().max().unwrap_or(0);
+    let freqs: Vec<f32> = (0..half)
+        .map(|i| theta.powf(-2.0 * (i as f32) / head_dim as f32))
+        .collect();
+    let angles = (0..longest).flat_map(|pos| freqs.iter().map(move |f| pos as f32 * f));
+    let (cos, sin): (Vec<f32>, Vec<f32>) = angles.map(|a| (a.cos(), a.sin())).unzip();
+    let lay = |t: &[f32]| -> Vec<f32> {
+        let texts = lengths.iter().flat_map(|n| &t[..n * half]);
+        texts.copied().collect()
+    };
+    (lay(&cos), lay(&sin))
+}
+
+/// Pool each text out of the normalized rows of a batch.
+#[cfg(feature = "_gpu")]
+pub(crate) fn pool_texts(
+    pooling: Pooling,
+    rows: &[f32],
+    dim: usize,
+    lengths: &[usize],
+) -> Result<Vec<Vec<f32>>> {
+    let mut rest = rows;
+    let mut pool = |n: &usize| {
+        let (text, after) = rest.split_at(n * dim);
+        rest = after;
+        pooling.finish(&text[pooling.first_row(*n) * dim..], dim)
+    };
+    lengths.iter().map(&mut pool).collect()
 }
 
 /// Embed every line of token ids in `OCELOTL_BENCH_TOKENS` and write one line of
 /// floats each to `OCELOTL_EMBED_OUT`. The parity tests of each model share it.
 #[cfg(test)]
-pub(crate) fn dump_for_parity(embed: impl Fn(&[TokenId]) -> Result<Vec<f32>>) {
+pub(crate) fn dump_for_parity(embed: impl Fn(&[&[TokenId]]) -> Result<Vec<Vec<f32>>>) {
     use std::io::Write;
-    let tokens = std::env::var("OCELOTL_BENCH_TOKENS").expect("set OCELOTL_BENCH_TOKENS");
     let out = std::env::var("OCELOTL_EMBED_OUT").expect("set OCELOTL_EMBED_OUT");
     let mut out = std::fs::File::create(out).expect("create the output file");
-    for line in std::fs::read_to_string(tokens)
-        .expect("read tokens")
-        .lines()
-    {
-        let ids: Vec<_> = line
-            .split_whitespace()
-            .map(|t| TokenId(t.parse().expect("a u32 token id")))
-            .collect();
-        let v = embed(&ids).expect("embed");
+    let texts = bench_texts();
+    let refs: Vec<&[TokenId]> = texts.iter().map(Vec::as_slice).collect();
+    for v in embed(&refs).expect("embed") {
         let text: Vec<String> = v.iter().map(|x| format!("{x:e}")).collect();
         writeln!(out, "{}", text.join(" ")).expect("write");
     }
 }
 
-/// Time `OCELOTL_BENCH_ITERS` embeds (default 64), one at a time, over the lines
-/// of `OCELOTL_BENCH_TOKENS`, after one embed of each to warm up.
-#[cfg(all(test, feature = "_gpu"))]
-pub(crate) fn time_embeds(label: &str, embed: impl Fn(&[TokenId]) -> Result<Vec<f32>>) {
+/// The token ids of `OCELOTL_BENCH_TOKENS`, one text a line.
+#[cfg(test)]
+fn bench_texts() -> Vec<Vec<TokenId>> {
     let path = std::env::var("OCELOTL_BENCH_TOKENS").expect("set OCELOTL_BENCH_TOKENS");
-    let iters: usize = std::env::var("OCELOTL_BENCH_ITERS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(64);
-    let prompts: Vec<Vec<TokenId>> = std::fs::read_to_string(path)
+    let id = |t: &str| TokenId(t.parse().expect("a u32 token id"));
+    std::fs::read_to_string(path)
         .expect("read tokens")
         .lines()
-        .map(|l| l.split_whitespace())
-        .map(|ids| {
-            ids.map(|t| TokenId(t.parse().expect("a u32 token id")))
-                .collect()
-        })
-        .collect();
-    for p in &prompts {
-        embed(p).expect("warm up");
-    }
-    let start = std::time::Instant::now();
-    let mut tokens = 0;
-    for p in prompts.iter().cycle().take(iters) {
-        embed(p).expect("embed");
-        tokens += p.len();
-    }
-    let s = start.elapsed().as_secs_f64();
+        .map(|l| l.split_whitespace().map(id).collect())
+        .collect()
+}
+
+/// Time every text of `OCELOTL_BENCH_TOKENS` as one call, after a warm-up:
+/// the median of `OCELOTL_BENCH_ITERS` calls (default 5).
+#[cfg(all(test, feature = "_gpu"))]
+pub(crate) fn time_embeds(label: &str, embed: impl Fn(&[&[TokenId]]) -> Result<Vec<Vec<f32>>>) {
+    let iters = std::env::var("OCELOTL_BENCH_ITERS").map_or(5, |s| s.parse().expect("a count"));
+    let texts = bench_texts();
+    let refs: Vec<&[TokenId]> = texts.iter().map(Vec::as_slice).collect();
+    let tokens: usize = texts.iter().map(Vec::len).sum();
+    let time = || {
+        let start = std::time::Instant::now();
+        embed(&refs).expect("embed");
+        start.elapsed().as_secs_f64()
+    };
+    time();
+    let mut times: Vec<f64> = (0..iters).map(|_| time()).collect();
+    times.sort_by(f64::total_cmp);
+    let s = times[iters / 2];
     eprintln!(
-        "{label} embeds={iters} ms_per_embed={:.3} tokens_per_s={:.1}",
-        s / iters as f64 * 1000.0,
+        "{label} texts={} ms_per_embed={:.3} tokens_per_s={:.1}",
+        texts.len(),
+        s / texts.len() as f64 * 1000.0,
         tokens as f64 / s
     );
 }
@@ -175,6 +244,33 @@ mod tests {
         assert!(last.check(&without).is_err());
         assert!(Pooling::Mean.check(&without).is_ok());
         assert!(Pooling::Mean.check(&[]).is_err() && last.check(&[]).is_err());
+    }
+
+    #[cfg(feature = "_gpu")]
+    #[test]
+    fn batches_hold_every_text_once_within_the_limit() {
+        let lengths = [700, 3, 2048, 700, 5000, 3, 650, 1];
+        let got = batches(&lengths);
+        assert_eq!(got, [vec![7, 1, 5], vec![6, 0], vec![3], vec![2], vec![4]]);
+        let texts: Vec<Vec<TokenId>> = lengths
+            .iter()
+            .map(|n| vec![TokenId(*n as u32); *n])
+            .collect();
+        let refs: Vec<&[TokenId]> = texts.iter().map(Vec::as_slice).collect();
+        let out = embed_in_batches(&refs, |b| {
+            Ok(b.iter().map(|t| vec![t[0].0 as f32]).collect())
+        });
+        let want: Vec<Vec<f32>> = lengths.iter().map(|n| vec![*n as f32]).collect();
+        assert_eq!(out.unwrap(), want, "answers come back in the order asked");
+    }
+
+    #[cfg(feature = "_gpu")]
+    #[test]
+    fn rope_positions_start_again_with_each_text() {
+        let (cos, sin) = rope_tables(4, &[2, 3], 1e4);
+        let (one_cos, one_sin) = rope_tables(4, &[3], 1e4);
+        assert_eq!(cos, [&one_cos[..4], &one_cos[..]].concat());
+        assert_eq!(sin, [&one_sin[..4], &one_sin[..]].concat());
     }
 
     #[test]

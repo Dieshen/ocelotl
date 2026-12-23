@@ -326,7 +326,7 @@ impl PplxEmbedModel {
 #[cfg(feature = "_gpu")]
 mod gpu {
     use super::*;
-    use crate::embedding::rope_tables;
+    use crate::embedding::{embed_in_batches, gather_rows, pool_texts, rope_tables};
     use ocelotl_kernels::{CubeClKernelBackend, DeviceTensor, KernelBackend};
 
     struct GpuLayer {
@@ -388,11 +388,25 @@ mod gpu {
             &self.config
         }
 
-        /// Device-resident [`PplxEmbedModel::embed`].
+        /// Device-resident forward of one text.
         pub fn embed(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+            Ok(self.embed_batch(&[tokens])?.remove(0))
+        }
+
+        /// Embed texts of any lengths, returned in the order given. They run in
+        /// batches laid end to end without padding, which spreads the cost of
+        /// launching each kernel: measured in `docs/benchmarks/embeddings.md`.
+        pub fn embed_batch(&self, texts: &[&[TokenId]]) -> Result<Vec<Vec<f32>>> {
+            for text in texts {
+                self.config.pooling.check(text)?;
+            }
+            embed_in_batches(texts, |batch| self.forward(batch))
+        }
+
+        fn forward(&self, texts: &[&[TokenId]]) -> Result<Vec<Vec<f32>>> {
             let cfg = &self.config;
-            cfg.pooling.check(tokens)?;
-            let seq = tokens.len();
+            let lengths: Vec<usize> = texts.iter().map(|t| t.len()).collect();
+            let rows: usize = lengths.iter().sum();
             let h = cfg.embedding_length;
             let hd = cfg.head_dim;
             let nq = cfg.head_count;
@@ -402,7 +416,7 @@ mod gpu {
             let f = cfg.feed_forward_length;
             let eps = cfg.rms_norm_eps;
             let shape = FullAttentionShape {
-                rows: seq,
+                rows,
                 q_heads: nq,
                 kv_heads: nkv,
                 head_dim: hd,
@@ -411,28 +425,21 @@ mod gpu {
             };
             let b = &self.backend;
 
-            let mut hidden_host = vec![0.0_f32; seq * h];
-            for (pos, tok) in tokens.iter().enumerate() {
-                let src = (tok.0 as usize) * h;
-                if src + h > self.token_embd.len() {
-                    return Err(rt(format!("token id {} out of vocab range", tok.0)));
-                }
-                hidden_host[pos * h..pos * h + h].copy_from_slice(&self.token_embd[src..src + h]);
-            }
-            let hidden = b.upload(&hidden_host)?;
-            let (cos, sin) = rope_tables(hd, seq, cfg.rope_freq_base);
+            let spans = b.text_spans(&lengths)?;
+            let hidden = b.upload(&gather_rows(&self.token_embd, h, 1.0, texts)?)?;
+            let (cos, sin) = rope_tables(hd, &lengths, cfg.rope_freq_base);
             let (cos, sin) = (b.upload(&cos)?, b.upload(&sin)?);
 
-            let norm = b.alloc(seq * h)?;
-            let q = b.alloc(seq * q_dim)?;
-            let k = b.alloc(seq * kv_dim)?;
-            let v = b.alloc(seq * kv_dim)?;
-            let qn = b.alloc(seq * q_dim)?;
-            let kn = b.alloc(seq * kv_dim)?;
-            let attn = b.alloc(seq * q_dim)?;
-            let o = b.alloc(seq * h)?;
-            let gate = b.alloc(seq * f)?;
-            let up = b.alloc(seq * f)?;
+            let norm = b.alloc(rows * h)?;
+            let q = b.alloc(rows * q_dim)?;
+            let k = b.alloc(rows * kv_dim)?;
+            let v = b.alloc(rows * kv_dim)?;
+            let qn = b.alloc(rows * q_dim)?;
+            let kn = b.alloc(rows * kv_dim)?;
+            let attn = b.alloc(rows * q_dim)?;
+            let o = b.alloc(rows * h)?;
+            let gate = b.alloc(rows * f)?;
+            let up = b.alloc(rows * f)?;
 
             for layer in &self.layers {
                 // Attention.
@@ -444,7 +451,7 @@ mod gpu {
                 b.rmsnorm_rows_d(&k, hd, &layer.attn_k_norm, eps, &kn)?;
                 b.rope_tables_d(&qn, &cos, &sin, hd, nq)?;
                 b.rope_tables_d(&kn, &cos, &sin, hd, nkv)?;
-                b.attention_full_d(&qn, &kn, &v, shape, &attn)?;
+                b.attention_full_d(&qn, &kn, &v, &spans, shape, &attn)?;
                 b.linear_rows_d(&attn, q_dim, &layer.attn_output, h, &o)?;
                 b.add_inplace_d(&hidden, &o)?;
                 // SwiGLU.
@@ -458,9 +465,7 @@ mod gpu {
             }
 
             b.rmsnorm_rows_d(&hidden, h, &self.output_norm, eps, &norm)?;
-            let normed = norm.to_host_owned()?;
-            cfg.pooling
-                .finish(&normed[cfg.pooling.first_row(seq) * h..], h)
+            pool_texts(cfg.pooling, &norm.to_host_owned()?, h, &lengths)
         }
     }
 }
@@ -481,10 +486,10 @@ mod tests {
         #[cfg(feature = "_gpu")]
         if std::env::var("OCELOTL_EMBED_GPU").is_ok() {
             let model = PplxEmbedGpu::load_from_gguf(path).expect("GPU load");
-            return crate::embedding::dump_for_parity(|t| model.embed(t));
+            return crate::embedding::dump_for_parity(|t| model.embed_batch(t));
         }
         let model = PplxEmbedModel::load_from_gguf(path).expect("load");
-        crate::embedding::dump_for_parity(|t| model.embed(t));
+        crate::embedding::dump_for_parity(|texts| texts.iter().map(|t| model.embed(t)).collect());
     }
 
     #[test]
@@ -512,14 +517,14 @@ mod tests {
         );
     }
 
-    /// GPU counterpart of the bench below.
+    /// Every text of the file as one call.
     #[cfg(feature = "_gpu")]
     #[test]
     #[ignore = "requires OCELOTL_PPLX_GGUF + OCELOTL_BENCH_TOKENS + a GPU"]
     fn pplx_embed_gpu_bench() {
         let gguf = std::env::var("OCELOTL_PPLX_GGUF").expect("set OCELOTL_PPLX_GGUF");
         let model = PplxEmbedGpu::load_from_gguf(std::path::Path::new(&gguf)).expect("GPU load");
-        crate::embedding::time_embeds("PPLX_GPU_BENCH", |t| model.embed(t));
+        crate::embedding::time_embeds("PPLX_GPU_BENCH", |t| model.embed_batch(t));
     }
 
     /// Load-once, time-many CPU throughput bench. `OCELOTL_BENCH_TOKENS` points

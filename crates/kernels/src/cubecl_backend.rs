@@ -39,6 +39,8 @@ mod transducer_gpu;
 #[cfg(feature = "_gpu")]
 pub use decoder_ops::CausalAttentionShape;
 #[cfg(feature = "_gpu")]
+pub use encoder_ops::TextSpans;
+#[cfg(feature = "_gpu")]
 pub use packed_linear::PackedFormat;
 
 /// Layout contract for the CubeCL RoPE spike.
