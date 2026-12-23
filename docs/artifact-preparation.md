@@ -473,7 +473,8 @@ The greedy tests are a report and a smoke test, not gates.
 **On the GPU.** The same gate, model and base files with the forward pass on the
 GPU, then the layer-by-layer comparison with the CPU. Each takes about a minute
 and needs about 5 GB of free VRAM for Q4_K_M and 7.5 GB for Q8_0, whose gate is
-expected to miss p99 (`docs/validation/parity.md`):
+expected to miss the mean and p99 narrowly (`docs/validation/parity.md`).
+For CUDA use `--features cubecl-cuda`; it needs the CUDA toolkit installed:
 
 ```powershell
 cargo test --release -p ocelotl --features cubecl-vulkan --lib -- --ignored --nocapture local_gemma4_gpu_kld

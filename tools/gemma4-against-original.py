@@ -70,6 +70,15 @@ def report(path):
         (ours, "llama_cpp_cpu_q8_0"),
         (ours, "llama_cpp_cuda_q8_0"),
         ("ocelotl_gpu_q8_0_rounded", ours),
+        ("ocelotl_gpu_cuda_q8_0", "llama_cpp_cpu_q8_0"),
+        ("ocelotl_gpu_cuda_q8_0", "llama_cpp_cuda_q8_0"),
+        ("ocelotl_gpu_cuda_q8_0", ours),
+        ("ocelotl_vulkan_22fcbc4_q8_0", "llama_cpp_cpu_q8_0"),
+        ("ocelotl_vulkan_22fcbc4_q8_0", "llama_cpp_cuda_q8_0"),
+        ("ocelotl_vulkan_22fcbc4_q8_0", ours),
+        ("ocelotl_cuda_22fcbc4_q8_0", "llama_cpp_cpu_q8_0"),
+        ("ocelotl_cuda_22fcbc4_q8_0", "llama_cpp_cuda_q8_0"),
+        ("ocelotl_cuda_22fcbc4_q8_0", "ocelotl_gpu_cuda_q8_0"),
         ("ocelotl_gpu_q4_k_m", "llama_cpp_cpu_q4_k_m"),
     ]:
         d = np.array(

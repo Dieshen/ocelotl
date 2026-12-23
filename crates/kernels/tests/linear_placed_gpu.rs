@@ -6,7 +6,7 @@
 //! `cargo test --release -p ocelotl-kernels --features cubecl-vulkan
 //! --test linear_placed_gpu -- --ignored --nocapture`
 
-#![cfg(feature = "cubecl-wgpu")]
+#![cfg(feature = "_gpu")]
 
 use half::f16;
 use ocelotl_kernels::cubecl_backend::{CMMA_F16_KIND, GPU_F32_KIND};
@@ -121,6 +121,24 @@ fn placed_linear_matches_cpu_at_parakeet_shapes_and_odd_row_counts() {
         check(&gpu, rows, 1024, 4096, false, kind, tol);
         check(&gpu, rows, 4096, 1024, false, kind, tol);
         check(&gpu, rows, 1024, 1024, true, kind, tol);
+    }
+}
+
+/// Row counts and widths around multiples of 16x16 tiles: rows ending inside
+/// a tile, and tile counts that do not divide evenly into larger groups.
+#[test]
+#[ignore = "needs a GPU"]
+fn placed_linear_matches_cpu_at_uneven_tile_counts() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let (kind, tol) = if cmma_available() {
+        (CMMA_F16_KIND, 1e-4)
+    } else {
+        (GPU_F32_KIND, 1e-5)
+    };
+    for rows in [1, 17, 33, 64, 65] {
+        for n in [16, 48, 64, 80] {
+            check(&gpu, rows, 256, n, true, kind, tol);
+        }
     }
 }
 

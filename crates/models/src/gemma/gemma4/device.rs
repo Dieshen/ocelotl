@@ -11,7 +11,8 @@
 //! whole by the llama.cpp gate (docs/validation/parity.md).
 
 use ocelotl_core::RuntimeError;
-use ocelotl_kernels::cubecl_backend::{CausalAttentionShape, PackedFormat};
+use ocelotl_kernels::cubecl_backend::{PackedFormat, TextSpans};
+use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::rope::rope_tables_ggml;
 use ocelotl_kernels::{CubeClKernelBackend, DeviceLinear, DeviceTensor, LinearWeight};
 use rayon::prelude::*;
@@ -76,6 +77,8 @@ struct RopeTables {
 #[doc(hidden)]
 pub struct DevicePrompt {
     rows: usize,
+    /// The prompt as attention wants it: one text.
+    spans: TextSpans,
     /// `[rows][block_count * embedding_length_per_layer_input]`.
     per_layer_inputs: DeviceTensor,
     global_rope: RopeTables,
@@ -339,9 +342,8 @@ impl Gemma4DeviceModel {
         b.linear_placed_d(&hidden, rows, &self.per_layer_model_proj, None, &projected)?;
         b.scale_inplace_d(&projected, 1.0 / (h as f32).sqrt())?;
         let per_layer_inputs = b.alloc(rows * width)?;
-        b.rmsnorm_d(
+        b.rmsnorm_rows_d(
             &projected,
-            rows * cfg.block_count,
             epl,
             &self.per_layer_proj_norm,
             cfg.rms_norm_eps,
@@ -373,6 +375,7 @@ impl Gemma4DeviceModel {
             hidden,
             DevicePrompt {
                 rows,
+                spans: b.text_spans(&[rows])?,
                 per_layer_inputs,
                 global_rope,
                 window_rope,
@@ -413,7 +416,7 @@ impl Gemma4DeviceModel {
         let project = |x: &DeviceTensor, w: &DeviceLinear| project(b, x, rows, w);
         let norm = |x: &DeviceTensor, width, w: &DeviceTensor| -> Result<DeviceTensor> {
             let out = b.alloc(x.len())?;
-            b.rmsnorm_d(x, x.len() / width, width, w, eps, &out)?;
+            b.rmsnorm_rows_d(x, width, w, eps, &out)?;
             Ok(out)
         };
 
@@ -440,15 +443,17 @@ impl Gemma4DeviceModel {
             )
         })?;
         let attn = b.alloc(q.len())?;
-        b.attention_causal_d(
+        b.attention_full_d(
             &q,
             &kv.k,
             &kv.v,
-            CausalAttentionShape {
+            &prompt.spans,
+            FullAttentionShape {
                 rows,
                 q_heads,
                 kv_heads,
                 head_dim,
+                causal: true,
                 window: layer.window,
                 scale: GEMMA4_TEXT_ATTENTION_SCALE,
             },
@@ -492,14 +497,7 @@ impl Gemma4DeviceModel {
         let b = &self.backend;
         let (h, vocab) = (cfg.embedding_length, cfg.tokenizer_token_count);
         let normed = b.alloc(rows * h)?;
-        b.rmsnorm_d(
-            hidden,
-            rows,
-            h,
-            &self.output_norm,
-            cfg.rms_norm_eps,
-            &normed,
-        )?;
+        b.rmsnorm_rows_d(hidden, h, &self.output_norm, cfg.rms_norm_eps, &normed)?;
         let scored = rows - first;
         let normed = if first == 0 {
             normed

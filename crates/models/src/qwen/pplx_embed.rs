@@ -259,6 +259,7 @@ impl PplxEmbedModel {
             kv_heads: nkv,
             head_dim: hd,
             causal: cfg.causal,
+            window: None,
             scale: 1.0 / (hd as f32).sqrt(),
         };
 
@@ -428,6 +429,7 @@ mod gpu {
                 kv_heads: nkv,
                 head_dim: hd,
                 causal: cfg.causal,
+                window: None,
                 scale: 1.0 / (hd as f32).sqrt(),
             };
             let b = &self.backend;

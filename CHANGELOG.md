@@ -19,6 +19,9 @@ versions may make breaking changes.
 - `load_with_precision` on the GPU embedders: optional f16 weights, 7 to 20% faster.
 - `ocelotl_kernels::encoder`: whole-sequence CPU stages, with device counterparts
   `rmsnorm_rows_d`, `linear_rows_d` and `attention_full_d`.
+- `cubecl-cuda` feature: the GPU kernels and the Gemma4 GPU model on CUDA. It
+  needs the CUDA toolkit. Checked with Gemma4 and the kernel tests; Parakeet and
+  the embedders have not been checked on it.
 
 ### Performance
 
@@ -27,9 +30,13 @@ versions may make breaking changes.
   pipelines. In bulk,
   256 short texts take 4.4 ms each on the CPU and 0.96 on the GPU.
   See `docs/benchmarks/embeddings.md`.
+- Gemma4 E4B Q4_K_M, 1,024-token prompt on an RTX 4080 SUPER: 3,658 tokens/s on
+  CUDA and 1,832 on Vulkan. See `docs/benchmarks/gemma4-gpu.md`.
 
 ### Changed
 
+- `FullAttentionShape` gains `window`, a sliding window for causal attention on
+  the CPU and the GPU. Gemma4's GPU path uses it.
 - An embedding that is not finite is an error. It was returned before.
 - `EmbeddingGemmaConfig` and `PplxEmbedConfig` gain `causal` and `pooling`, and
   `EmbeddingGemmaConfig::sliding_window` is now an `Option`.
