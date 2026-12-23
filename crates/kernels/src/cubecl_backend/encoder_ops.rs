@@ -13,7 +13,10 @@ use ocelotl_core::Result;
 
 use super::decoder_ops::{cell_count, cell_dim, check_len, resident, swap};
 use super::packed_linear::signed_byte;
-use super::{CubeClKernelBackend, cubecl_wgpu_err, gpu_device, tree_max_shared, tree_sum_shared};
+use super::{
+    CubeClKernelBackend, WgpuDeviceBuffer, cubecl_wgpu_err, gpu_device, tree_max_shared,
+    tree_sum_shared,
+};
 use crate::DeviceTensor;
 use crate::encoder::FullAttentionShape;
 use crate::q8_0::{Q8_0_BLOCK_BYTES, QK8_0};
@@ -477,6 +480,9 @@ impl CubeClKernelBackend {
                 ))
             })?;
 
+        if causal && spans.texts == 1 && rows <= FEW_ROWS {
+            return few_rows_attention(q, k, v, shape, out);
+        }
         let client = &q.client;
         let scores = client.empty(cells * size_of::<f32>());
         let probs = client.empty(cells * size_of::<f32>());
@@ -542,6 +548,190 @@ impl CubeClKernelBackend {
         }
         swap(out, output);
         Ok(())
+    }
+}
+
+/// Up to this many rows a causal text is attended by [`few_rows_attention`].
+const FEW_ROWS: usize = 4;
+/// Threads of [`few_rows_probs_kernel`], each with its own keys.
+const KEY_THREADS: usize = 256;
+/// Threads of [`few_rows_values_kernel`]: vectors of the output by shares of
+/// the keys.
+const OUT_THREADS: usize = 16;
+const SHARES: usize = 16;
+
+/// [`CubeClKernelBackend::attention_full_d`] for a few new rows, as a decoder
+/// with a cache makes. The blocked kernels compute 64 rows whatever they are
+/// given; these split one row's keys over a cube. Shapes were checked there.
+fn few_rows_attention(
+    q: &WgpuDeviceBuffer,
+    k: &WgpuDeviceBuffer,
+    v: &WgpuDeviceBuffer,
+    shape: FullAttentionShape,
+    out: &WgpuDeviceBuffer,
+) -> Result<()> {
+    let FullAttentionShape {
+        rows,
+        past,
+        q_heads,
+        kv_heads,
+        head_dim,
+        window,
+        scale,
+        ..
+    } = shape;
+    let client = &q.client;
+    let columns = past + rows;
+    let window = window.unwrap_or(columns).min(columns);
+    let probs_len = rows * q_heads * columns;
+    let probs = client.empty(probs_len * size_of::<f32>());
+    let output = client.empty(out.len_f32 * size_of::<f32>());
+    let vectors = head_dim / LANES;
+    // SAFETY: the caller checked every length against the shape, and the
+    // kernels bound keys by `columns` and vectors by `vectors`.
+    unsafe {
+        few_rows_probs_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(q_heads as u32, rows as u32, 1),
+            CubeDim::new_1d(KEY_THREADS as u32),
+            LANES,
+            BufferArg::from_raw_parts(q.clone_handle(), q.len_f32),
+            BufferArg::from_raw_parts(k.clone_handle(), k.len_f32),
+            BufferArg::from_raw_parts(probs.clone(), probs_len),
+            columns,
+            past,
+            window,
+            vectors,
+            q_heads,
+            kv_heads,
+            scale,
+        );
+        few_rows_values_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(
+                vectors.div_ceil(OUT_THREADS) as u32,
+                q_heads as u32,
+                rows as u32,
+            ),
+            CubeDim::new_1d((OUT_THREADS * SHARES) as u32),
+            LANES,
+            BufferArg::from_raw_parts(probs, probs_len),
+            BufferArg::from_raw_parts(v.clone_handle(), v.len_f32),
+            BufferArg::from_raw_parts(output.clone(), out.len_f32),
+            columns,
+            past,
+            window,
+            vectors,
+            q_heads,
+            kv_heads,
+        );
+    }
+    swap(out, output);
+    Ok(())
+}
+
+/// Softmax of `q . k * scale` over the keys a row sees, one cube per head and
+/// row. A thread reads back only the scores it wrote.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn few_rows_probs_kernel<N: Size>(
+    q: &[Vector<f32, N>],
+    k: &[Vector<f32, N>],
+    probs: &mut [f32],
+    columns: usize,
+    past: usize,
+    window: usize,
+    #[comptime] vectors: usize,
+    #[comptime] q_heads: usize,
+    #[comptime] kv_heads: usize,
+    scale: f32,
+) {
+    let h = CUBE_POS_X as usize;
+    let row = CUBE_POS_Y as usize;
+    let kh = h / (q_heads / kv_heads);
+    let tid = UNIT_POS as usize;
+    let threads = CUBE_DIM as usize;
+    let seen = past + row + 1;
+    let start = first_seen(past + row, window, true);
+    let base = (row * q_heads + h) * columns;
+    let from = (row * q_heads + h) * vectors;
+    let mut red = Shared::<[f32]>::new_slice(KEY_THREADS);
+    let mut max = f32::new(-3.0e38);
+    for j in range_stepped(start + tid, seen, threads) {
+        let key = (j * kv_heads + kh) * vectors;
+        let mut acc = Vector::<f32, N>::new(0.0);
+        for c in 0..vectors {
+            acc = fma(q[from + c], k[key + c], acc);
+        }
+        let mut score = f32::new(0.0);
+        #[unroll]
+        for l in 0..N::value() {
+            score += acc.extract(l);
+        }
+        score *= scale;
+        probs[base + j] = score;
+        max = f32::max(max, score);
+    }
+    red[tid] = max;
+    sync_cube();
+    tree_max_shared(&mut red, tid, threads);
+    let max = red[0];
+    sync_cube();
+    let mut sum = f32::new(0.0);
+    for j in range_stepped(start + tid, seen, threads) {
+        let p = f32::exp(probs[base + j] - max);
+        probs[base + j] = p;
+        sum += p;
+    }
+    red[tid] = sum;
+    sync_cube();
+    tree_sum_shared(&mut red, tid, threads);
+    let inv = f32::new(1.0) / red[0];
+    for j in range_stepped(start + tid, seen, threads) {
+        probs[base + j] *= inv;
+    }
+}
+
+/// `out[row][h] = sum_j probs[row][h][j] * v_j`. Each thread sums a share of the
+/// keys for one vector of the head, and the shares are added in shared memory.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn few_rows_values_kernel<N: Size>(
+    probs: &[f32],
+    v: &[Vector<f32, N>],
+    out: &mut [Vector<f32, N>],
+    columns: usize,
+    past: usize,
+    window: usize,
+    #[comptime] vectors: usize,
+    #[comptime] q_heads: usize,
+    #[comptime] kv_heads: usize,
+) {
+    let tid = UNIT_POS as usize;
+    let (lane, share) = (tid % OUT_THREADS, tid / OUT_THREADS);
+    let c = CUBE_POS_X as usize * OUT_THREADS + lane;
+    let h = CUBE_POS_Y as usize;
+    let row = CUBE_POS_Z as usize;
+    let kh = h / (q_heads / kv_heads);
+    let base = (row * q_heads + h) * columns;
+    let start = first_seen(past + row, window, true);
+    let mut acc = Vector::<f32, N>::new(0.0);
+    if c < vectors {
+        for j in range_stepped(start + share, past + row + 1, SHARES) {
+            let p = Vector::new(probs[base + j]);
+            acc = fma(p, v[(j * kv_heads + kh) * vectors + c], acc);
+        }
+    }
+    let mut shares = Shared::<[Vector<f32, N>]>::new_slice(OUT_THREADS * SHARES);
+    shares[tid] = acc;
+    sync_cube();
+    if share == 0 && c < vectors {
+        let mut sum = Vector::<f32, N>::new(0.0);
+        #[unroll]
+        for s in 0..SHARES {
+            sum += shares[s * OUT_THREADS + lane];
+        }
+        out[(row * q_heads + h) * vectors + c] = sum;
     }
 }
 

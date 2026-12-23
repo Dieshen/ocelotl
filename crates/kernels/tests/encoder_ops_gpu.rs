@@ -246,10 +246,14 @@ fn attention_after_a_past_matches_the_cpu() {
     let (q_heads, kv_heads, head_dim, spare) = (8, 2, 256, 30);
     let (qd, kd) = (q_heads * head_dim, kv_heads * head_dim);
     for (past, rows) in [
+        (0, 1),
         (1, 1),
         (63, 1),
         (64, 1),
         (200, 1),
+        (700, 1),
+        (300, 3),
+        (511, 4),
         (5, 70),
         (64, 64),
         (100, 131),

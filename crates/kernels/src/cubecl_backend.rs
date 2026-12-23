@@ -101,6 +101,27 @@ impl CubeClKernelBackend {
         self
     }
 
+    /// Run `place` with the device memory it takes set aside for good, as a
+    /// model's weights want. Hundreds of small weights among the short-lived
+    /// buffers make every later allocation search past them: 10 us in place of
+    /// 0.6 with 500 of them, and a model step makes over a thousand.
+    #[cfg(feature = "_gpu")]
+    pub fn place_for_good<T: Send>(&self, place: impl FnOnce() -> T + Send) -> T {
+        gpu_device()
+            .client()
+            .memory_persistent_allocation((), |()| place())
+    }
+
+    /// Give device memory that nothing uses back to the driver, such as that of
+    /// a model that was dropped.
+    #[cfg(feature = "_gpu")]
+    pub fn release_unused_memory(&self) -> Result<()> {
+        gpu_device()
+            .client()
+            .memory_cleanup()
+            .map_err(|e| cubecl_wgpu_err(format!("memory cleanup failed: {e:?}")))
+    }
+
     /// Device-resident batched NEOX RoPE over `x = [seq * n_heads, head_dim]`.
     /// `cos`/`sin` are per-position tables `[n_positions * (head_dim/2)]`
     /// (position `p`, pair `i` at index `p*(head_dim/2)+i`). Rotates in place

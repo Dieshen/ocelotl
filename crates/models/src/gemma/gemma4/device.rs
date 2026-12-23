@@ -209,6 +209,11 @@ impl Gemma4DeviceModel {
     /// is placed, except the two embedding tables. Only a quantization whose
     /// GPU logits have been validated is accepted.
     pub fn place(model: Gemma4TextModel, backend: CubeClKernelBackend) -> Result<Self> {
+        let b = backend.clone();
+        b.place_for_good(|| Self::place_weights(model, backend))
+    }
+
+    fn place_weights(model: Gemma4TextModel, backend: CubeClKernelBackend) -> Result<Self> {
         ensure_gpu_validated(&model.config.quantization)?;
         let Gemma4TextModel {
             config,
