@@ -1,7 +1,21 @@
-//! EmbeddingGemma-300M — a Gemma-3 **bidirectional text encoder** that produces
-//! mean-pooled, L2-normalized sentence embeddings.
+//! Gemma-3 text embedders: one pass over the sequence, one L2-normalized vector.
 //!
-//! It reuses ocelotl's Gemma kernels (RMSNorm, RoPE, gated-tanh-GELU MLP) with
+//! | | EmbeddingGemma-300M | Harrier-OSS-v1-270m |
+//! |---|---|---|
+//! | GGUF architecture | `gemma-embedding` | `gemma3` |
+//! | attention | bidirectional | **causal** |
+//! | pooled from | every token, averaged | **the last token (EOS)** |
+//! | sliding-window layers | 5 of every 6 | **none**: every layer is global |
+//! | layers, width, FFN | 24, 768, 1152 | 18, 640, 2048 |
+//! | query prefix | `task: search result \| query: ` | `Instruct: ...\nQuery: ` |
+//!
+//! **The trap in the third row.** Harrier's GGUF still carries
+//! `rope.freq_base_swa = 10000`, left over from Gemma 3, with no
+//! `sliding_window` key. Its layers are all global, so all of them rotate at
+//! `rope.freq_base`; picking the base by layer index alone runs cleanly and
+//! returns wrong vectors.
+//!
+//! The rest of this page describes EmbeddingGemma, the first of the two. It reuses ocelotl's Gemma kernels (RMSNorm, RoPE, gated-tanh-GELU MLP) with
 //! **bidirectional** (non-causal) attention plus a mean-pool tail. Unlike the
 //! generative [`super::gemma4`] path there is no KV cache, no incremental
 //! decode, no sampling — a single forward pass over the whole sequence.
@@ -22,20 +36,16 @@
 //! bidirectional attention for longer inputs is a follow-up (see `is_global_layer`).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use ocelotl_core::{OcelotlError, Result, RuntimeError, TokenId};
-use ocelotl_kernels::KernelBackend;
-use ocelotl_kernels::attention::scaled_dot_product_attention_bidirectional_with_scale;
-use ocelotl_kernels::mlp::gelu_tanh_inplace;
-use ocelotl_kernels::pooling::{l2_normalize, mean_pool};
-use ocelotl_kernels::rmsnorm::rmsnorm;
-use ocelotl_kernels::rope::rope_apply_inplace;
+use ocelotl_kernels::CpuKernelBackend;
+use ocelotl_kernels::encoder::{FullAttentionShape, RopeTables};
 use ocelotl_loader::{
     GgufManifest, GgufMetadataValue, LoadedTensor, inspect_gguf, load_gguf_tensors_f32,
 };
 
 use crate::cpu_embedding_backend;
+use crate::embedding::{Pooling, is_causal};
 
 fn rt<S: Into<String>>(message: S) -> OcelotlError {
     OcelotlError::Runtime(RuntimeError {
@@ -43,7 +53,10 @@ fn rt<S: Into<String>>(message: S) -> OcelotlError {
     })
 }
 
-/// EmbeddingGemma runtime config, parsed from the GGUF `gemma-embedding.*` keys.
+/// The architectures this module runs, by `general.architecture`.
+const ARCHITECTURES: [&str; 2] = ["gemma-embedding", "gemma3"];
+
+/// Config of a Gemma-3 embedder, parsed from the GGUF.
 #[derive(Debug, Clone)]
 pub struct EmbeddingGemmaConfig {
     pub context_length: usize,
@@ -53,17 +66,36 @@ pub struct EmbeddingGemmaConfig {
     pub head_count: usize,
     pub head_count_kv: usize,
     pub head_dim: usize,
-    pub sliding_window: usize,
+    /// `None` when every layer attends to the whole sequence.
+    pub sliding_window: Option<usize>,
+    pub causal: bool,
+    pub pooling: Pooling,
     pub rms_norm_eps: f32,
     pub rope_freq_base: f32,
     /// SWA layers use this; the GGUF omits a `_swa` key so it defaults to 10000.
     pub rope_freq_base_swa: f32,
 }
 
-/// Global-attention layers are every 6th (il % 6 == 5 → {5,11,17,23}); the rest
-/// are sliding-window. (Only the RoPE base differs while seq ≤ window.)
-fn is_global_layer(il: usize) -> bool {
-    il % 6 == 5
+impl EmbeddingGemmaConfig {
+    /// With a sliding window, every 6th layer is global (il % 6 == 5 →
+    /// {5,11,17,23}) and the rest are windowed. Without one, all are global.
+    fn is_global_layer(&self, il: usize) -> bool {
+        self.sliding_window.is_none() || il % 6 == 5
+    }
+
+    /// The window is not applied, so a causal model that has one is exact only
+    /// while the sequence fits inside it. No such model exists yet; refuse it
+    /// rather than return a vector that is quietly wrong.
+    fn check_sequence(&self, tokens: &[TokenId]) -> Result<()> {
+        self.pooling.check(tokens)?;
+        let seq = tokens.len();
+        match self.sliding_window {
+            Some(w) if self.causal && seq > w => Err(rt(format!(
+                "causal sliding-window attention is not implemented: {seq} tokens, window {w}"
+            ))),
+            _ => Ok(()),
+        }
+    }
 }
 
 fn md_u32(m: &GgufManifest, key: &str) -> Result<usize> {
@@ -84,17 +116,35 @@ fn md_f32(m: &GgufManifest, key: &str) -> Result<f32> {
 
 impl EmbeddingGemmaConfig {
     pub fn from_manifest(m: &GgufManifest) -> Result<Self> {
+        let arch = match m.metadata_value("general.architecture") {
+            Some(GgufMetadataValue::String(a)) if ARCHITECTURES.contains(&a.as_str()) => a.clone(),
+            other => {
+                return Err(rt(format!(
+                    "Gemma-3 embedder GGUF architecture must be one of {ARCHITECTURES:?}, not {other:?}"
+                )));
+            }
+        };
+        let u = |key: &str| md_u32(m, &format!("{arch}.{key}"));
+        let f = |key: &str| md_f32(m, &format!("{arch}.{key}"));
+        let window_key = format!("{arch}.attention.sliding_window");
         Ok(Self {
-            context_length: md_u32(m, "gemma-embedding.context_length")?,
-            block_count: md_u32(m, "gemma-embedding.block_count")?,
-            embedding_length: md_u32(m, "gemma-embedding.embedding_length")?,
-            feed_forward_length: md_u32(m, "gemma-embedding.feed_forward_length")?,
-            head_count: md_u32(m, "gemma-embedding.attention.head_count")?,
-            head_count_kv: md_u32(m, "gemma-embedding.attention.head_count_kv")?,
-            head_dim: md_u32(m, "gemma-embedding.attention.key_length")?,
-            sliding_window: md_u32(m, "gemma-embedding.attention.sliding_window")?,
-            rms_norm_eps: md_f32(m, "gemma-embedding.attention.layer_norm_rms_epsilon")?,
-            rope_freq_base: md_f32(m, "gemma-embedding.rope.freq_base")?,
+            context_length: u("context_length")?,
+            block_count: u("block_count")?,
+            embedding_length: u("embedding_length")?,
+            feed_forward_length: u("feed_forward_length")?,
+            head_count: u("attention.head_count")?,
+            head_count_kv: u("attention.head_count_kv")?,
+            head_dim: u("attention.key_length")?,
+            sliding_window: match m.metadata_value(&window_key) {
+                None => None,
+                Some(_) => Some(md_u32(m, &window_key)?).filter(|w| *w > 0),
+            },
+            // The `gemma-embedding` architecture IS the bidirectional one, and
+            // its files carry no `causal` key to say so.
+            causal: arch != "gemma-embedding" && is_causal(m, &arch)?,
+            pooling: Pooling::from_manifest(m, &arch)?,
+            rms_norm_eps: f("attention.layer_norm_rms_epsilon")?,
+            rope_freq_base: f("rope.freq_base")?,
             rope_freq_base_swa: 10_000.0,
         })
     }
@@ -116,13 +166,17 @@ struct Layer {
     post_ffw_norm: Vec<f32>,
 }
 
-/// A loaded EmbeddingGemma model. `embed` runs the encoder + mean-pool + L2.
+/// Harrier-OSS-v1-270m: the same Gemma-3 block, run causally and pooled from the
+/// last token. The GGUF says which; see the module docs.
+pub type Harrier270mModel = EmbeddingGemmaModel;
+
+/// A loaded Gemma-3 embedder. `embed` runs the model, pools and L2-normalizes.
 pub struct EmbeddingGemmaModel {
     config: EmbeddingGemmaConfig,
     token_embd: Vec<f32>,
     output_norm: Vec<f32>,
     layers: Vec<Layer>,
-    kernels: Arc<dyn KernelBackend>,
+    kernels: CpuKernelBackend,
 }
 
 fn take(map: &mut BTreeMap<String, LoadedTensor>, name: &str) -> Result<Vec<f32>> {
@@ -152,7 +206,7 @@ fn take_linear(
 }
 
 impl EmbeddingGemmaModel {
-    /// Load an EmbeddingGemma F32 GGUF.
+    /// Load a dense GGUF (F32, F16 or BF16).
     pub fn load_from_gguf(path: &std::path::Path) -> Result<Self> {
         let manifest = inspect_gguf(path)?;
         let config = EmbeddingGemmaConfig::from_manifest(&manifest)?;
@@ -224,14 +278,19 @@ impl EmbeddingGemmaModel {
         &self.config
     }
 
-    /// Run the encoder over `tokens` (which must already include BOS/EOS and any
-    /// task prefix) and return the mean-pooled, L2-normalized embedding.
+    /// Run the model over `tokens` and return the pooled, L2-normalized embedding.
+    ///
+    /// `tokens` must already include BOS/EOS and any task prefix. With last-token
+    /// pooling the EOS is not a detail: it is the token the vector is read from.
     pub fn embed(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+        self.kernels.install(|| self.forward(tokens))
+    }
+
+    fn forward(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+        let kern = &self.kernels;
         let cfg = &self.config;
         let seq = tokens.len();
-        if seq == 0 {
-            return Err(rt("EmbeddingGemma embed requires at least one token"));
-        }
+        cfg.check_sequence(tokens)?;
         let h = cfg.embedding_length;
         let hd = cfg.head_dim;
         let nq = cfg.head_count;
@@ -240,7 +299,14 @@ impl EmbeddingGemmaModel {
         let kv_dim = nkv * hd;
         let f = cfg.feed_forward_length;
         let eps = cfg.rms_norm_eps;
-        let attn_scale = 1.0_f32 / (hd as f32).sqrt();
+        let shape = FullAttentionShape {
+            rows: seq,
+            q_heads: nq,
+            kv_heads: nkv,
+            head_dim: hd,
+            causal: cfg.causal,
+            scale: 1.0 / (hd as f32).sqrt(),
+        };
 
         // Token embedding + Gemma sqrt(n_embd) scaling.
         let mut hidden = vec![0.0_f32; seq * h];
@@ -255,6 +321,13 @@ impl EmbeddingGemmaModel {
         for x in &mut hidden {
             *x *= embed_scale;
         }
+
+        // One table per RoPE base; a model without windowed layers needs only one.
+        let global = RopeTables::new(hd, seq, cfg.rope_freq_base)?;
+        let windowed = match cfg.sliding_window {
+            Some(_) => Some(RopeTables::new(hd, seq, cfg.rope_freq_base_swa)?),
+            None => None,
+        };
 
         // Reused scratch buffers.
         let mut norm = vec![0.0_f32; seq * h];
@@ -272,64 +345,48 @@ impl EmbeddingGemmaModel {
         let mut mlp_out = vec![0.0_f32; seq * h];
 
         for (il, layer) in self.layers.iter().enumerate() {
-            let theta = if is_global_layer(il) {
-                cfg.rope_freq_base
-            } else {
-                cfg.rope_freq_base_swa
+            let rope = match &windowed {
+                Some(windowed) if !cfg.is_global_layer(il) => windowed,
+                _ => &global,
             };
 
             // --- attention sublayer ---
             // Projections use `linear_out_by_in` on the raw GGUF [out][in]
             // weights so the AVX2 microkernel (contiguous dot products) applies.
-            rmsnorm(&hidden, seq, h, &layer.attn_norm, eps, &mut norm)?;
-            let kern = self.kernels.as_ref();
+            kern.rmsnorm_rows(&hidden, h, &layer.attn_norm, eps, &mut norm)?;
             kern.linear_out_by_in(&norm, seq, h, &layer.attn_q, q_dim, None, &mut q)?;
             kern.linear_out_by_in(&norm, seq, h, &layer.attn_k, kv_dim, None, &mut k)?;
             kern.linear_out_by_in(&norm, seq, h, &layer.attn_v, kv_dim, None, &mut v)?;
             // QK-norm: per-head RMSNorm over head_dim, weight shared across heads.
-            rmsnorm(&q, seq * nq, hd, &layer.attn_q_norm, eps, &mut qn)?;
-            rmsnorm(&k, seq * nkv, hd, &layer.attn_k_norm, eps, &mut kn)?;
+            kern.rmsnorm_rows(&q, hd, &layer.attn_q_norm, eps, &mut qn)?;
+            kern.rmsnorm_rows(&k, hd, &layer.attn_k_norm, eps, &mut kn)?;
             // RoPE (NEOX) per (position, head).
-            for pos in 0..seq {
-                for head in 0..nq {
-                    let base = pos * q_dim + head * hd;
-                    rope_apply_inplace(&mut qn[base..base + hd], hd, pos, theta)?;
-                }
-                for head in 0..nkv {
-                    let base = pos * kv_dim + head * hd;
-                    rope_apply_inplace(&mut kn[base..base + hd], hd, pos, theta)?;
-                }
-            }
-            // Bidirectional attention (Q pre-scaled via explicit scale).
-            scaled_dot_product_attention_bidirectional_with_scale(
-                &qn, &kn, &v, seq, nq, nkv, hd, attn_scale, &mut attn,
-            )?;
+            kern.rope_rows(&mut qn, nq, rope)?;
+            kern.rope_rows(&mut kn, nkv, rope)?;
+            kern.attention_full(&qn, &kn, &v, shape, &mut attn)?;
             kern.linear_out_by_in(&attn, seq, q_dim, &layer.attn_output, h, None, &mut o)?;
-            rmsnorm(&o, seq, h, &layer.post_attention_norm, eps, &mut post)?;
+            kern.rmsnorm_rows(&o, h, &layer.post_attention_norm, eps, &mut post)?;
             for i in 0..seq * h {
                 hidden[i] += post[i];
             }
 
             // --- FFN sublayer (gated-tanh-GELU, [out][in] projections) ---
-            rmsnorm(&hidden, seq, h, &layer.ffn_norm, eps, &mut ffn_in)?;
+            kern.rmsnorm_rows(&hidden, h, &layer.ffn_norm, eps, &mut ffn_in)?;
             kern.linear_out_by_in(&ffn_in, seq, h, &layer.ffn_gate, f, None, &mut gate_buf)?;
             kern.linear_out_by_in(&ffn_in, seq, h, &layer.ffn_up, f, None, &mut up_buf)?;
-            gelu_tanh_inplace(&mut gate_buf);
-            for (g, u) in gate_buf.iter_mut().zip(up_buf.iter()) {
-                *g *= *u;
-            }
+            kern.gelu_gate(&mut gate_buf, &up_buf)?;
             kern.linear_out_by_in(&gate_buf, seq, f, &layer.ffn_down, h, None, &mut mlp_out)?;
-            rmsnorm(&mlp_out, seq, h, &layer.post_ffw_norm, eps, &mut post)?;
+            kern.rmsnorm_rows(&mlp_out, h, &layer.post_ffw_norm, eps, &mut post)?;
             for i in 0..seq * h {
                 hidden[i] += post[i];
             }
         }
 
-        // Final norm → mean-pool (includes BOS/EOS) → L2.
-        rmsnorm(&hidden, seq, h, &self.output_norm, eps, &mut norm)?;
-        let mut emb = mean_pool(&norm, seq, h)?;
-        l2_normalize(&mut emb);
-        Ok(emb)
+        // Final norm over the rows the pooling reads → pool → L2.
+        let from = cfg.pooling.first_row(seq);
+        let out = &mut norm[from * h..];
+        kern.rmsnorm_rows(&hidden[from * h..], h, &self.output_norm, eps, out)?;
+        cfg.pooling.finish(out, h)
     }
 }
 
@@ -343,23 +400,8 @@ impl EmbeddingGemmaModel {
 #[cfg(feature = "_gpu")]
 mod gpu {
     use super::*;
+    use crate::embedding::rope_tables;
     use ocelotl_kernels::{CubeClKernelBackend, DeviceTensor, KernelBackend};
-
-    /// Per-position NEOX cos/sin tables `[n_positions * head_dim/2]`.
-    fn rope_tables(head_dim: usize, n_positions: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
-        let half = head_dim / 2;
-        let mut cos = Vec::with_capacity(n_positions * half);
-        let mut sin = Vec::with_capacity(n_positions * half);
-        for pos in 0..n_positions {
-            for i in 0..half {
-                let inv_freq = theta.powf(-2.0 * (i as f32) / head_dim as f32);
-                let angle = pos as f32 * inv_freq;
-                cos.push(angle.cos());
-                sin.push(angle.sin());
-            }
-        }
-        (cos, sin)
-    }
 
     struct GpuLayer {
         attn_norm: DeviceTensor,
@@ -428,9 +470,7 @@ mod gpu {
         pub fn embed(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
             let cfg = &self.config;
             let seq = tokens.len();
-            if seq == 0 {
-                return Err(rt("EmbeddingGemma embed requires at least one token"));
-            }
+            cfg.check_sequence(tokens)?;
             let h = cfg.embedding_length;
             let hd = cfg.head_dim;
             let nq = cfg.head_count;
@@ -439,7 +479,14 @@ mod gpu {
             let kv_dim = nkv * hd;
             let f = cfg.feed_forward_length;
             let eps = cfg.rms_norm_eps;
-            let scale = 1.0_f32 / (hd as f32).sqrt();
+            let shape = FullAttentionShape {
+                rows: seq,
+                q_heads: nq,
+                kv_heads: nkv,
+                head_dim: hd,
+                causal: cfg.causal,
+                scale: 1.0 / (hd as f32).sqrt(),
+            };
             let b = &self.backend;
 
             // Token gather + Gemma √h scale on host, then upload.
@@ -470,8 +517,6 @@ mod gpu {
             let v = b.alloc(seq * kv_dim)?;
             let qn = b.alloc(seq * q_dim)?;
             let kn = b.alloc(seq * kv_dim)?;
-            let kn_exp = b.alloc(seq * q_dim)?;
-            let v_exp = b.alloc(seq * q_dim)?;
             let attn = b.alloc(seq * q_dim)?;
             let o = b.alloc(seq * h)?;
             let post = b.alloc(seq * h)?;
@@ -481,42 +526,39 @@ mod gpu {
             let mlp_out = b.alloc(seq * h)?;
 
             for (il, layer) in self.layers.iter().enumerate() {
-                let (cos_d, sin_d) = if is_global_layer(il) {
+                let (cos_d, sin_d) = if cfg.is_global_layer(il) {
                     (&cg, &sg)
                 } else {
                     (&cs, &ss)
                 };
                 // Attention.
-                b.rmsnorm_d(&hidden, seq, h, &layer.attn_norm, eps, &norm)?;
-                b.linear_d(&norm, seq, h, &layer.attn_q, q_dim, None, &q)?;
-                b.linear_d(&norm, seq, h, &layer.attn_k, kv_dim, None, &k)?;
-                b.linear_d(&norm, seq, h, &layer.attn_v, kv_dim, None, &v)?;
-                b.rmsnorm_d(&q, seq * nq, hd, &layer.attn_q_norm, eps, &qn)?;
-                b.rmsnorm_d(&k, seq * nkv, hd, &layer.attn_k_norm, eps, &kn)?;
+                b.rmsnorm_rows_d(&hidden, h, &layer.attn_norm, eps, &norm)?;
+                b.linear_rows_d(&norm, h, &layer.attn_q, q_dim, &q)?;
+                b.linear_rows_d(&norm, h, &layer.attn_k, kv_dim, &k)?;
+                b.linear_rows_d(&norm, h, &layer.attn_v, kv_dim, &v)?;
+                b.rmsnorm_rows_d(&q, hd, &layer.attn_q_norm, eps, &qn)?;
+                b.rmsnorm_rows_d(&k, hd, &layer.attn_k_norm, eps, &kn)?;
                 b.rope_tables_d(&qn, cos_d, sin_d, hd, nq)?;
                 b.rope_tables_d(&kn, cos_d, sin_d, hd, nkv)?;
-                b.expand_kv_heads_d(&kn, &kn_exp, hd, nq, nkv)?;
-                b.expand_kv_heads_d(&v, &v_exp, hd, nq, nkv)?;
-                b.attention_encoder_d(&qn, &kn_exp, &v_exp, seq, nq, hd, scale, &attn)?;
-                b.linear_d(&attn, seq, q_dim, &layer.attn_output, h, None, &o)?;
-                b.rmsnorm_d(&o, seq, h, &layer.post_attention_norm, eps, &post)?;
+                b.attention_full_d(&qn, &kn, &v, shape, &attn)?;
+                b.linear_rows_d(&attn, q_dim, &layer.attn_output, h, &o)?;
+                b.rmsnorm_rows_d(&o, h, &layer.post_attention_norm, eps, &post)?;
                 b.add_inplace_d(&hidden, &post)?;
                 // FFN (gated-tanh-GELU).
-                b.rmsnorm_d(&hidden, seq, h, &layer.ffn_norm, eps, &ffn_in)?;
-                b.linear_d(&ffn_in, seq, h, &layer.ffn_gate, f, None, &gate)?;
-                b.linear_d(&ffn_in, seq, h, &layer.ffn_up, f, None, &up)?;
+                b.rmsnorm_rows_d(&hidden, h, &layer.ffn_norm, eps, &ffn_in)?;
+                b.linear_rows_d(&ffn_in, h, &layer.ffn_gate, f, &gate)?;
+                b.linear_rows_d(&ffn_in, h, &layer.ffn_up, f, &up)?;
                 b.gelu_inplace_d(&gate)?;
                 b.mul_inplace_d(&gate, &up)?;
-                b.linear_d(&gate, seq, f, &layer.ffn_down, h, None, &mlp_out)?;
-                b.rmsnorm_d(&mlp_out, seq, h, &layer.post_ffw_norm, eps, &post)?;
+                b.linear_rows_d(&gate, f, &layer.ffn_down, h, &mlp_out)?;
+                b.rmsnorm_rows_d(&mlp_out, h, &layer.post_ffw_norm, eps, &post)?;
                 b.add_inplace_d(&hidden, &post)?;
             }
 
-            b.rmsnorm_d(&hidden, seq, h, &self.output_norm, eps, &norm)?;
+            b.rmsnorm_rows_d(&hidden, h, &self.output_norm, eps, &norm)?;
             let normed = norm.to_host_owned()?;
-            let mut emb = mean_pool(&normed, seq, h)?;
-            l2_normalize(&mut emb);
-            Ok(emb)
+            cfg.pooling
+                .finish(&normed[cfg.pooling.first_row(seq) * h..], h)
         }
 
         /// Batched device-resident forward over `batch` **equal-length**
@@ -534,6 +576,11 @@ mod gpu {
             let seq = batch[0].len();
             if seq == 0 || batch.iter().any(|s| s.len() != seq) {
                 return Err(rt("embed_batch requires non-empty equal-length sequences"));
+            }
+            // The batched attention kernel is bidirectional. Until there is a causal
+            // one, a causal model runs its sequences one at a time.
+            if cfg.causal {
+                return batch.iter().map(|s| self.embed(s)).collect();
             }
             let h = cfg.embedding_length;
             let hd = cfg.head_dim;
@@ -588,44 +635,45 @@ mod gpu {
             let mlp_out = b.alloc(rows * h)?;
 
             for (il, layer) in self.layers.iter().enumerate() {
-                let (cos_d, sin_d) = if is_global_layer(il) {
+                let (cos_d, sin_d) = if cfg.is_global_layer(il) {
                     (&cg, &sg)
                 } else {
                     (&cs, &ss)
                 };
-                b.rmsnorm_d(&hidden, rows, h, &layer.attn_norm, eps, &norm)?;
-                b.linear_d(&norm, rows, h, &layer.attn_q, q_dim, None, &q)?;
-                b.linear_d(&norm, rows, h, &layer.attn_k, kv_dim, None, &k)?;
-                b.linear_d(&norm, rows, h, &layer.attn_v, kv_dim, None, &v)?;
-                b.rmsnorm_d(&q, rows * nq, hd, &layer.attn_q_norm, eps, &qn)?;
-                b.rmsnorm_d(&k, rows * nkv, hd, &layer.attn_k_norm, eps, &kn)?;
+                b.rmsnorm_rows_d(&hidden, h, &layer.attn_norm, eps, &norm)?;
+                b.linear_rows_d(&norm, h, &layer.attn_q, q_dim, &q)?;
+                b.linear_rows_d(&norm, h, &layer.attn_k, kv_dim, &k)?;
+                b.linear_rows_d(&norm, h, &layer.attn_v, kv_dim, &v)?;
+                b.rmsnorm_rows_d(&q, hd, &layer.attn_q_norm, eps, &qn)?;
+                b.rmsnorm_rows_d(&k, hd, &layer.attn_k_norm, eps, &kn)?;
                 b.rope_tables_d(&qn, cos_d, sin_d, hd, nq)?;
                 b.rope_tables_d(&kn, cos_d, sin_d, hd, nkv)?;
                 b.expand_kv_heads_d(&kn, &kn_exp, hd, nq, nkv)?;
                 b.expand_kv_heads_d(&v, &v_exp, hd, nq, nkv)?;
                 b.attention_encoder_batched_d(&qn, &kn_exp, &v_exp, bs, seq, nq, hd, scale, &attn)?;
-                b.linear_d(&attn, rows, q_dim, &layer.attn_output, h, None, &o)?;
-                b.rmsnorm_d(&o, rows, h, &layer.post_attention_norm, eps, &post)?;
+                b.linear_rows_d(&attn, q_dim, &layer.attn_output, h, &o)?;
+                b.rmsnorm_rows_d(&o, h, &layer.post_attention_norm, eps, &post)?;
                 b.add_inplace_d(&hidden, &post)?;
-                b.rmsnorm_d(&hidden, rows, h, &layer.ffn_norm, eps, &ffn_in)?;
-                b.linear_d(&ffn_in, rows, h, &layer.ffn_gate, f, None, &gate)?;
-                b.linear_d(&ffn_in, rows, h, &layer.ffn_up, f, None, &up)?;
+                b.rmsnorm_rows_d(&hidden, h, &layer.ffn_norm, eps, &ffn_in)?;
+                b.linear_rows_d(&ffn_in, h, &layer.ffn_gate, f, &gate)?;
+                b.linear_rows_d(&ffn_in, h, &layer.ffn_up, f, &up)?;
                 b.gelu_inplace_d(&gate)?;
                 b.mul_inplace_d(&gate, &up)?;
-                b.linear_d(&gate, rows, f, &layer.ffn_down, h, None, &mlp_out)?;
-                b.rmsnorm_d(&mlp_out, rows, h, &layer.post_ffw_norm, eps, &post)?;
+                b.linear_rows_d(&gate, f, &layer.ffn_down, h, &mlp_out)?;
+                b.rmsnorm_rows_d(&mlp_out, h, &layer.post_ffw_norm, eps, &post)?;
                 b.add_inplace_d(&hidden, &post)?;
             }
 
-            b.rmsnorm_d(&hidden, rows, h, &self.output_norm, eps, &norm)?;
+            b.rmsnorm_rows_d(&hidden, h, &self.output_norm, eps, &norm)?;
             let normed = norm.to_host_owned()?;
             // Per-sequence mean-pool + L2.
             let mut out = Vec::with_capacity(bs);
             for bi in 0..bs {
                 let block = &normed[bi * seq * h..(bi + 1) * seq * h];
-                let mut emb = mean_pool(block, seq, h)?;
-                l2_normalize(&mut emb);
-                out.push(emb);
+                out.push(
+                    cfg.pooling
+                        .finish(&block[cfg.pooling.first_row(seq) * h..], h)?,
+                );
             }
             Ok(out)
         }
@@ -665,6 +713,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_window_frequency_applies_only_to_a_model_that_has_a_window() {
+        let config = |sliding_window| EmbeddingGemmaConfig {
+            context_length: 2048,
+            block_count: 18,
+            embedding_length: 640,
+            feed_forward_length: 2048,
+            head_count: 4,
+            head_count_kv: 1,
+            head_dim: 256,
+            sliding_window,
+            causal: sliding_window.is_none(),
+            pooling: Pooling::Mean,
+            rms_norm_eps: 1e-6,
+            rope_freq_base: 1e6,
+            rope_freq_base_swa: 1e4,
+        };
+        // Harrier-270m: the 1e4 is in the file and belongs to no layer.
+        let harrier = config(None);
+        assert!((0..18).all(|il| harrier.is_global_layer(il)));
+        // EmbeddingGemma: every 6th layer is global.
+        let gemma = config(Some(512));
+        let global: Vec<usize> = (0..18).filter(|il| gemma.is_global_layer(*il)).collect();
+        assert_eq!(global, [5, 11, 17]);
+    }
+
+    #[test]
     #[ignore = "requires OCELOTL_EMBGEMMA_GGUF; dumps the q1 embedding for external cosine vs llama-embedding"]
     fn embeddinggemma_dump_q1_embedding() {
         let gguf = std::env::var("OCELOTL_EMBGEMMA_GGUF")
@@ -692,6 +766,23 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
+    }
+
+    /// One embedding per line of `OCELOTL_BENCH_TOKENS`, for
+    /// `tools/embedding-parity.py` to compare with llama.cpp.
+    /// `OCELOTL_EMBED_GPU=1` runs the device path.
+    #[test]
+    #[ignore = "requires OCELOTL_EMBGEMMA_GGUF + OCELOTL_BENCH_TOKENS + OCELOTL_EMBED_OUT"]
+    fn dump_embeddings_for_parity() {
+        let gguf = std::env::var("OCELOTL_EMBGEMMA_GGUF").expect("set OCELOTL_EMBGEMMA_GGUF");
+        let path = std::path::Path::new(&gguf);
+        #[cfg(feature = "_gpu")]
+        if std::env::var("OCELOTL_EMBED_GPU").is_ok() {
+            let model = EmbeddingGemmaGpu::load_from_gguf(path).expect("GPU load");
+            return crate::embedding::dump_for_parity(|t| model.embed(t));
+        }
+        let model = EmbeddingGemmaModel::load_from_gguf(path).expect("load");
+        crate::embedding::dump_for_parity(|t| model.embed(t));
     }
 
     /// Load-once, time-many CPU throughput bench. `OCELOTL_BENCH_TOKENS` points

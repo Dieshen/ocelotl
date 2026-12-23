@@ -36,6 +36,8 @@ const CUBECL_BACKEND: &str = "cubecl";
 #[cfg(feature = "_gpu")]
 mod decoder_ops;
 #[cfg(feature = "_gpu")]
+mod encoder_ops;
+#[cfg(feature = "_gpu")]
 mod packed_linear;
 #[cfg(feature = "cubecl-cuda")]
 mod staged_linear;

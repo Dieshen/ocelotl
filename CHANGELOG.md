@@ -4,6 +4,32 @@ All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); pre-1.0 minor
 versions may make breaking changes.
 
+## [Unreleased]
+
+### Added
+
+- **Harrier-OSS-v1 text embeddings**, 270m (`gemma::embedding::Harrier270mModel`)
+  and 0.6b (`qwen::pplx_embed::Harrier06bModel`). They are the existing Gemma-3
+  and Qwen3 blocks run causally and pooled from the final EOS token; the GGUF
+  says which, so the existing types load all four models.
+- `qwen::pplx_embed::PplxEmbedGpu`: a device path for pplx-embed and Harrier 0.6b.
+- `tools/embedding-parity.py`: checks any of the four against `llama-embedding`.
+- `ocelotl_kernels::encoder`: whole-sequence CPU stages, with device counterparts
+  `rmsnorm_rows_d`, `linear_rows_d` and `attention_full_d`.
+
+### Performance
+
+- Text embeddings, one 128-token text through Harrier 270m: 271 to 49 ms on the
+  CPU and 94 to 18 ms on the GPU. A new text length no longer builds new GPU
+  pipelines. See `docs/benchmarks/embeddings.md`.
+
+### Changed
+
+- `EmbeddingGemmaConfig` and `PplxEmbedConfig` gain `causal` and `pooling`, and
+  `EmbeddingGemmaConfig::sliding_window` is now an `Option`.
+- An embedding GGUF that states no supported `pooling_type` is refused, as is a
+  sequence without its EOS when the model is pooled from it.
+
 ## [0.1.0] — 2026-07-25
 
 First tagged release. A local, single-process Rust library for inference from
