@@ -49,9 +49,7 @@ pub(super) fn check_len(
 }
 
 pub(super) fn swap(buf: &WgpuDeviceBuffer, handle: cubecl::server::Handle) {
-    *buf.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = handle;
+    buf.set_handle(handle);
 }
 
 impl CubeClKernelBackend {

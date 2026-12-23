@@ -263,7 +263,7 @@ pub(super) fn run_packed_linear(
     }
     let dense = WgpuDeviceBuffer {
         client: weight.client.clone(),
-        handle: Mutex::new(unpack::<f32>(weight, elements)?),
+        handle: Mutex::new(Some(unpack::<f32>(weight, elements)?)),
         len_f32: elements,
     };
     run_linear_d_wgpu(
