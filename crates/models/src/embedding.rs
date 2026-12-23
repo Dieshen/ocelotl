@@ -73,6 +73,11 @@ impl Pooling {
     /// Pool the rows from [`Self::first_row`] on and L2-normalize.
     pub(crate) fn finish(self, rows: &[f32], dim: usize) -> Result<Vec<f32>> {
         let mut v = mean_pool(rows, rows.len() / dim, dim)?;
+        if !v.iter().all(|x| x.is_finite()) {
+            return Err(rt(
+                "the embedding is not finite: a value overflowed (on a device, try F32)".into(),
+            ));
+        }
         l2_normalize(&mut v);
         Ok(v)
     }
@@ -241,6 +246,16 @@ pub(crate) fn dump_for_parity(embed: impl Fn(&[&[TokenId]]) -> Result<Vec<Vec<f3
     }
 }
 
+/// F16 when `OCELOTL_EMBED_F16` is set, for the device tests.
+#[cfg(all(test, feature = "_gpu"))]
+pub(crate) fn bench_precision() -> ocelotl_kernels::cubecl_backend::Precision {
+    use ocelotl_kernels::cubecl_backend::Precision;
+    match std::env::var("OCELOTL_EMBED_F16") {
+        Ok(_) => Precision::F16,
+        Err(_) => Precision::F32,
+    }
+}
+
 /// The token ids of `OCELOTL_BENCH_TOKENS`, one text a line.
 #[cfg(test)]
 fn bench_texts() -> Vec<Vec<TokenId>> {
@@ -271,10 +286,11 @@ pub(crate) fn time_embeds(label: &str, embed: impl Fn(&[&[TokenId]]) -> Result<V
     times.sort_by(f64::total_cmp);
     let s = times[iters / 2];
     eprintln!(
-        "{label} texts={} ms_per_embed={:.3} tokens_per_s={:.1}",
+        "{label} texts={} ms_per_embed={:.3} tokens_per_s={:.1} slowest_call={:.2}x",
         texts.len(),
         s / texts.len() as f64 * 1000.0,
-        tokens as f64 / s
+        tokens as f64 / s,
+        times[iters - 1] / s
     );
 }
 
@@ -322,6 +338,12 @@ mod tests {
         let (one_cos, one_sin) = rope_tables(4, &[3], 1e4);
         assert_eq!(cos, [&one_cos[..4], &one_cos[..]].concat());
         assert_eq!(sin, [&one_sin[..4], &one_sin[..]].concat());
+    }
+
+    #[test]
+    fn an_overflowed_forward_is_an_error_and_not_a_vector() {
+        assert!(Pooling::Mean.finish(&[1.0, f32::INFINITY], 2).is_err());
+        assert!(Pooling::Mean.finish(&[1.0, f32::NAN], 2).is_err());
     }
 
     #[test]

@@ -8,6 +8,7 @@
 
 use std::time::Instant;
 
+use ocelotl_kernels::cubecl_backend::Precision;
 use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend, KernelBackend};
 
@@ -26,6 +27,10 @@ fn data(len: usize, seed: u32) -> Vec<f32> {
 /// Normalized mean squared error, held to llama.cpp's limit for a backend
 /// against its CPU on everything but a matrix product, `1e-7`.
 fn assert_close(what: &str, got: &[f32], want: &[f32]) {
+    assert_within(1e-7, what, got, want);
+}
+
+fn assert_within(limit: f64, what: &str, got: &[f32], want: &[f32]) {
     assert_eq!(got.len(), want.len(), "{what}");
     let sq = |v: f64| v * v;
     let error: f64 = got
@@ -34,7 +39,15 @@ fn assert_close(what: &str, got: &[f32], want: &[f32]) {
         .map(|(a, b)| sq(f64::from(a - b)))
         .sum();
     let nmse = error / want.iter().map(|v| sq(f64::from(*v))).sum::<f64>();
-    assert!(nmse < 1e-7, "{what}: NMSE {nmse:e}");
+    assert!(nmse < limit, "{what}: NMSE {nmse:e}");
+}
+
+/// Leave NaN in the memory the next buffers will come from. Fresh device memory
+/// is zero, which hides a kernel that reads what it never wrote.
+fn soil(gpu: &CubeClKernelBackend, len: usize) {
+    let nan = vec![f32::NAN; len];
+    let held: Vec<_> = (0..6).map(|_| gpu.upload(&nan).unwrap()).collect();
+    held.last().unwrap().to_host_owned().unwrap();
 }
 
 #[test]
@@ -47,6 +60,7 @@ fn rmsnorm_rows_matches_the_cpu() {
         let (x, w) = (data(rows * hidden, 1), data(hidden, 2));
         let mut want = vec![0.0; x.len()];
         cpu.rmsnorm(&x, rows, hidden, &w, 1e-6, &mut want).unwrap();
+        soil(&gpu, x.len());
         let out = gpu.alloc(x.len()).unwrap();
         let (x, w) = (gpu.upload(&x).unwrap(), gpu.upload(&w).unwrap());
         gpu.rmsnorm_rows_d(&x, hidden, &w, 1e-6, &out).unwrap();
@@ -76,13 +90,61 @@ fn linear_rows_matches_the_cpu() {
         let mut want = vec![0.0; rows * out];
         cpu.linear_out_by_in(&x, rows, inp, &w, out, None, &mut want)
             .unwrap();
-        let o = gpu.alloc(rows * out).unwrap();
-        let (x, w) = (gpu.upload(&x).unwrap(), gpu.upload(&w).unwrap());
-        gpu.linear_rows_d(&x, inp, &w, out, &o).unwrap();
-        let got = o.to_host_owned().unwrap();
-        assert_close(&format!("linear {rows}x{inp}->{out}"), &got, &want);
-        assert!(gpu.linear_rows_d(&x, inp + 1, &w, out, &o).is_err());
+        let x = gpu.upload(&x).unwrap();
+        for precision in [Precision::F32, Precision::F16] {
+            let w = gpu.place_rows_weight(&w, inp, out, precision).unwrap();
+            soil(&gpu, rows * out);
+            let o = gpu.alloc(rows * out).unwrap();
+            gpu.linear_rows_d(&x, &w, &o).unwrap();
+            let what = format!("linear {rows}x{inp}->{out} {:?}", w.precision());
+            // llama.cpp allows a backend's matrix product 5e-4.
+            let limit = match w.precision() {
+                Precision::F32 => 1e-7,
+                Precision::F16 => 1e-6,
+            };
+            assert_within(limit, &what, &o.to_host_owned().unwrap(), &want);
+            let short = gpu.alloc(rows * out + 1).unwrap();
+            assert!(gpu.linear_rows_d(&x, &w, &short).is_err());
+        }
+        assert!(
+            gpu.place_rows_weight(&w, inp + 1, out, Precision::F32)
+                .is_err()
+        );
     }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn weights_f16_cannot_hold_stay_f32() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let place = |w: &[f32]| gpu.place_rows_weight(w, 4, 1, Precision::F16).unwrap();
+    assert_eq!(place(&[1.0, 2.0, 7e4, 0.0]).precision(), Precision::F32);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn gates_match_the_cpu() {
+    let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
+    let mut gate: Vec<f32> = data(4096, 12).iter().map(|v| v * 6.0).collect();
+    gate.extend([0.0, -200.0, 200.0, -1e30]);
+    let up = data(gate.len(), 13);
+    let run = |silu: bool| {
+        let mut want = gate.clone();
+        soil(&gpu, gate.len());
+        let (g, u) = (gpu.upload(&gate).unwrap(), gpu.upload(&up).unwrap());
+        if silu {
+            cpu.silu_gate(&mut want, &up).unwrap();
+            gpu.silu_gate_d(&g, &u).unwrap();
+        } else {
+            cpu.gelu_gate(&mut want, &up).unwrap();
+            gpu.gelu_gate_d(&g, &u).unwrap();
+        }
+        // The CPU's GELU rounds to f16, as ggml's does.
+        let limit = if silu { 1e-12 } else { 5e-7 };
+        assert_within(limit, "gate", &g.to_host_owned().unwrap(), &want);
+    };
+    run(true);
+    run(false);
 }
 
 #[test]
@@ -123,6 +185,7 @@ fn attention_full_matches_the_cpu() {
                     .unwrap();
                 at += n;
             }
+            soil(&gpu, q.len());
             let out = gpu.alloc(q.len()).unwrap();
             let up = |x: &[f32]| gpu.upload(x).unwrap();
             let (q, k, v) = (up(&q), up(&k), up(&v));
@@ -157,15 +220,19 @@ fn encoder_op_timing() {
     for rows in [16, 128, 1024] {
         for (inp, out) in [(640, 2048), (2048, 640), (640, 1024), (640, 256)] {
             let x = gpu.upload(&data(rows * inp, 5)).unwrap();
-            let w = gpu.upload(&data(out * inp, 6)).unwrap();
+            let weight = data(out * inp, 6);
+            let w = gpu.upload(&weight).unwrap();
             let o = gpu.alloc(rows * out).unwrap();
             let shape = format!("{rows}x{inp}->{out}");
             time(&format!("linear_d {shape}"), &o, &|| {
                 gpu.linear_d(&x, rows, inp, &w, out, None, &o).unwrap()
             });
-            time(&format!("linear_rows_d {shape}"), &o, &|| {
-                gpu.linear_rows_d(&x, inp, &w, out, &o).unwrap()
-            });
+            for precision in [Precision::F32, Precision::F16] {
+                let w = gpu.place_rows_weight(&weight, inp, out, precision).unwrap();
+                time(&format!("{precision:?} {shape}"), &o, &|| {
+                    gpu.linear_rows_d(&x, &w, &o).unwrap()
+                });
+            }
         }
         let x = gpu.upload(&data(rows * 640, 7)).unwrap();
         let w = gpu.upload(&data(640, 8)).unwrap();

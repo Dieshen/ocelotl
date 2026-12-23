@@ -324,20 +324,21 @@ impl PplxEmbedModel {
 mod gpu {
     use super::*;
     use crate::embedding::{embed_in_batches, rope_tables};
+    use ocelotl_kernels::cubecl_backend::{Precision, RowsWeight};
     use ocelotl_kernels::{CubeClKernelBackend, DeviceTensor, KernelBackend};
 
     struct GpuLayer {
         attn_norm: DeviceTensor,
-        attn_q: DeviceTensor,
-        attn_k: DeviceTensor,
-        attn_v: DeviceTensor,
+        attn_q: RowsWeight,
+        attn_k: RowsWeight,
+        attn_v: RowsWeight,
         attn_q_norm: DeviceTensor,
         attn_k_norm: DeviceTensor,
-        attn_output: DeviceTensor,
+        attn_output: RowsWeight,
         ffn_norm: DeviceTensor,
-        ffn_gate: DeviceTensor,
-        ffn_up: DeviceTensor,
-        ffn_down: DeviceTensor,
+        ffn_gate: RowsWeight,
+        ffn_up: RowsWeight,
+        ffn_down: RowsWeight,
     }
 
     /// A Qwen3 embedder with all weights resident on the GPU.
@@ -352,24 +353,33 @@ mod gpu {
     impl PplxEmbedGpu {
         /// Load the GGUF on CPU, then upload every weight to GPU ordinal 0.
         pub fn load_from_gguf(path: &std::path::Path) -> Result<Self> {
+            Self::load_with_precision(path, Precision::F32)
+        }
+
+        /// [`Self::load_from_gguf`] with the linears in `precision`.
+        pub fn load_with_precision(path: &std::path::Path, precision: Precision) -> Result<Self> {
             let cpu = PplxEmbedModel::load_from_gguf(path)?;
             let backend = CubeClKernelBackend::new_gpu(0);
             let up = |v: &[f32]| backend.upload(v);
+            let place = |w: &PackedLinear| {
+                let (inputs, outputs) = (w.in_features(), w.out_features());
+                backend.place_rows_weight(&w.to_out_by_in(), inputs, outputs, precision)
+            };
             let output_norm = up(&cpu.output_norm)?;
             let mut layers = Vec::with_capacity(cpu.layers.len());
             for l in &cpu.layers {
                 layers.push(GpuLayer {
                     attn_norm: up(&l.attn_norm)?,
-                    attn_q: up(&l.attn_q.to_out_by_in())?,
-                    attn_k: up(&l.attn_k.to_out_by_in())?,
-                    attn_v: up(&l.attn_v.to_out_by_in())?,
+                    attn_q: place(&l.attn_q)?,
+                    attn_k: place(&l.attn_k)?,
+                    attn_v: place(&l.attn_v)?,
                     attn_q_norm: up(&l.attn_q_norm)?,
                     attn_k_norm: up(&l.attn_k_norm)?,
-                    attn_output: up(&l.attn_output.to_out_by_in())?,
+                    attn_output: place(&l.attn_output)?,
                     ffn_norm: up(&l.ffn_norm)?,
-                    ffn_gate: up(&l.ffn_gate.to_out_by_in())?,
-                    ffn_up: up(&l.ffn_up.to_out_by_in())?,
-                    ffn_down: up(&l.ffn_down.to_out_by_in())?,
+                    ffn_gate: place(&l.ffn_gate)?,
+                    ffn_up: place(&l.ffn_up)?,
+                    ffn_down: place(&l.ffn_down)?,
                 });
             }
             Ok(Self {
@@ -441,23 +451,22 @@ mod gpu {
             for layer in &self.layers {
                 // Attention.
                 b.rmsnorm_rows_d(&hidden, h, &layer.attn_norm, eps, &norm)?;
-                b.linear_rows_d(&norm, h, &layer.attn_q, q_dim, &q)?;
-                b.linear_rows_d(&norm, h, &layer.attn_k, kv_dim, &k)?;
-                b.linear_rows_d(&norm, h, &layer.attn_v, kv_dim, &v)?;
+                b.linear_rows_d(&norm, &layer.attn_q, &q)?;
+                b.linear_rows_d(&norm, &layer.attn_k, &k)?;
+                b.linear_rows_d(&norm, &layer.attn_v, &v)?;
                 b.rmsnorm_rows_d(&q, hd, &layer.attn_q_norm, eps, &qn)?;
                 b.rmsnorm_rows_d(&k, hd, &layer.attn_k_norm, eps, &kn)?;
                 b.rope_tables_d(&qn, &cos, &sin, hd, nq)?;
                 b.rope_tables_d(&kn, &cos, &sin, hd, nkv)?;
                 b.attention_full_d(&qn, &kn, &v, &spans, shape, &attn)?;
-                b.linear_rows_d(&attn, q_dim, &layer.attn_output, h, &o)?;
+                b.linear_rows_d(&attn, &layer.attn_output, &o)?;
                 b.add_inplace_d(&hidden, &o)?;
                 // SwiGLU.
                 b.rmsnorm_rows_d(&hidden, h, &layer.ffn_norm, eps, &norm)?;
-                b.linear_rows_d(&norm, h, &layer.ffn_gate, f, &gate)?;
-                b.linear_rows_d(&norm, h, &layer.ffn_up, f, &up)?;
-                b.silu_inplace_d(&gate)?;
-                b.mul_inplace_d(&gate, &up)?;
-                b.linear_rows_d(&gate, f, &layer.ffn_down, h, &o)?;
+                b.linear_rows_d(&norm, &layer.ffn_gate, &gate)?;
+                b.linear_rows_d(&norm, &layer.ffn_up, &up)?;
+                b.silu_gate_d(&gate, &up)?;
+                b.linear_rows_d(&gate, &layer.ffn_down, &o)?;
                 b.add_inplace_d(&hidden, &o)?;
             }
 
@@ -482,7 +491,9 @@ mod tests {
         let path = std::path::Path::new(&gguf);
         #[cfg(feature = "_gpu")]
         if std::env::var("OCELOTL_EMBED_GPU").is_ok() {
-            let model = PplxEmbedGpu::load_from_gguf(path).expect("GPU load");
+            let model =
+                PplxEmbedGpu::load_with_precision(path, crate::embedding::bench_precision())
+                    .expect("GPU load");
             return crate::embedding::dump_for_parity(|t| model.embed_batch(t));
         }
         let model = PplxEmbedModel::load_from_gguf(path).expect("load");
@@ -520,7 +531,11 @@ mod tests {
     #[ignore = "requires OCELOTL_PPLX_GGUF + OCELOTL_BENCH_TOKENS + a GPU"]
     fn pplx_embed_gpu_bench() {
         let gguf = std::env::var("OCELOTL_PPLX_GGUF").expect("set OCELOTL_PPLX_GGUF");
-        let model = PplxEmbedGpu::load_from_gguf(std::path::Path::new(&gguf)).expect("GPU load");
+        let model = PplxEmbedGpu::load_with_precision(
+            std::path::Path::new(&gguf),
+            crate::embedding::bench_precision(),
+        )
+        .expect("GPU load");
         crate::embedding::time_embeds("PPLX_GPU_BENCH", |t| model.embed_batch(t));
     }
 
