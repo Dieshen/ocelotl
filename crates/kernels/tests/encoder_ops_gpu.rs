@@ -42,6 +42,28 @@ fn assert_within(limit: f64, what: &str, got: &[f32], want: &[f32]) {
     assert!(nmse < limit, "{what}: NMSE {nmse:e}");
 }
 
+/// Whether this runtime multiplies Q8_0 weights as bytes. The others leave the
+/// inputs in floating point.
+const BYTES: bool = cfg!(any(
+    feature = "cubecl-vulkan",
+    feature = "cubecl-hip",
+    feature = "cubecl-cuda"
+));
+
+/// What Q8_0 weights are multiplied by there: each 32 inputs rounded to 127 steps of
+/// the largest.
+fn round_blocks(x: &[f32]) -> Vec<f32> {
+    x.chunks(32)
+        .flat_map(|block| {
+            let step = block.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 127.0;
+            block.iter().map(move |v| match step > 0.0 {
+                true => (v / step).round() * step,
+                false => 0.0,
+            })
+        })
+        .collect()
+}
+
 /// Leave NaN in the memory the next buffers will come from. Fresh device memory
 /// is zero, which hides a kernel that reads what it never wrote.
 fn soil(gpu: &CubeClKernelBackend, len: usize) {
@@ -175,7 +197,14 @@ fn linear_rows_matches_the_cpu() {
 fn q8_0_weights_match_their_f32_values() {
     let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
     // Rows on every tile, outputs and inputs off them.
-    for (rows, inp, out) in [(1, 32, 1), (17, 96, 33), (77, 640, 131), (300, 1024, 130)] {
+    for (rows, inp, out) in [
+        (1, 32, 1),
+        (16, 640, 33),
+        (15, 1024, 32),
+        (17, 96, 33),
+        (77, 640, 131),
+        (300, 1024, 130),
+    ] {
         // Every byte value, with scales of both signs' worth of exponents.
         let raw: Vec<u8> = (0..out * inp / 32)
             .flat_map(|b| {
@@ -187,7 +216,8 @@ fn q8_0_weights_match_their_f32_values() {
         let wide = ocelotl_kernels::q8_0::dequantize_rows(&raw);
         let x = data(rows * inp, 14);
         let mut want = vec![0.0; rows * out];
-        cpu.linear_out_by_in(&x, rows, inp, &wide, out, None, &mut want)
+        let seen = if BYTES { round_blocks(&x) } else { x.clone() };
+        cpu.linear_out_by_in(&seen, rows, inp, &wide, out, None, &mut want)
             .unwrap();
         let w = gpu.place_rows_q8_0(&raw, inp, out).unwrap();
         let x = gpu.upload(&x).unwrap();
@@ -198,6 +228,30 @@ fn q8_0_weights_match_their_f32_values() {
         assert_within(1e-6, &what, &o.to_host_owned().unwrap(), &want);
         assert!(gpu.place_rows_q8_0(&raw[1..], inp, out).is_err());
     }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn q8_0_keeps_broken_rows_broken_and_empty_rows_empty() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    // One output, the sum of 64 inputs times 0.5.
+    let block = [&half::f16::from_f32(0.5).to_le_bytes()[..], &[1; 32]].concat();
+    let w = gpu.place_rows_q8_0(&block.repeat(2), 64, 1).unwrap();
+    let mut x = vec![1.0; 6 * 64];
+    x[..64].fill(f32::NAN);
+    x[64 + 40] = f32::NAN;
+    x[2 * 64 + 3] = f32::INFINITY;
+    x[3 * 64..4 * 64].fill(0.0);
+    // Past f16, which the others round to.
+    let tiny = if BYTES { 1e-30 } else { 1e-3 };
+    x[4 * 64..5 * 64].fill(tiny);
+    let o = gpu.alloc(6).unwrap();
+    gpu.linear_rows_d(&gpu.upload(&x).unwrap(), &w, &o).unwrap();
+    let got = o.to_host_owned().unwrap();
+    assert!(got[..3].iter().all(|v| !v.is_finite()), "{got:?}");
+    assert_eq!(got[3], 0.0);
+    assert!((got[4] / (32.0 * tiny) - 1.0).abs() < 1e-3, "{got:?}");
+    assert!((got[5] - 32.0).abs() < 1e-3, "{got:?}");
 }
 
 #[test]

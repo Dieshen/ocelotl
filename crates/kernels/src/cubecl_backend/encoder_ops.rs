@@ -74,6 +74,22 @@ impl LinearTiles {
         }
     }
 
+    /// For [`linear_dot_kernel`], whose rows are `vectors` of sixteen bytes.
+    fn pick_bytes(rows: usize, vectors: usize) -> Self {
+        match rows {
+            // A long stage waits less often, unless its last pass is mostly
+            // empty: Harrier 270m's rows are 40 vectors.
+            0..=16 if vectors % Self::TINY.stage != 0 => Self {
+                stage: 8,
+                ..Self::TINY
+            },
+            0..=16 => Self::TINY,
+            17..=32 => Self::SHORT,
+            33..=256 => Self::MIDDLE,
+            _ => Self::LONG_SMALL,
+        }
+    }
+
     fn shared_bytes(self) -> usize {
         (self.block.0 + self.block.1) * self.stage * LANES * size_of::<f32>()
     }
@@ -95,6 +111,31 @@ fn group_count(op: &str, count: usize) -> Result<CubeCount> {
     Ok(CubeCount::Static(x, count.div_ceil(x), 1))
 }
 
+/// One workgroup for each block of a `rows` by `cols` output.
+fn tile_groups(rows: usize, cols: usize, block: (usize, usize)) -> Result<CubeCount> {
+    let groups = |n: usize, block: usize| {
+        u32::try_from(n.div_ceil(block))
+            .ok()
+            .filter(|n| *n <= 65_535)
+            .ok_or_else(|| {
+                cubecl_wgpu_err(format!("linear_rows_d: {n} is too many for one dispatch"))
+            })
+    };
+    Ok(CubeCount::Static(
+        groups(cols, block.1)?,
+        groups(rows, block.0)?,
+        1,
+    ))
+}
+
+/// Whether to multiply bytes: where [`dp4a`] becomes the hardware's instruction,
+/// and shared memory holds [`LinearTiles::pick_bytes`]. For WGSL, CubeCL spells
+/// it out, at half the speed of multiplying floats.
+fn has_byte_dot(client: &Client) -> bool {
+    matches!(client.name(), "wgpu<spirv>" | "cuda" | "hip")
+        && client.properties().hardware.max_shared_memory_size >= 32 * 1024
+}
+
 /// The arithmetic of a [`RowsWeight`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Precision {
@@ -113,7 +154,7 @@ pub struct RowsWeight {
     scales: Option<cubecl::server::Handle>,
     in_features: usize,
     out_features: usize,
-    /// Of the values once in shared memory.
+    /// Of the values once in shared memory, where they are not bytes.
     precision: Precision,
 }
 
@@ -463,7 +504,8 @@ impl CubeClKernelBackend {
         Ok(())
     }
 
-    /// `linear_d` without a bias, reading four values per load.
+    /// `linear_d` without a bias, reading four values per load. With Q8_0 weights
+    /// it rounds `x` to 8 bits as well, except on WGSL.
     pub fn linear_rows_d(
         &self,
         x: &DeviceTensor,
@@ -484,12 +526,9 @@ impl CubeClKernelBackend {
         let hardware = &x.client.properties().hardware;
         let LinearTiles { block, tile, stage } =
             LinearTiles::pick(rows, hardware.max_shared_memory_size, weight.precision);
-        let groups = |n: usize, block: usize| {
-            u32::try_from(n.div_ceil(block))
-                .ok()
-                .filter(|n| *n <= 65_535)
-                .ok_or_else(|| cubecl_wgpu_err(format!("{OP}: {n} is too many for one dispatch")))
-        };
+        if let Some(scales) = weight.scales.as_ref().filter(|_| has_byte_dot(&x.client)) {
+            return linear_rows_dot(x, weight, scales, rows, out);
+        }
         let (down, across) = (block.0 / tile.0, block.1 / tile.1);
         let (values, blocks) = (
             in_features * out_features,
@@ -511,7 +550,7 @@ impl CubeClKernelBackend {
             match weight.precision {
                 Precision::F32 => linear_rows_kernel::launch_unchecked::<f32>(
                     &x.client,
-                    CubeCount::Static(groups(out_features, block.1)?, groups(rows, block.0)?, 1),
+                    tile_groups(rows, out_features, block)?,
                     CubeDim::new_2d(across as u32, down as u32),
                     LANES,
                     BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
@@ -532,7 +571,7 @@ impl CubeClKernelBackend {
                 ),
                 Precision::F16 => linear_rows_kernel::launch_unchecked::<f16>(
                     &x.client,
-                    CubeCount::Static(groups(out_features, block.1)?, groups(rows, block.0)?, 1),
+                    tile_groups(rows, out_features, block)?,
                     CubeDim::new_2d(across as u32, down as u32),
                     LANES,
                     BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
@@ -693,6 +732,66 @@ impl CubeClKernelBackend {
         swap(out, output);
         Ok(())
     }
+}
+
+/// [`CubeClKernelBackend::linear_rows_d`] for Q8_0 weights where bytes multiply
+/// fast: round the inputs to 8 bits too, in blocks of 32. `out` has been checked
+/// to hold `rows` rows.
+fn linear_rows_dot(
+    x: &WgpuDeviceBuffer,
+    weight: &RowsWeight,
+    scales: &cubecl::server::Handle,
+    rows: usize,
+    out: &WgpuDeviceBuffer,
+) -> Result<()> {
+    let (in_features, out_features) = (weight.in_features, weight.out_features);
+    let vectors = in_features / (LANES * LANES);
+    let LinearTiles { block, tile, stage } = LinearTiles::pick_bytes(rows, vectors);
+    let (down, across) = (block.0 / tile.0, block.1 / tile.1);
+    let (blocks, weights) = (x.len_f32 / QK8_0, in_features * out_features);
+    let client = &x.client;
+    let bytes = client.empty(x.len_f32);
+    let x_scales = client.empty(blocks * size_of::<f32>());
+    let output = client.empty(size_of::<f32>() * out.len_f32);
+    // SAFETY: each length is what its buffer holds, and the kernels bound every
+    // block, row and output they read or write.
+    unsafe {
+        round_rows_kernel::launch_unchecked(
+            client,
+            cell_count(blocks)?,
+            cell_dim(),
+            LANES,
+            BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+            BufferArg::from_raw_parts(bytes.clone(), x.len_f32 / LANES),
+            BufferArg::from_raw_parts(x_scales.clone(), blocks),
+            blocks,
+        );
+        linear_dot_kernel::launch_unchecked(
+            client,
+            tile_groups(rows, out_features, block)?,
+            CubeDim::new_2d(across as u32, down as u32),
+            LANES,
+            BufferArg::from_raw_parts(bytes, x.len_f32 / LANES),
+            BufferArg::from_raw_parts(x_scales, blocks),
+            BufferArg::from_raw_parts(weight.handle.clone(), weights / LANES),
+            BufferArg::from_raw_parts(scales.clone(), weights / QK8_0),
+            BufferArg::from_raw_parts(output.clone(), out.len_f32),
+            rows,
+            vectors,
+            out_features,
+            block.0,
+            block.1,
+            tile.0,
+            tile.1,
+            down * across,
+            stage,
+            // CubeCL spells the dot out for LLVM, which then takes seconds a
+            // pipeline to compile this unrolled, for code that is no faster.
+            client.name() != "hip",
+        );
+    }
+    swap(out, output);
+    Ok(())
 }
 
 /// Up to this many rows a causal text is attended by [`few_rows_attention`].
@@ -1149,6 +1248,186 @@ fn gelu_gate_columns_kernel<N: Size>(
         terminate!();
     }
     out[i] = gelu_tanh(gate[i]) * table[i / width * stride + offset + i % width];
+}
+
+/// Round each 32 values to signed bytes, four to a word, with one scale.
+#[cube(launch_unchecked)]
+fn round_rows_kernel<N: Size>(
+    x: &[Vector<f32, N>],
+    bytes: &mut [Vector<i32, N>],
+    scales: &mut [f32],
+    blocks: usize,
+) {
+    let block = ABSOLUTE_POS;
+    if block < blocks {
+        let mut values = Array::<Vector<f32, N>>::new(QK8_0 / LANES);
+        let mut most = f32::new(0.0);
+        let mut total = f32::new(0.0);
+        #[unroll]
+        for i in 0..QK8_0 / LANES {
+            let v = x[block * (QK8_0 / LANES) + i];
+            values[i] = v;
+            #[unroll]
+            for lane in 0..LANES {
+                let a = v.extract(lane).abs();
+                most = most.max(a);
+                total += a;
+            }
+        }
+        let scale = most / 127.0;
+        let mut inverse = f32::new(0.0);
+        if scale > 0.0 {
+            inverse = 1.0 / scale;
+        }
+        // `max` may drop a NaN, which would turn a broken row into zeros.
+        scales[block] = select(total <= f32::new(f32::MAX), scale, total);
+        #[unroll]
+        for half in 0..2usize {
+            let mut packed = Vector::<i32, N>::new(0);
+            #[unroll]
+            for word in 0..LANES {
+                let v = values[half * LANES + word];
+                let mut bits = 0i32;
+                #[unroll]
+                for lane in 0..LANES {
+                    let q = i32::cast_from((v.extract(lane) * inverse).round());
+                    bits |= (q & 0xff) << (lane as i32 * 8);
+                }
+                packed.insert(word, bits);
+            }
+            bytes[block * 2 + half] = packed;
+        }
+    }
+}
+
+/// [`linear_rows_kernel`] on bytes. A vector here holds sixteen values, and
+/// every two of them share a scale.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn linear_dot_kernel<N: Size>(
+    x: &[Vector<i32, N>],
+    x_scales: &[f32],
+    weight: &[Vector<i32, N>],
+    w_scales: &[f32],
+    output: &mut [f32],
+    rows: usize,
+    #[comptime] in_vectors: usize,
+    #[comptime] out_features: usize,
+    #[comptime] block_rows: usize,
+    #[comptime] block_cols: usize,
+    #[comptime] tile_rows: usize,
+    #[comptime] tile_cols: usize,
+    #[comptime] threads: usize,
+    #[comptime] stage: usize,
+    #[comptime] unrolled: bool,
+) {
+    let tid = UNIT_POS as usize;
+    let row0 = CUBE_POS_Y as usize * block_rows;
+    let col0 = CUBE_POS_X as usize * block_cols;
+    let my_row = UNIT_POS_Y as usize * tile_rows;
+    let my_col = UNIT_POS_X as usize * tile_cols;
+    let pairs = stage / 2;
+    let mut xs = Shared::<[Vector<i32, N>]>::new_slice(block_rows * stage);
+    let mut ws = Shared::<[Vector<i32, N>]>::new_slice(block_cols * stage);
+    let mut xf = Shared::<[f32]>::new_slice(block_rows * stage / 2);
+    let mut wf = Shared::<[f32]>::new_slice(block_cols * stage / 2);
+    let mut acc = Array::<f32>::new(tile_rows * tile_cols);
+    #[unroll]
+    for i in 0..tile_rows * tile_cols {
+        acc[i] = f32::new(0.0);
+    }
+    for step in 0..in_vectors.div_ceil(stage) {
+        #[unroll]
+        for l in 0..(block_rows * stage).div_ceil(threads) {
+            let e = tid + l * threads;
+            if e < block_rows * stage {
+                let (line, k) = (e / stage, step * stage + e % stage);
+                let mut value = Vector::new(0i32);
+                if k < in_vectors && row0 + line < rows {
+                    value = x[(row0 + line) * in_vectors + k];
+                }
+                xs[staged(e % stage, line, block_rows, tile_rows)] = value;
+            }
+        }
+        #[unroll]
+        for l in 0..(block_cols * stage).div_ceil(threads) {
+            let e = tid + l * threads;
+            if e < block_cols * stage {
+                let (line, k) = (e / stage, step * stage + e % stage);
+                let mut value = Vector::new(0i32);
+                if k < in_vectors && col0 + line < out_features {
+                    value = weight[(col0 + line) * in_vectors + k];
+                }
+                ws[staged(e % stage, line, block_cols, tile_cols)] = value;
+            }
+        }
+        #[unroll]
+        for l in 0..(block_rows * stage / 2).div_ceil(threads) {
+            let e = tid + l * threads;
+            if e < block_rows * stage / 2 {
+                let (line, k) = (e / pairs, step * pairs + e % pairs);
+                let mut value = f32::new(0.0);
+                if k < in_vectors / 2 && row0 + line < rows {
+                    value = x_scales[(row0 + line) * (in_vectors / 2) + k];
+                }
+                xf[staged(e % pairs, line, block_rows, tile_rows)] = value;
+            }
+        }
+        #[unroll]
+        for l in 0..(block_cols * stage / 2).div_ceil(threads) {
+            let e = tid + l * threads;
+            if e < block_cols * stage / 2 {
+                let (line, k) = (e / pairs, step * pairs + e % pairs);
+                let mut value = f32::new(0.0);
+                if k < in_vectors / 2 && col0 + line < out_features {
+                    value = w_scales[(col0 + line) * (in_vectors / 2) + k];
+                }
+                wf[staged(e % pairs, line, block_cols, tile_cols)] = value;
+            }
+        }
+        sync_cube();
+        #[unroll(unrolled)]
+        for pair in 0..stage / 2 {
+            let mut wr = Array::<Vector<i32, N>>::new(tile_cols * 2);
+            let mut wk = Array::<f32>::new(tile_cols);
+            #[unroll]
+            for j in 0..tile_cols {
+                wr[j * 2] = ws[staged(pair * 2, my_col + j, block_cols, tile_cols)];
+                wr[j * 2 + 1] = ws[staged(pair * 2 + 1, my_col + j, block_cols, tile_cols)];
+                wk[j] = wf[staged(pair, my_col + j, block_cols, tile_cols)];
+            }
+            #[unroll]
+            for i in 0..tile_rows {
+                let x0 = xs[staged(pair * 2, my_row + i, block_rows, tile_rows)];
+                let x1 = xs[staged(pair * 2 + 1, my_row + i, block_rows, tile_rows)];
+                let xk = xf[staged(pair, my_row + i, block_rows, tile_rows)];
+                #[unroll]
+                for j in 0..tile_cols {
+                    let (w0, w1) = (wr[j * 2], wr[j * 2 + 1]);
+                    let mut sum = 0i32;
+                    #[unroll]
+                    for lane in 0..LANES {
+                        sum = dp4a(x0.extract(lane), w0.extract(lane), sum);
+                        sum = dp4a(x1.extract(lane), w1.extract(lane), sum);
+                    }
+                    let at = i * tile_cols + j;
+                    acc[at] = fma(f32::cast_from(sum), xk * wk[j], acc[at]);
+                }
+            }
+        }
+        sync_cube();
+    }
+    #[unroll]
+    for i in 0..tile_rows {
+        #[unroll]
+        for j in 0..tile_cols {
+            let row = row0 + my_row + i;
+            let col = col0 + my_col + j;
+            if row < rows && col < out_features {
+                output[row * out_features + col] = acc[i * tile_cols + j];
+            }
+        }
+    }
 }
 
 /// `gate[i] = activation(gate[i]) * up[i]`.
