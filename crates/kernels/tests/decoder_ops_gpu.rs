@@ -104,40 +104,40 @@ fn causal_attention_matches_the_cpu() {
 #[ignore = "needs a GPU"]
 fn elementwise_decoder_ops_match_the_cpu() {
     let gpu = CubeClKernelBackend::new_gpu(0);
-    // Within +-3 the curve is far from both its asymptotes; wider inputs would
-    // bury an error in it under values GELU passes through.
-    let mut x = data(3000, 4, 3.0);
+    let up = |x: &[f32]| gpu.upload(x).unwrap();
+    // A GELU'd gate times some columns of a table. Within +-3 the curve is far
+    // from both its asymptotes; wider inputs would bury an error in it under
+    // values GELU passes through, so those are checked one by one.
+    let (rows, width, stride, offset) = (300, 8, 32, 20);
+    let mut x = data((rows - 1) * width, 4, 3.0);
     x.extend([0.0, -0.0, 9.99, -9.99, 10.0, -10.0, 5.0e4, -5.0e4]);
-    let mut want = x.clone();
-    mlp::gelu_tanh_inplace(&mut want);
-    let t = gpu.upload(&x).unwrap();
-    gpu.gelu_tanh_inplace_d(&t).unwrap();
-    // Leave the large pass-through values out: they would swamp the NMSE.
-    let got = t.to_host_owned().unwrap();
-    assert_nmse("gelu_tanh", &got[..3000], &want[..3000], NMSE_GELU);
-    for (g, w) in got[3000..].iter().zip(&want[3000..]) {
-        assert!((g - w).abs() <= 1e-2, "gelu_tanh edge: {g} vs {w}");
+    let table = data(rows * stride, 6, 1.0);
+    let mut curve = x.clone();
+    mlp::gelu_tanh_inplace(&mut curve);
+    let want: Vec<f32> = (0..rows * width)
+        .map(|i| curve[i] * table[i / width * stride + offset + i % width])
+        .collect();
+    let (gate, columns) = (up(&x), up(&table));
+    gpu.gelu_gate_columns_d(&gate, rows, &columns, stride, offset)
+        .unwrap();
+    let got = gate.to_host_owned().unwrap();
+    let inside = (rows - 1) * width;
+    assert_nmse("gelu gate", &got[..inside], &want[..inside], NMSE_GELU);
+    for (g, w) in got[inside..].iter().zip(&want[inside..]) {
+        assert!((g - w).abs() <= 1e-2, "gelu gate edge: {g} vs {w}");
+    }
+    for bad in [offset + 3, stride - 4] {
+        let result = gpu.gelu_gate_columns_d(&gate, rows, &columns, stride, bad);
+        assert!(result.is_err(), "column {bad}");
     }
 
-    let (rows, width, stride, offset) = (300, 7, 29, 20);
-    let (x, table) = (data(rows * width, 5, 1.0), data(rows * stride, 6, 1.0));
-    let want: Vec<f32> = (0..rows * width)
-        .map(|i| x[i] * table[i / width * stride + offset + i % width] * 0.3)
-        .collect();
-    let (t, tt) = (gpu.upload(&x).unwrap(), gpu.upload(&table).unwrap());
-    gpu.mul_columns_inplace_d(&t, rows, &tt, stride, offset)
-        .unwrap();
-    gpu.scale_inplace_d(&t, 0.3).unwrap();
-    assert_nmse(
-        "mul_columns then scale",
-        &t.to_host_owned().unwrap(),
-        &want,
-        NMSE_DEFAULT,
-    );
-    assert!(
-        gpu.mul_columns_inplace_d(&t, rows, &tt, stride, offset + 3)
-            .is_err()
-    );
+    let (a, b) = (data(3000, 5, 1.0), data(3000, 7, 1.0));
+    let want: Vec<f32> = a.iter().zip(&b).map(|(a, b)| (a + b) * 0.3).collect();
+    let sum = up(&a);
+    gpu.add_scale_inplace_d(&sum, &up(&b), 0.3).unwrap();
+    let got = sum.to_host_owned().unwrap();
+    assert_nmse("add then scale", &got, &want, NMSE_DEFAULT);
+    assert!(gpu.add_scale_inplace_d(&sum, &up(&b[1..]), 0.3).is_err());
 }
 
 #[test]

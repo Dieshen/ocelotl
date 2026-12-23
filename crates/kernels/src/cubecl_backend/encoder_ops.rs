@@ -175,15 +175,9 @@ impl CubeClKernelBackend {
         const OP: &str = "rmsnorm_rows_d";
         let (x, out) = (resident(OP, "x", x)?, resident(OP, "out", out)?);
         let weight = resident(OP, "weight", weight)?;
-        if hidden == 0 || x.len_f32 == 0 || x.len_f32 % hidden != 0 {
-            return Err(cubecl_wgpu_err(format!(
-                "{OP}: {} values are not rows of {hidden}",
-                x.len_f32
-            )));
-        }
+        let rows = whole_rows(OP, x, hidden)?;
         check_len(OP, "weight", weight, Some(hidden))?;
         check_len(OP, "out", out, Some(x.len_f32))?;
-        let rows = x.len_f32 / hidden;
         let output = x.client.empty(size_of::<f32>() * out.len_f32);
         // SAFETY: lengths were checked above and the kernel stops past `rows`.
         unsafe {
@@ -200,6 +194,152 @@ impl CubeClKernelBackend {
             );
         }
         swap(out, output);
+        Ok(())
+    }
+
+    /// `rmsnorm_rows_d`, with the normalized rows added to `residual`.
+    pub fn rmsnorm_add_d(
+        &self,
+        x: &DeviceTensor,
+        hidden: usize,
+        weight: &DeviceTensor,
+        eps: f32,
+        residual: &DeviceTensor,
+    ) -> Result<()> {
+        const OP: &str = "rmsnorm_add_d";
+        let (x, residual) = (resident(OP, "x", x)?, resident(OP, "residual", residual)?);
+        let weight = resident(OP, "weight", weight)?;
+        let rows = whole_rows(OP, x, hidden)?;
+        check_len(OP, "weight", weight, Some(hidden))?;
+        check_len(OP, "residual", residual, Some(x.len_f32))?;
+        let output = x.client.empty(size_of::<f32>() * x.len_f32);
+        // SAFETY: lengths were checked above and the kernel stops past `rows`.
+        unsafe {
+            rmsnorm_add_kernel::launch_unchecked(
+                &x.client,
+                group_count(OP, rows)?,
+                CubeDim::new_1d(NORM_THREADS),
+                BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(weight.clone_handle(), hidden),
+                BufferArg::from_raw_parts(residual.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(output.clone(), x.len_f32),
+                rows,
+                hidden,
+                eps,
+            );
+        }
+        swap(residual, output);
+        Ok(())
+    }
+
+    /// `rmsnorm_rows_d` written into `out` from value `offset` on, leaving the
+    /// rest of it, as a cache wants. With `rope`, the tables of
+    /// `rope_tables_d` and the heads of a position, the rows are rotated too.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_into_d(
+        &self,
+        x: &DeviceTensor,
+        hidden: usize,
+        weight: &DeviceTensor,
+        eps: f32,
+        rope: Option<(&DeviceTensor, &DeviceTensor, usize)>,
+        out: &DeviceTensor,
+        offset: usize,
+    ) -> Result<()> {
+        const OP: &str = "rmsnorm_into_d";
+        let (x, out) = (resident(OP, "x", x)?, resident(OP, "out", out)?);
+        let weight = resident(OP, "weight", weight)?;
+        let rows = whole_rows(OP, x, hidden)?;
+        check_len(OP, "weight", weight, Some(hidden))?;
+        if offset
+            .checked_add(x.len_f32)
+            .is_none_or(|n| n > out.len_f32)
+        {
+            return Err(cubecl_wgpu_err(format!(
+                "{OP}: {} values at {offset} of {}",
+                x.len_f32, out.len_f32
+            )));
+        }
+        let (cos, sin, heads) = match rope {
+            Some((cos, sin, heads)) => {
+                let (cos, sin) = (resident(OP, "cos", cos)?, resident(OP, "sin", sin)?);
+                if heads == 0 || hidden % 2 != 0 {
+                    return Err(cubecl_wgpu_err(format!("{OP}: {heads} heads of {hidden}")));
+                }
+                let needed = rows.div_ceil(heads) * hidden / 2;
+                for (name, table) in [("cos", cos), ("sin", sin)] {
+                    if table.len_f32 < needed {
+                        check_len(OP, name, table, Some(needed))?;
+                    }
+                }
+                (cos, sin, heads)
+            }
+            // Not read, but every binding needs a buffer.
+            None => (weight, weight, 1),
+        };
+        // SAFETY: lengths were checked above and the kernel stops past `rows`.
+        unsafe {
+            rmsnorm_into_kernel::launch_unchecked(
+                &x.client,
+                group_count(OP, rows)?,
+                CubeDim::new_1d(NORM_THREADS),
+                BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(weight.clone_handle(), hidden),
+                BufferArg::from_raw_parts(cos.clone_handle(), cos.len_f32),
+                BufferArg::from_raw_parts(sin.clone_handle(), sin.len_f32),
+                BufferArg::from_raw_parts(out.clone_handle(), out.len_f32),
+                rows,
+                offset,
+                hidden,
+                heads,
+                rope.is_some(),
+                eps,
+            );
+        }
+        Ok(())
+    }
+
+    /// `gate[r][c] = gelu(gate[r][c]) * table[r][offset + c]`, for a table of
+    /// `stride` columns. Widths and `offset` are multiples of four.
+    pub fn gelu_gate_columns_d(
+        &self,
+        gate: &DeviceTensor,
+        rows: usize,
+        table: &DeviceTensor,
+        stride: usize,
+        offset: usize,
+    ) -> Result<()> {
+        const OP: &str = "gelu_gate_columns_d";
+        let (gate, table) = (resident(OP, "gate", gate)?, resident(OP, "table", table)?);
+        let width = gate.len_f32.checked_div(rows).unwrap_or(0);
+        if width == 0
+            || gate.len_f32 != rows * width
+            || offset + width > stride
+            || [width, stride, offset].iter().any(|n| n % LANES != 0)
+        {
+            return Err(cubecl_wgpu_err(format!(
+                "{OP}: {rows} rows of {} values at column {offset} of {stride}",
+                gate.len_f32
+            )));
+        }
+        check_len(OP, "table", table, rows.checked_mul(stride))?;
+        let output = gate.client.empty(size_of::<f32>() * gate.len_f32);
+        // SAFETY: the column window was checked to lie inside each table row.
+        unsafe {
+            gelu_gate_columns_kernel::launch_unchecked(
+                &gate.client,
+                cell_count(gate.len_f32 / LANES)?,
+                cell_dim(),
+                LANES,
+                BufferArg::from_raw_parts(gate.clone_handle(), gate.len_f32),
+                BufferArg::from_raw_parts(table.clone_handle(), table.len_f32),
+                BufferArg::from_raw_parts(output.clone(), gate.len_f32),
+                width / LANES,
+                stride / LANES,
+                offset / LANES,
+            );
+        }
+        swap(gate, output);
         Ok(())
     }
 
@@ -739,22 +879,28 @@ fn few_rows_values_kernel<N: Size>(
     }
 }
 
-/// One workgroup per row. Each thread sums the squares of a strided slice and
-/// the partials are summed by halving, as in `layer_norm_row_f32`.
-#[cube(launch_unchecked)]
-fn rmsnorm_rows_kernel(
-    x: &[f32],
-    weight: &[f32],
-    output: &mut [f32],
-    rows: usize,
-    #[comptime] hidden: usize,
-    eps: f32,
-) {
-    let row = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
-    if row >= rows {
-        terminate!();
+/// The rows of `hidden` values in `x`, which must be whole.
+fn whole_rows(op: &str, x: &WgpuDeviceBuffer, hidden: usize) -> Result<usize> {
+    if hidden == 0 || x.len_f32 == 0 || x.len_f32 % hidden != 0 {
+        return Err(cubecl_wgpu_err(format!(
+            "{op}: {} values are not rows of {hidden}",
+            x.len_f32
+        )));
     }
-    let start = row * hidden;
+    Ok(x.len_f32 / hidden)
+}
+
+/// The row a cube of the norm kernels works on.
+#[cube]
+fn cube_row() -> usize {
+    CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize
+}
+
+/// `1 / rms` of the row at `start`. Each thread of the cube sums the squares of
+/// a strided slice and the partials are summed by halving, as in
+/// `layer_norm_row_f32`.
+#[cube]
+fn inverse_rms(x: &[f32], start: usize, #[comptime] hidden: usize, eps: f32) -> f32 {
     let tid = UNIT_POS as usize;
     let threads = CUBE_DIM as usize;
     let mut sums = Shared::<[f32]>::new_slice(64usize);
@@ -766,9 +912,88 @@ fn rmsnorm_rows_kernel(
     sums[tid] = sum;
     sync_cube();
     tree_sum_shared(&mut sums, tid, threads);
-    let inv_rms = f32::new(1.0) / f32::sqrt(sums[0] / f32::cast_from(hidden as u32) + eps);
-    for c in range_stepped(tid, hidden, threads) {
-        output[start + c] = x[start + c] * inv_rms * weight[c];
+    f32::new(1.0) / f32::sqrt(sums[0] / f32::cast_from(hidden as u32) + eps)
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn rmsnorm_add_kernel(
+    x: &[f32],
+    weight: &[f32],
+    residual: &[f32],
+    output: &mut [f32],
+    rows: usize,
+    #[comptime] hidden: usize,
+    eps: f32,
+) {
+    let row = cube_row();
+    if row >= rows {
+        terminate!();
+    }
+    let start = row * hidden;
+    let inv = inverse_rms(x, start, hidden, eps);
+    for c in range_stepped(UNIT_POS as usize, hidden, CUBE_DIM as usize) {
+        output[start + c] = residual[start + c] + x[start + c] * inv * weight[c];
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn rmsnorm_into_kernel(
+    x: &[f32],
+    weight: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    output: &mut [f32],
+    rows: usize,
+    offset: usize,
+    #[comptime] hidden: usize,
+    #[comptime] heads: usize,
+    #[comptime] rotate: bool,
+    eps: f32,
+) {
+    let row = cube_row();
+    if row >= rows {
+        terminate!();
+    }
+    let start = row * hidden;
+    let inv = inverse_rms(x, start, hidden, eps);
+    if rotate {
+        // As `rope_tables_rows_f32`: value c turns with value half + c.
+        let half = hidden / 2;
+        let angles = row / heads * half;
+        for c in range_stepped(UNIT_POS as usize, half, CUBE_DIM as usize) {
+            let low = x[start + c] * inv * weight[c];
+            let high = x[start + half + c] * inv * weight[half + c];
+            let (cos, sin) = (cos[angles + c], sin[angles + c]);
+            output[offset + start + c] = low * cos - high * sin;
+            output[offset + start + half + c] = low * sin + high * cos;
+        }
+    } else {
+        for c in range_stepped(UNIT_POS as usize, hidden, CUBE_DIM as usize) {
+            output[offset + start + c] = x[start + c] * inv * weight[c];
+        }
+    }
+}
+
+/// One workgroup per row.
+#[cube(launch_unchecked)]
+fn rmsnorm_rows_kernel(
+    x: &[f32],
+    weight: &[f32],
+    output: &mut [f32],
+    rows: usize,
+    #[comptime] hidden: usize,
+    eps: f32,
+) {
+    let row = cube_row();
+    if row >= rows {
+        terminate!();
+    }
+    let start = row * hidden;
+    let inv = inverse_rms(x, start, hidden, eps);
+    for c in range_stepped(UNIT_POS as usize, hidden, CUBE_DIM as usize) {
+        output[start + c] = x[start + c] * inv * weight[c];
     }
 }
 
@@ -895,6 +1120,37 @@ fn linear_rows_kernel<W: Float, N: Size>(
     }
 }
 
+/// `0.5 v (1 + tanh(sqrt(2/pi) (v + 0.044715 v^3)))`.
+#[cube]
+fn gelu_tanh<N: Size>(v: Vector<f32, N>) -> Vector<f32, N> {
+    let one = Vector::new(1.0);
+    // tanh saturates long before 10; past it some drivers overflow to NaN.
+    let (low, high) = (Vector::<f32, N>::new(-10.0), Vector::<f32, N>::new(10.0));
+    let z = <Vector<f32, N> as FloatOps>::clamp(v, low, high);
+    let cubic = one + Vector::new(0.044_715) * z * z;
+    let t = Vector::tanh(Vector::new(0.797_884_6) * z * cubic);
+    // `1 + t` need not be exactly 0, so bound what it multiplies too.
+    let v = <Vector<f32, N> as FloatOps>::max(v, low);
+    Vector::new(0.5) * v * (one + t)
+}
+
+/// Widths in vectors.
+#[cube(launch_unchecked)]
+fn gelu_gate_columns_kernel<N: Size>(
+    gate: &[Vector<f32, N>],
+    table: &[Vector<f32, N>],
+    out: &mut [Vector<f32, N>],
+    width: usize,
+    stride: usize,
+    offset: usize,
+) {
+    let i = ABSOLUTE_POS;
+    if i >= out.len() {
+        terminate!();
+    }
+    out[i] = gelu_tanh(gate[i]) * table[i / width * stride + offset + i % width];
+}
+
 /// `gate[i] = activation(gate[i]) * up[i]`.
 #[cube(launch_unchecked)]
 fn gate_kernel<N: Size>(
@@ -910,14 +1166,7 @@ fn gate_kernel<N: Size>(
     let v = gate[i];
     let one = Vector::new(1.0);
     if gelu {
-        // tanh saturates long before 10; past it some drivers overflow to NaN.
-        let (low, high) = (Vector::<f32, N>::new(-10.0), Vector::<f32, N>::new(10.0));
-        let z = <Vector<f32, N> as FloatOps>::clamp(v, low, high);
-        let cubic = one + Vector::new(0.044_715) * z * z;
-        let t = Vector::tanh(Vector::new(0.797_884_6) * z * cubic);
-        // `1 + t` need not be exactly 0, so bound what it multiplies too.
-        let v = <Vector<f32, N> as FloatOps>::max(v, low);
-        out[i] = Vector::new(0.5) * v * (one + t) * up[i];
+        out[i] = gelu_tanh(v) * up[i];
     } else {
         // Below -88 silu is 0 to f32 precision and `exp(-v)` overflows.
         let z = <Vector<f32, N> as FloatOps>::max(v, Vector::<f32, N>::new(-88.0));

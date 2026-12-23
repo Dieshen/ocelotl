@@ -518,8 +518,7 @@ impl Gemma4DeviceModel {
             tokens,
             (epl as f32).sqrt(),
         )?)?;
-        b.add_inplace_d(&per_layer_inputs, &token_inputs)?;
-        b.scale_inplace_d(&per_layer_inputs, 1.0 / 2.0_f32.sqrt())?;
+        b.add_scale_inplace_d(&per_layer_inputs, &token_inputs, 1.0 / 2.0_f32.sqrt())?;
 
         let rope = |host: &HostRope| -> Result<RopeTables> {
             let here = past * host.half..(past + rows) * host.half;
@@ -550,7 +549,7 @@ impl Gemma4DeviceModel {
 
     /// Run one layer on `hidden` in place. `kv` is what a layer that shares
     /// reads, or the cache that one with its own adds to and reads; without it,
-    /// that layer sees only these rows. Returns the keys and values it made.
+    /// that layer sees only these rows and returns the keys and values it made.
     #[doc(hidden)]
     pub fn layer(
         &self,
@@ -582,22 +581,37 @@ impl Gemma4DeviceModel {
 
         let normed = norm(hidden, h, &layer.attn_norm)?;
         observe("attn_norm", &normed)?;
-        let q = norm(&project(&normed, &layer.q)?, head_dim, &layer.q_norm)?;
-        b.rope_tables_d(&q, &rope.cos, &rope.sin, head_dim, q_heads)?;
+        let turn = |heads| Some((&rope.cos, &rope.sin, heads));
+        let q = b.alloc(rows * q_heads * head_dim)?;
+        let projected = project(&normed, &layer.q)?;
+        b.rmsnorm_into_d(
+            &projected,
+            head_dim,
+            &layer.q_norm,
+            eps,
+            turn(q_heads),
+            &q,
+            0,
+        )?;
         observe("Qcur_pos", &q)?;
         let produced = match &layer.kv {
             Some(own) => {
-                let k = norm(&project(&normed, &own.k)?, head_dim, &own.k_norm)?;
-                b.rope_tables_d(&k, &rope.cos, &rope.sin, head_dim, kv_heads)?;
-                observe("Kcur_pos", &k)?;
-                let v = norm(&project(&normed, &own.v)?, head_dim, &own.v_norm)?;
-                observe("Vcur_normed", &v)?;
-                if let Some(cache) = kv {
-                    let at = prompt.past * kv_heads * head_dim;
-                    b.copy_into_d(&k, &cache.k, at)?;
-                    b.copy_into_d(&v, &cache.v, at)?;
-                }
-                Some(DeviceKv { k, v })
+                let (k, v) = (project(&normed, &own.k)?, project(&normed, &own.v)?);
+                let fresh = match kv {
+                    Some(_) => None,
+                    None => Some(DeviceKv {
+                        k: b.alloc(k.len())?,
+                        v: b.alloc(v.len())?,
+                    }),
+                };
+                let into = kv.or(fresh.as_ref()).expect("one of the two");
+                let at = prompt.past * kv_heads * head_dim;
+                let (k_norm, v_norm) = (&own.k_norm, &own.v_norm);
+                b.rmsnorm_into_d(&k, head_dim, k_norm, eps, turn(kv_heads), &into.k, at)?;
+                observe("Kcur_pos", &into.k)?;
+                b.rmsnorm_into_d(&v, head_dim, v_norm, eps, None, &into.v, at)?;
+                observe("Vcur_normed", &into.v)?;
+                fresh
             }
             None => None,
         };
@@ -626,32 +640,26 @@ impl Gemma4DeviceModel {
             &attn,
         )?;
         observe("kqv_out", &attn)?;
-        let post = norm(&project(&attn, &layer.o)?, h, &layer.attn_post_norm)?;
-        observe("attn_post_norm", &post)?;
-        b.add_inplace_d(hidden, &post)?;
+        let post = project(&attn, &layer.o)?;
+        b.rmsnorm_add_d(&post, h, &layer.attn_post_norm, eps, hidden)?;
         observe("attn_out", hidden)?;
 
         let normed = norm(hidden, h, &layer.ffn_norm)?;
         observe("ffn_norm", &normed)?;
         let gate = project(&normed, &layer.gate)?;
-        b.gelu_tanh_inplace_d(&gate)?;
-        b.mul_inplace_d(&gate, &project(&normed, &layer.up)?)?;
+        b.gelu_gate_d(&gate, &project(&normed, &layer.up)?)?;
         debug_assert_eq!(gate.len(), rows * f);
         let down = project(&gate, &layer.down)?;
         observe("ffn_out", &down)?;
-        let post = norm(&down, h, &layer.ffn_post_norm)?;
-        observe("ffn_post_norm", &post)?;
-        b.add_inplace_d(hidden, &post)?;
+        b.rmsnorm_add_d(&down, h, &layer.ffn_post_norm, eps, hidden)?;
         observe("pe_in", hidden)?;
 
         let gate = project(hidden, &layer.ple_gate)?;
-        b.gelu_tanh_inplace_d(&gate)?;
         let stride = cfg.block_count * epl;
-        b.mul_columns_inplace_d(&gate, rows, &prompt.per_layer_inputs, stride, index * epl)?;
+        b.gelu_gate_columns_d(&gate, rows, &prompt.per_layer_inputs, stride, index * epl)?;
         let post = norm(&project(&gate, &layer.ple_proj)?, h, &layer.ple_post_norm)?;
         observe("per_layer_embd_out", &post)?;
-        b.add_inplace_d(hidden, &post)?;
-        b.scale_inplace_d(hidden, layer.output_scale)?;
+        b.add_scale_inplace_d(hidden, &post, layer.output_scale)?;
         observe("l_out", hidden)?;
         Ok(produced)
     }

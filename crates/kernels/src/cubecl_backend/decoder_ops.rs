@@ -1,7 +1,6 @@
-//! Device-resident decoder primitives: tanh GELU, a scalar scale and a
-//! column-window multiply. `crate::mlp` is the reference for the GELU;
-//! `tests/decoder_ops_gpu.rs` holds these to the CPU. Attention is
-//! `attention_full_d` in `encoder_ops`.
+//! Device-resident decoder primitives: a scalar scale, alone and after an add.
+//! `tests/decoder_ops_gpu.rs` holds these to the CPU. The rest of what a decoder
+//! layer needs is in `encoder_ops`.
 
 use cubecl::prelude::*;
 use ocelotl_core::Result;
@@ -53,31 +52,12 @@ pub(super) fn swap(buf: &WgpuDeviceBuffer, handle: cubecl::server::Handle) {
 }
 
 impl CubeClKernelBackend {
-    /// `x = 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))`.
-    pub fn gelu_tanh_inplace_d(&self, x: &DeviceTensor) -> Result<()> {
-        let x = resident("gelu_tanh_inplace_d", "x", x)?;
-        let n = x.len_f32;
-        let out = x.client.empty(n * size_of::<f32>());
-        // SAFETY: both lengths are the allocated ones; cells past them end early.
-        unsafe {
-            gelu_tanh_kernel::launch_unchecked(
-                &x.client,
-                cell_count(n)?,
-                cell_dim(),
-                BufferArg::from_raw_parts(x.clone_handle(), n),
-                BufferArg::from_raw_parts(out.clone(), n),
-            );
-        }
-        swap(x, out);
-        Ok(())
-    }
-
     /// `x *= alpha`.
     pub fn scale_inplace_d(&self, x: &DeviceTensor, alpha: f32) -> Result<()> {
         let x = resident("scale_inplace_d", "x", x)?;
         let n = x.len_f32;
         let out = x.client.empty(n * size_of::<f32>());
-        // SAFETY: as in `gelu_tanh_inplace_d`.
+        // SAFETY: both lengths are the allocated ones; cells past them end early.
         unsafe {
             scale_kernel::launch_unchecked(
                 &x.client,
@@ -92,56 +72,33 @@ impl CubeClKernelBackend {
         Ok(())
     }
 
-    /// `x[row][c] *= table[row][offset + c]` for `x` of `[rows][width]` and a
-    /// wider `table` of `[rows][stride]`.
-    pub fn mul_columns_inplace_d(
+    /// `x = (x + y) * alpha`.
+    pub fn add_scale_inplace_d(
         &self,
         x: &DeviceTensor,
-        rows: usize,
-        table: &DeviceTensor,
-        stride: usize,
-        offset: usize,
+        y: &DeviceTensor,
+        alpha: f32,
     ) -> Result<()> {
-        const OP: &str = "mul_columns_inplace_d";
-        let (x, table) = (resident(OP, "x", x)?, resident(OP, "table", table)?);
+        const OP: &str = "add_scale_inplace_d";
+        let (x, y) = (resident(OP, "x", x)?, resident(OP, "y", y)?);
         let n = x.len_f32;
-        if rows == 0 || n % rows != 0 || offset + n / rows > stride {
-            return Err(cubecl_wgpu_err(format!(
-                "{OP}: {n} values in {rows} rows at column {offset} of {stride}"
-            )));
-        }
-        check_len(OP, "table", table, rows.checked_mul(stride))?;
+        check_len(OP, "y", y, Some(n))?;
         let out = x.client.empty(n * size_of::<f32>());
-        // SAFETY: the column window was checked to lie inside each table row.
+        // SAFETY: the lengths are equal, and cells past them end early.
         unsafe {
-            mul_columns_kernel::launch_unchecked(
+            add_scale_kernel::launch_unchecked(
                 &x.client,
                 cell_count(n)?,
                 cell_dim(),
                 BufferArg::from_raw_parts(x.clone_handle(), n),
-                BufferArg::from_raw_parts(table.clone_handle(), table.len_f32),
+                BufferArg::from_raw_parts(y.clone_handle(), n),
                 BufferArg::from_raw_parts(out.clone(), n),
-                n / rows,
-                stride,
-                offset,
+                alpha,
             );
         }
         swap(x, out);
         Ok(())
     }
-}
-
-#[cube(launch_unchecked)]
-fn gelu_tanh_kernel(x: &[f32], out: &mut [f32]) {
-    let i = ABSOLUTE_POS;
-    if i >= out.len() {
-        terminate!();
-    }
-    let v = x[i];
-    // tanh saturates long before 10; past it some drivers overflow to NaN.
-    let z = f32::clamp(v, f32::new(-10.0), f32::new(10.0));
-    let t = f32::tanh(0.797_884_6 * z * (1.0 + 0.044_715 * z * z));
-    out[i] = 0.5 * v * (1.0 + t);
 }
 
 #[cube(launch_unchecked)]
@@ -154,17 +111,10 @@ fn scale_kernel(x: &[f32], out: &mut [f32], alpha: f32) {
 }
 
 #[cube(launch_unchecked)]
-fn mul_columns_kernel(
-    x: &[f32],
-    table: &[f32],
-    out: &mut [f32],
-    width: usize,
-    stride: usize,
-    offset: usize,
-) {
+fn add_scale_kernel(x: &[f32], y: &[f32], out: &mut [f32], alpha: f32) {
     let i = ABSOLUTE_POS;
     if i >= out.len() {
         terminate!();
     }
-    out[i] = x[i] * table[i / width * stride + offset + i % width];
+    out[i] = (x[i] + y[i]) * alpha;
 }
