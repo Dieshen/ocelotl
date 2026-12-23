@@ -11,10 +11,10 @@
 //! whole by the llama.cpp gate (docs/validation/parity.md).
 
 use ocelotl_core::RuntimeError;
-use ocelotl_kernels::cubecl_backend::{PackedFormat, TextSpans};
+use ocelotl_kernels::cubecl_backend::{PackedFormat, Precision, RowsWeight, TextSpans};
 use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::rope::rope_tables_ggml;
-use ocelotl_kernels::{CubeClKernelBackend, DeviceLinear, DeviceTensor, LinearWeight};
+use ocelotl_kernels::{CubeClKernelBackend, DeviceLinear, DeviceTensor};
 use rayon::prelude::*;
 
 use super::*;
@@ -28,6 +28,25 @@ pub const MAX_PREFILL_ROWS: usize = 1536;
 /// transient dense form stays a fraction of the whole table.
 const LM_HEAD_ROWS: usize = 32_768;
 
+/// One weight matrix, `[out][in]`.
+enum Projection {
+    /// As the file packs it.
+    Packed(DeviceLinear),
+    /// What the file stores unpacked, in f32 and not in f16 on tensor cores.
+    /// The per-layer gate is one, and it reads the hidden state before any
+    /// normalization, where nothing holds values below f16's 65,504.
+    Dense(RowsWeight),
+}
+
+impl Projection {
+    fn out_features(&self) -> usize {
+        match self {
+            Self::Packed(w) => w.out_features(),
+            Self::Dense(w) => w.out_features(),
+        }
+    }
+}
+
 struct DeviceLayer {
     attention: Gemma4LayerAttentionDims,
     /// Decides the head width and the RoPE tables. Not the same as having no
@@ -36,26 +55,26 @@ struct DeviceLayer {
     window: Option<usize>,
     kv_source: Option<usize>,
     attn_norm: DeviceTensor,
-    q: DeviceLinear,
+    q: Projection,
     /// Absent on layers that read another layer's keys and values.
     kv: Option<DeviceKvProjections>,
-    o: DeviceLinear,
+    o: Projection,
     q_norm: DeviceTensor,
     attn_post_norm: DeviceTensor,
     ffn_norm: DeviceTensor,
-    gate: DeviceLinear,
-    up: DeviceLinear,
-    down: DeviceLinear,
+    gate: Projection,
+    up: Projection,
+    down: Projection,
     ffn_post_norm: DeviceTensor,
-    ple_gate: DeviceLinear,
-    ple_proj: DeviceLinear,
+    ple_gate: Projection,
+    ple_proj: Projection,
     ple_post_norm: DeviceTensor,
     output_scale: f32,
 }
 
 struct DeviceKvProjections {
-    k: DeviceLinear,
-    v: DeviceLinear,
+    k: Projection,
+    v: Projection,
     k_norm: DeviceTensor,
     /// Values are normalized without a learned weight.
     v_norm: DeviceTensor,
@@ -144,11 +163,11 @@ pub struct Gemma4DeviceModel {
     layers: Vec<DeviceLayer>,
     token_embd_rows: GgufQuantizedRows,
     per_layer_token_embd_rows: GgufQuantizedRows,
-    per_layer_model_proj: DeviceLinear,
+    per_layer_model_proj: Projection,
     per_layer_proj_norm: DeviceTensor,
     rope_freqs: Vec<f32>,
     output_norm: DeviceTensor,
-    lm_head: Vec<DeviceLinear>,
+    lm_head: Vec<Projection>,
 }
 
 impl std::fmt::Debug for Gemma4DeviceModel {
@@ -164,13 +183,6 @@ fn unsupported(what: &str) -> OcelotlError {
     invalid("gemma4.device", &format!("{what} has no GPU placement"))
 }
 
-/// Weights the file stores unpacked are multiplied in f32, not in f16 on tensor
-/// cores. The per-layer gate is one, and it reads the hidden state before any
-/// normalization, where nothing holds values below f16's 65,504.
-fn exact(backend: &CubeClKernelBackend) -> CubeClKernelBackend {
-    backend.clone().without_cmma()
-}
-
 /// Place one projection: packed when the model kept it packed, else its dense
 /// `[in][out]` weights as f32.
 fn place_projection(
@@ -179,20 +191,21 @@ fn place_projection(
     dense_in_by_out: &[f32],
     out_features: usize,
     in_features: usize,
-) -> Result<DeviceLinear> {
-    match native {
-        Some(p) => backend.place_packed_linear(
+) -> Result<Projection> {
+    Ok(match native {
+        Some(p) => Projection::Packed(backend.place_packed_linear(
             packed_format(&p.kind)?,
             &p.data,
             p.output_features,
             p.input_features,
-        ),
-        None => exact(backend).place_linear(
-            &LinearWeight::F32(transpose_2d(dense_in_by_out, in_features, out_features)),
-            out_features,
+        )?),
+        None => Projection::Dense(backend.place_rows_weight(
+            &transpose_2d(dense_in_by_out, in_features, out_features),
             in_features,
-        ),
-    }
+            out_features,
+            Precision::F32,
+        )?),
+    })
 }
 
 fn packed_format(kind: &Gemma4NativeProjectionKind) -> Result<PackedFormat> {
@@ -311,15 +324,16 @@ impl Gemma4DeviceModel {
             per_layer_token_embd_rows: native
                 .per_layer_token_embd_rows
                 .ok_or_else(|| unsupported("a dense per-layer token embedding"))?,
-            per_layer_model_proj: exact(b).place_linear(
-                &LinearWeight::F32(per_layer_proj),
-                config.block_count * epl,
+            per_layer_model_proj: Projection::Dense(b.place_rows_weight(
+                &per_layer_proj,
                 h,
-            )?,
+                config.block_count * epl,
+                Precision::F32,
+            )?),
             per_layer_proj_norm: b.upload(&weights.per_layer_proj_norm_w)?,
             rope_freqs: weights.rope_freqs,
             output_norm: b.upload(&weights.output_norm_w)?,
-            lm_head,
+            lm_head: lm_head.into_iter().map(Projection::Packed).collect(),
             layers,
             config,
             backend,
@@ -489,8 +503,7 @@ impl Gemma4DeviceModel {
         )?)?;
 
         let width = cfg.block_count * epl;
-        let projected = b.alloc(rows * width)?;
-        b.linear_placed_d(&hidden, rows, &self.per_layer_model_proj, None, &projected)?;
+        let projected = project(b, &hidden, rows, &self.per_layer_model_proj)?;
         b.scale_inplace_d(&projected, 1.0 / (h as f32).sqrt())?;
         let per_layer_inputs = b.alloc(rows * width)?;
         b.rmsnorm_rows_d(
@@ -560,7 +573,7 @@ impl Gemma4DeviceModel {
         } else {
             &prompt.window_rope
         };
-        let project = |x: &DeviceTensor, w: &DeviceLinear| project(b, x, rows, w);
+        let project = |x: &DeviceTensor, w: &Projection| project(b, x, rows, w);
         let norm = |x: &DeviceTensor, width, w: &DeviceTensor| -> Result<DeviceTensor> {
             let out = b.alloc(x.len())?;
             b.rmsnorm_rows_d(x, width, w, eps, &out)?;
@@ -691,10 +704,13 @@ fn project(
     b: &CubeClKernelBackend,
     x: &DeviceTensor,
     rows: usize,
-    w: &DeviceLinear,
+    w: &Projection,
 ) -> Result<DeviceTensor> {
     let out = b.alloc(rows * w.out_features())?;
-    b.linear_placed_d(x, rows, w, None, &out)?;
+    match w {
+        Projection::Packed(w) => b.linear_placed_d(x, rows, w, None, &out)?,
+        Projection::Dense(w) => b.linear_rows_d(x, w, &out)?,
+    }
     Ok(out)
 }
 

@@ -122,6 +122,10 @@ impl RowsWeight {
     pub fn precision(&self) -> Precision {
         self.precision
     }
+
+    pub fn out_features(&self) -> usize {
+        self.out_features
+    }
 }
 
 /// Where each text of a batch sits when their rows are laid end to end, on the
