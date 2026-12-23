@@ -74,6 +74,7 @@ fn decoder_ops_timing() {
         let spans = gpu.text_spans(&[ROWS]).unwrap();
         let shape = FullAttentionShape {
             rows: ROWS,
+            past: 0,
             q_heads: 8,
             kv_heads: 2,
             head_dim,

@@ -450,6 +450,7 @@ impl Gemma4DeviceModel {
             &prompt.spans,
             FullAttentionShape {
                 rows,
+                past: 0,
                 q_heads,
                 kv_heads,
                 head_dim,

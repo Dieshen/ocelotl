@@ -415,6 +415,9 @@ impl CubeClKernelBackend {
     /// `spans` attends only to itself; `shape.rows` is the rows of all of them.
     /// `head_dim` must be a multiple of four.
     ///
+    /// With `shape.past`, `spans` holds one text, the new rows, and `k` and `v`
+    /// may be longer than `past + rows`: a cache with room left.
+    ///
     /// Scores take `texts * q_heads * longest^2` values, so batch texts of
     /// similar length together.
     pub fn attention_full_d(
@@ -431,6 +434,7 @@ impl CubeClKernelBackend {
         let (v, out) = (resident(OP, "v", v)?, resident(OP, "out", out)?);
         let FullAttentionShape {
             rows,
+            past,
             q_heads,
             kv_heads,
             head_dim,
@@ -438,23 +442,34 @@ impl CubeClKernelBackend {
             window,
             scale,
         } = shape;
-        if rows != spans.rows || !shape.is_valid() || head_dim % LANES != 0 {
+        if rows != spans.rows
+            || !shape.is_valid()
+            || head_dim % LANES != 0
+            || (past != 0 && spans.texts != 1)
+        {
             return Err(cubecl_wgpu_err(format!("{OP}: invalid shape {shape:?}")));
         }
         let q_len = rows.checked_mul(q_heads * head_dim);
-        let kv_len = rows.checked_mul(kv_heads * head_dim);
+        let kv_len = past
+            .checked_add(rows)
+            .and_then(|n| n.checked_mul(kv_heads * head_dim));
         check_len(OP, "q", q, q_len)?;
-        check_len(OP, "k", k, kv_len)?;
-        check_len(OP, "v", v, kv_len)?;
+        for (name, buf) in [("k", k), ("v", v)] {
+            if past == 0 || kv_len.is_none_or(|n| buf.len_f32 < n) {
+                check_len(OP, name, buf, kv_len)?;
+            }
+        }
         check_len(OP, "out", out, q_len)?;
         let (longest, grids) = (spans.longest, spans.texts * q_heads);
+        // Columns of the scores: every key of the longest text.
+        let columns = past + longest;
         // No window is one that holds every row.
-        let window = window.unwrap_or(longest).min(longest);
+        let window = window.unwrap_or(columns).min(columns);
         let cells = longest
-            .checked_mul(longest)
+            .checked_mul(columns)
             .and_then(|n| n.checked_mul(grids))
             .filter(|n| u32::try_from(*n).is_ok())
-            .filter(|_| longest <= 65_535 && grids <= 65_535)
+            .filter(|_| columns <= 65_535 && grids <= 65_535)
             .ok_or_else(|| {
                 cubecl_wgpu_err(format!(
                     "{OP}: {} texts of up to {longest} rows is too many",
@@ -467,6 +482,7 @@ impl CubeClKernelBackend {
         let probs = client.empty(cells * size_of::<f32>());
         let output = client.empty(out.len_f32 * size_of::<f32>());
         let (blocks, grids) = (longest.div_ceil(BLOCK) as u32, grids as u32);
+        let across = columns.div_ceil(BLOCK) as u32;
         // SAFETY: `text_spans` wrote exactly two values per text.
         let spans_arg =
             || unsafe { BufferArg::from_raw_parts(spans.handle.clone(), spans.texts * 2) };
@@ -477,14 +493,15 @@ impl CubeClKernelBackend {
         unsafe {
             attention_scores_kernel::launch_unchecked(
                 client,
-                CubeCount::Static(blocks, blocks, grids),
+                CubeCount::Static(across, blocks, grids),
                 CubeDim::new_2d(side, side),
                 LANES,
                 BufferArg::from_raw_parts(q.clone_handle(), q.len_f32),
                 BufferArg::from_raw_parts(k.clone_handle(), k.len_f32),
                 BufferArg::from_raw_parts(scores.clone(), cells),
                 spans_arg(),
-                longest,
+                columns,
+                past,
                 window,
                 vectors,
                 q_heads,
@@ -499,7 +516,8 @@ impl CubeClKernelBackend {
                 BufferArg::from_raw_parts(scores, cells),
                 BufferArg::from_raw_parts(probs.clone(), cells),
                 spans_arg(),
-                longest,
+                columns,
+                past,
                 window,
                 q_heads,
                 causal,
@@ -513,7 +531,8 @@ impl CubeClKernelBackend {
                 BufferArg::from_raw_parts(v.clone_handle(), v.len_f32),
                 BufferArg::from_raw_parts(output.clone(), out.len_f32),
                 spans_arg(),
-                longest,
+                columns,
+                past,
                 window,
                 vectors,
                 q_heads,
@@ -723,7 +742,8 @@ fn attention_scores_kernel<N: Size>(
     k: &[Vector<f32, N>],
     scores: &mut [f32],
     spans: &[u32],
-    longest: usize,
+    columns: usize,
+    past: usize,
     window: usize,
     #[comptime] vectors: usize,
     #[comptime] q_heads: usize,
@@ -740,11 +760,14 @@ fn attention_scores_kernel<N: Size>(
     let first = spans[grid / q_heads * 2] as usize;
     let rows = spans[grid / q_heads * 2 + 1] as usize;
     let kh = h / (q_heads / kv_heads);
-    if row0 >= rows || col0 >= rows {
+    let total = past + rows;
+    if row0 >= rows || col0 >= total {
         terminate!();
     }
     // After every row of the block, or before all that its first row sees.
-    if causal && (col0 > row0 || col0 + BLOCK <= first_seen(row0, window, causal)) {
+    if causal
+        && (col0 >= past + row0 + BLOCK || col0 + BLOCK <= first_seen(past + row0, window, causal))
+    {
         terminate!();
     }
     let mut qs = Shared::<[Vector<f32, N>]>::new_slice(BLOCK * STAGE);
@@ -767,7 +790,7 @@ fn attention_scores_kernel<N: Size>(
                 if row0 + line < rows {
                     qv = q[((first + row0 + line) * q_heads + h) * vectors + c];
                 }
-                if col0 + line < rows {
+                if col0 + line < total {
                     kv = k[((first + col0 + line) * kv_heads + kh) * vectors + c];
                 }
             }
@@ -800,25 +823,31 @@ fn attention_scores_kernel<N: Size>(
         for j in 0..TILE {
             let row = row0 + ty * TILE + i;
             let col = col0 + tx * TILE + j;
-            if row < rows && col < rows {
+            if row < rows && col < total {
                 let a = acc[i * TILE + j];
                 let mut sum = f32::new(0.0);
                 #[unroll]
                 for l in 0..N::value() {
                     sum += a.extract(l);
                 }
-                scores[(grid * longest + row) * longest + col] = sum * scale;
+                scores[(grid * rows_held(columns, past) + row) * columns + col] = sum * scale;
             }
         }
     }
 }
 
-/// The first column `row` sees.
+/// Rows a grid of scores has room for: those of the longest text.
 #[cube]
-fn first_seen(row: usize, window: usize, causal: bool) -> usize {
+fn rows_held(columns: usize, past: usize) -> usize {
+    columns - past
+}
+
+/// The first column the row at `position` sees.
+#[cube]
+fn first_seen(position: usize, window: usize, causal: bool) -> usize {
     let mut first = 0;
     if causal {
-        first = usize::saturating_sub(row + 1, window);
+        first = usize::saturating_sub(position + 1, window);
     }
     first
 }
@@ -826,19 +855,20 @@ fn first_seen(row: usize, window: usize, causal: bool) -> usize {
 /// The first stage of columns [`attention_values_kernel`] reads for the block
 /// of `row`: the one its first row starts to see in.
 #[cube]
-fn first_stage(row: usize, window: usize, causal: bool) -> usize {
-    first_seen(row / BLOCK * BLOCK, window, causal) / STAGE
+fn first_stage(row: usize, past: usize, window: usize, causal: bool) -> usize {
+    first_seen(past + row / BLOCK * BLOCK, window, causal) / STAGE
 }
 
 /// One past the last column [`attention_values_kernel`] reads for `row`: the
 /// end of its block when causal, otherwise every row.
 #[cube]
-fn columns_read(row: usize, rows: usize, causal: bool) -> usize {
-    let mut end = rows;
+fn columns_read(row: usize, past: usize, rows: usize, causal: bool) -> usize {
+    let total = past + rows;
+    let mut end = total;
     if causal {
-        end = (row / BLOCK + 1) * BLOCK;
-        if end > rows {
-            end = rows;
+        end = past + (row / BLOCK + 1) * BLOCK;
+        if end > total {
+            end = total;
         }
     }
     end
@@ -851,7 +881,8 @@ fn attention_softmax_kernel(
     scores: &[f32],
     probs: &mut [f32],
     spans: &[u32],
-    longest: usize,
+    columns: usize,
+    past: usize,
     window: usize,
     #[comptime] q_heads: usize,
     #[comptime] causal: bool,
@@ -862,13 +893,13 @@ fn attention_softmax_kernel(
     if row >= rows {
         terminate!();
     }
-    let base = (grid * longest + row) * longest;
+    let base = (grid * rows_held(columns, past) + row) * columns;
     let tid = UNIT_POS as usize;
     let threads = CUBE_DIM as usize;
-    let start = first_seen(row, window, causal);
-    let mut seen = rows;
+    let start = first_seen(past + row, window, causal);
+    let mut seen = past + rows;
     if causal {
-        seen = row + 1;
+        seen = past + row + 1;
     }
     let mut red = Shared::<[f32]>::new_slice(64usize);
     let mut max = f32::new(-3.0e38);
@@ -888,8 +919,12 @@ fn attention_softmax_kernel(
     sync_cube();
     tree_sum_shared(&mut red, tid, threads);
     let inv = f32::new(1.0) / red[0];
-    let read_from = first_stage(row, window, causal) * STAGE;
-    for j in range_stepped(read_from + tid, columns_read(row, rows, causal), threads) {
+    let read_from = first_stage(row, past, window, causal) * STAGE;
+    for j in range_stepped(
+        read_from + tid,
+        columns_read(row, past, rows, causal),
+        threads,
+    ) {
         let mut p = f32::new(0.0);
         if j >= start && j < seen {
             p = f32::exp(scores[base + j] - max) * inv;
@@ -907,7 +942,8 @@ fn attention_values_kernel<N: Size>(
     v: &[Vector<f32, N>],
     out: &mut [Vector<f32, N>],
     spans: &[u32],
-    longest: usize,
+    columns: usize,
+    past: usize,
     window: usize,
     #[comptime] vectors: usize,
     #[comptime] q_heads: usize,
@@ -934,8 +970,8 @@ fn attention_values_kernel<N: Size>(
     for i in 0..TILE * TILE {
         acc[i] = zero;
     }
-    let end = columns_read(row0, rows, causal);
-    for stage in first_stage(row0, window, causal)..end.div_ceil(STAGE) {
+    let end = columns_read(row0, past, rows, causal);
+    for stage in first_stage(row0, past, window, causal)..end.div_ceil(STAGE) {
         #[unroll]
         for l in 0..BLOCK * STAGE / 256 {
             let e = tid + l * 256;
@@ -944,7 +980,7 @@ fn attention_values_kernel<N: Size>(
             let (line, pj) = (e / STAGE, stage * STAGE + e % STAGE);
             let mut p = f32::new(0.0);
             if row0 + line < rows && pj < end {
-                p = probs[(grid * longest + row0 + line) * longest + pj];
+                p = probs[(grid * rows_held(columns, past) + row0 + line) * columns + pj];
             }
             ps[staged(e % STAGE, line, BLOCK, TILE)] = p;
             let (c, vj) = (e % BLOCK, stage * STAGE + e / BLOCK);

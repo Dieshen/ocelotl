@@ -200,6 +200,7 @@ fn attention_full_matches_the_cpu() {
             let rows: usize = lengths.iter().sum();
             let shape = |rows| FullAttentionShape {
                 rows,
+                past: 0,
                 q_heads,
                 kv_heads,
                 head_dim,
@@ -234,6 +235,63 @@ fn attention_full_matches_the_cpu() {
     }
     assert!(gpu.text_spans(&[]).is_err());
     assert!(gpu.text_spans(&[3, 0]).is_err());
+}
+
+/// New rows against a cache: the last rows of a whole pass, and nothing read
+/// from the room left after them.
+#[test]
+#[ignore = "needs a GPU"]
+fn attention_after_a_past_matches_the_cpu() {
+    let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
+    let (q_heads, kv_heads, head_dim, spare) = (8, 2, 256, 30);
+    let (qd, kd) = (q_heads * head_dim, kv_heads * head_dim);
+    for (past, rows) in [
+        (1, 1),
+        (63, 1),
+        (64, 1),
+        (200, 1),
+        (5, 70),
+        (64, 64),
+        (100, 131),
+    ] {
+        let total = past + rows;
+        let (q, k, v) = (
+            data(rows * qd, 9),
+            data(total * kd, 10),
+            data(total * kd, 11),
+        );
+        for window in [None, Some(1), Some(7), Some(65), Some(500)] {
+            let shape = FullAttentionShape {
+                rows,
+                past,
+                q_heads,
+                kv_heads,
+                head_dim,
+                causal: true,
+                window,
+                scale: 1.0 / (head_dim as f32).sqrt(),
+            };
+            let mut want = vec![0.0; q.len()];
+            cpu.attention_full(&q, &k, &v, shape, &mut want).unwrap();
+            soil(&gpu, (total + spare) * qd);
+            let out = gpu.alloc(q.len()).unwrap();
+            let cache = |x: &[f32]| {
+                let room = vec![f32::NAN; spare * kd];
+                gpu.upload(&[x, &room].concat()).unwrap()
+            };
+            let spans = gpu.text_spans(&[rows]).unwrap();
+            let (q, k, v) = (gpu.upload(&q).unwrap(), cache(&k), cache(&v));
+            gpu.attention_full_d(&q, &k, &v, &spans, shape, &out)
+                .unwrap();
+            let what = format!("past {past} rows {rows} window {window:?}");
+            assert_close(&what, &out.to_host_owned().unwrap(), &want);
+            let short = gpu.alloc((total - 1) * kd).unwrap();
+            assert!(
+                gpu.attention_full_d(&q, &short, &v, &spans, shape, &out)
+                    .is_err()
+            );
+        }
+    }
 }
 
 /// Queued microseconds per call at Harrier 270m's shapes.

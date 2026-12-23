@@ -60,6 +60,7 @@ fn causal_attention_matches_the_cpu() {
     ] {
         let shape = FullAttentionShape {
             rows,
+            past: 0,
             q_heads: 8,
             kv_heads: 2,
             head_dim,
