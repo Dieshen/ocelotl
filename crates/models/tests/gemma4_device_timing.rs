@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use ocelotl_core::TokenId;
-use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend};
+use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend, KernelBackend};
 use ocelotl_loader::inspect_gguf;
 use ocelotl_models::gemma::gemma4::device::Gemma4DeviceModel;
 use ocelotl_models::gemma::{Gemma4Config, load_gemma4_text_model_from_gguf};
@@ -35,6 +35,7 @@ fn gemma4_device_prefill_timing() {
     let started = Instant::now();
     let want = model.prefill(&tokens).unwrap();
     println!("first pass: {:.3} s", started.elapsed().as_secs_f64());
+    stage_times(&model, &tokens);
     let rates: Vec<f64> = (0..RUNS)
         .map(|_| {
             let started = Instant::now();
@@ -52,4 +53,49 @@ fn gemma4_device_prefill_timing() {
     println!(
         "{TOKENS}-token prompt, {RUNS} runs: {mean:.1} t/s (sd {sd:.1}, min {min:.1}, max {max:.1})"
     );
+}
+
+/// Where a pass goes: median milliseconds of each stage, waiting for the GPU
+/// after each one, so the stages can add up to slightly more than a real pass.
+fn stage_times(model: &Gemma4DeviceModel, tokens: &[TokenId]) {
+    let fence = model.backend().upload(&[1.0; 16]).unwrap();
+    let wait = || {
+        model.backend().scale_inplace_d(&fence, 1.0).unwrap();
+        fence.to_host_owned().unwrap();
+    };
+    let layers = model.config().block_count;
+    let mut stages: [Vec<f64>; 4] = Default::default();
+    for _ in 0..9 {
+        let mut lap = Instant::now();
+        let mut stage = 0;
+        let mut mark = || {
+            stages[stage].push(lap.elapsed().as_secs_f64() * 1e3);
+            stage += 1;
+            lap = Instant::now();
+        };
+        let (hidden, prompt) = model.start(tokens).unwrap();
+        wait();
+        mark();
+        let mut kv = Vec::with_capacity(layers);
+        for index in 0..layers {
+            let source = model.kv_source(index).map(|i: usize| &kv[i]);
+            let source = source.and_then(|kv: &Option<_>| kv.as_ref());
+            let produced = model
+                .layer(index, &hidden, &prompt, source, &mut |_, _| Ok(()))
+                .unwrap();
+            kv.push(produced);
+        }
+        mark();
+        wait();
+        mark();
+        model
+            .logits(&hidden, tokens.len(), tokens.len() - 1)
+            .unwrap();
+        mark();
+    }
+    let names = ["embeddings", "queue layers", "finish layers", "logits"];
+    for (name, times) in names.iter().zip(&mut stages) {
+        times.sort_by(f64::total_cmp);
+        println!("{name:14} {:7.1} ms", times[times.len() / 2]);
+    }
 }
