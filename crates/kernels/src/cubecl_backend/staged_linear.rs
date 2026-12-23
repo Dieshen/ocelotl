@@ -97,7 +97,7 @@ fn gemm_f16_cmma<N: Size>(
             let mut b = Sequence::<cmma::Matrix<half::f16>>::new();
             #[unroll]
             for j in 0..CMMA_COL_TILES {
-                let operand = unsafe {
+                let mut operand = unsafe {
                     cmma::Matrix::<half::f16>::uninitialized(
                         cmma::MatrixIdent::B,
                         16usize,
@@ -107,12 +107,16 @@ fn gemm_f16_cmma<N: Size>(
                     )
                 };
                 let from = (plane_col + j * 16) * CMMA_LINE + at;
-                cmma::load(&operand, &ws.slice(from, block_cols * CMMA_LINE), stride);
+                cmma::load(
+                    &mut operand,
+                    &ws.slice(from, block_cols * CMMA_LINE),
+                    stride,
+                );
                 b.push(operand);
             }
             #[unroll]
             for i in 0..row_tiles {
-                let a = unsafe {
+                let mut a = unsafe {
                     cmma::Matrix::<half::f16>::uninitialized(
                         cmma::MatrixIdent::A,
                         16usize,
@@ -122,7 +126,7 @@ fn gemm_f16_cmma<N: Size>(
                     )
                 };
                 let from = (plane_row + i * 16) * CMMA_LINE + at;
-                cmma::load(&a, &xs.slice(from, block_rows * CMMA_LINE), stride);
+                cmma::load(&mut a, &xs.slice(from, block_rows * CMMA_LINE), stride);
                 #[unroll]
                 for j in 0..CMMA_COL_TILES {
                     let acc = accs.index(i * CMMA_COL_TILES + j);

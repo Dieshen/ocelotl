@@ -6,7 +6,7 @@
 use cubecl::prelude::*;
 use ocelotl_core::Result;
 
-use super::{CubeClKernelBackend, GpuRuntime, WgpuDeviceBuffer, cubecl_wgpu_err, extract_wgpu_buf};
+use super::{CubeClKernelBackend, WgpuDeviceBuffer, cubecl_wgpu_err, extract_wgpu_buf};
 use crate::DeviceTensor;
 
 const ELEMENT_THREADS: u32 = 256;
