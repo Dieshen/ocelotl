@@ -27,6 +27,10 @@ pub const MAX_PREFILL_ROWS: usize = 1536;
 /// The output matrix is unpacked this many token rows at a time, so its
 /// transient dense form stays a fraction of the whole table.
 const LM_HEAD_ROWS: usize = 32_768;
+/// Up to this many rows, all parts of the output matrix run before any is read.
+const HEAD_TOGETHER_ROWS: usize = 8;
+/// Logits one CPU task takes.
+const HOST_CHUNK: usize = 8192;
 
 /// One weight matrix, `[out][in]`.
 enum Projection {
@@ -680,26 +684,42 @@ impl Gemma4DeviceModel {
         };
         let mut logits = vec![0.0_f32; scored * vocab];
         let mut column = 0;
-        for part in &self.lm_head {
-            let width = part.out_features();
-            let out = project(b, &normed, scored, part)?;
-            let values = out.to_host_owned()?;
-            logits
-                .par_chunks_mut(vocab)
-                .zip(values.par_chunks(width))
-                .for_each(|(row, part)| row[column..column + width].copy_from_slice(part));
-            column += width;
+        // Waiting for each part before asking for the next leaves the GPU idle,
+        // but the parts of many rows are too big to hold together.
+        let together = if scored <= HEAD_TOGETHER_ROWS {
+            self.lm_head.len()
+        } else {
+            1
+        };
+        for parts in self.lm_head.chunks(together) {
+            let queued: Vec<_> = parts
+                .iter()
+                .map(|part| project(b, &normed, scored, part))
+                .collect::<Result<_>>()?;
+            for (part, out) in parts.iter().zip(queued) {
+                let width = part.out_features();
+                let values = out.to_host_owned()?;
+                logits
+                    .par_chunks_mut(vocab)
+                    .zip(values.par_chunks(width))
+                    .for_each(|(row, part)| row[column..column + width].copy_from_slice(part));
+                column += width;
+            }
         }
         // An activation past f16's range turns into NaN here and nowhere sooner.
-        if !logits.par_iter().all(|logit| logit.is_finite()) {
+        // In chunks: one value at a time costs more to hand out than to compute.
+        let finite = |part: &[f32]| part.iter().all(|logit| logit.is_finite());
+        if !logits.par_chunks(HOST_CHUNK).all(finite) {
             return Err(OcelotlError::Runtime(RuntimeError {
                 message: "the GPU pass produced logits that are not finite".to_string(),
             }));
         }
         if let Some(cap) = cfg.final_logit_softcap {
-            logits
-                .par_iter_mut()
-                .for_each(|logit| *logit = cap * (*logit / cap).tanh());
+            logits.par_chunks_mut(HOST_CHUNK).for_each(|part| {
+                for logit in part {
+                    *logit = cap * (*logit / cap).tanh();
+                }
+            });
         }
         Ok(logits)
     }
