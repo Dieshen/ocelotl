@@ -10,6 +10,8 @@
 //! [`CpuKernelBackend::install`] so the stages do not each wake the pool from
 //! outside.
 
+mod packed;
+
 use std::sync::OnceLock;
 
 use ocelotl_core::Result;
@@ -17,6 +19,8 @@ use rayon::prelude::*;
 
 use crate::cpu_backend::CpuKernelBackend;
 use crate::{CpuKernelMode, kernel_err, linear_out_by_in_chunk, mlp, rmsnorm, rope};
+
+pub use packed::PackedLinear;
 
 /// Values below which a stage stays on the calling thread. Chosen, not
 /// measured as a crossover: a few microseconds of work, one dispatch's worth.
@@ -35,7 +39,7 @@ pub struct FullAttentionShape {
     pub scale: f32,
 }
 
-/// Cosines and sines for positions `0..rows`, computed once per sequence.
+/// Cosines and sines for the position of every row, computed once per forward.
 #[derive(Debug, Clone)]
 pub struct RopeTables {
     head_dim: usize,
@@ -44,19 +48,31 @@ pub struct RopeTables {
 }
 
 impl RopeTables {
-    pub fn new(head_dim: usize, rows: usize, theta: f32) -> Result<Self> {
+    /// For texts of these lengths laid end to end, each starting at position 0.
+    pub fn new(head_dim: usize, lengths: &[usize], theta: f32) -> Result<Self> {
         if head_dim == 0 || head_dim % 2 != 0 {
             return Err(kernel_err(format!(
                 "RopeTables head_dim must be even and positive, got {head_dim}"
             )));
         }
         let (mut cos, mut sin) = (Vec::new(), Vec::new());
-        for position in 0..rows {
+        for position in 0..lengths.iter().copied().max().unwrap_or(0) {
             let (c, s) = rope::rope_trig_tables(head_dim, position, theta);
             cos.extend(c);
             sin.extend(s);
         }
-        Ok(Self { head_dim, cos, sin })
+        if let [_] = lengths {
+            return Ok(Self { head_dim, cos, sin });
+        }
+        let lay = |t: &[f32]| -> Vec<f32> {
+            let texts = lengths.iter().flat_map(|n| &t[..n * head_dim / 2]);
+            texts.copied().collect()
+        };
+        Ok(Self {
+            head_dim,
+            cos: lay(&cos),
+            sin: lay(&sin),
+        })
     }
 }
 
@@ -174,6 +190,53 @@ impl CpuKernelBackend {
         };
         self.for_row_blocks(gate, 1, block);
         Ok(())
+    }
+
+    /// [`Self::attention_full`] for texts laid end to end, each seeing only
+    /// itself. `shape.rows` is the rows of all of them.
+    pub fn attention_texts(
+        &self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        lengths: &[usize],
+        shape: FullAttentionShape,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let (qd, kd) = (
+            shape.q_heads * shape.head_dim,
+            shape.kv_heads * shape.head_dim,
+        );
+        let rows: usize = lengths.iter().sum();
+        if rows != shape.rows
+            || [q.len(), out.len()] != [rows * qd; 2]
+            || [k.len(), v.len()] != [rows * kd; 2]
+        {
+            return Err(kernel_err(format!(
+                "attention_texts: q={}, k={}, v={}, out={} and {rows} rows do not fit {shape:?}",
+                q.len(),
+                k.len(),
+                v.len(),
+                out.len()
+            )));
+        }
+        let mut texts = Vec::with_capacity(lengths.len());
+        let (mut at, mut rest) = (0, out);
+        for &rows in lengths {
+            let (out, after) = rest.split_at_mut(rows * qd);
+            texts.push((at, rows, out));
+            (at, rest) = (at + rows, after);
+        }
+        let one = |(at, rows, out): (usize, usize, &mut [f32])| {
+            let kv = at * kd..(at + rows) * kd;
+            let q = &q[at * qd..(at + rows) * qd];
+            let shape = FullAttentionShape { rows, ..shape };
+            self.attention_full(q, &k[kv.clone()], &v[kv], shape, out)
+        };
+        self.install(|| match self.pool() {
+            Some(_) => texts.into_par_iter().try_for_each(one),
+            None => texts.into_iter().try_for_each(one),
+        })
     }
 
     /// `out = softmax(q · kᵀ · scale) · v`, for a whole sequence at once.
@@ -475,6 +538,52 @@ mod tests {
     }
 
     #[test]
+    fn texts_laid_end_to_end_give_what_each_gives_alone() {
+        let (q_heads, kv_heads, head_dim) = (4, 2, 32);
+        let (qd, kd) = (q_heads * head_dim, kv_heads * head_dim);
+        let lengths = [5, 70, 1, 33];
+        let rows: usize = lengths.iter().sum();
+        let shape = |rows| FullAttentionShape {
+            rows,
+            q_heads,
+            kv_heads,
+            head_dim,
+            causal: true,
+            scale: 0.2,
+        };
+        let (q, k, v) = (
+            noise(rows * qd, 4.0),
+            noise(rows * kd, 4.0),
+            noise(rows * kd, 2.0),
+        );
+        for b in backends() {
+            let (mut want, mut got) = (vec![0.0; q.len()], vec![0.0; q.len()]);
+            let (mut turned, mut want_turned) = (q.clone(), q.clone());
+            let mut at = 0;
+            for n in lengths {
+                let (a, c) = (at * qd..(at + n) * qd, at * kd..(at + n) * kd);
+                let out = &mut want[a.clone()];
+                b.attention_full(&q[a.clone()], &k[c.clone()], &v[c], shape(n), out)
+                    .unwrap();
+                let alone = RopeTables::new(head_dim, &[n], 1e4).unwrap();
+                b.rope_rows(&mut want_turned[a], q_heads, &alone).unwrap();
+                at += n;
+            }
+            b.attention_texts(&q, &k, &v, &lengths, shape(rows), &mut got)
+                .unwrap();
+            assert!(got == want, "attention {:?}", b.mode());
+            let tables = RopeTables::new(head_dim, &lengths, 1e4).unwrap();
+            b.rope_rows(&mut turned, q_heads, &tables).unwrap();
+            assert!(turned == want_turned, "rope {:?}", b.mode());
+            let short = &lengths[1..];
+            assert!(
+                b.attention_texts(&q, &k, &v, short, shape(rows), &mut got)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn rmsnorm_rope_and_gelu_are_bit_identical_to_the_general_kernels() {
         let (rows, heads, hd) = (67, 3, 128);
         let width = heads * hd;
@@ -503,7 +612,7 @@ mod tests {
             b.rmsnorm_rows(&x, width, &weight, 1e-6, &mut got).unwrap();
             assert!(bits(&got) == bits(&norm), "rmsnorm {:?}", b.mode());
             let mut got = x.clone();
-            let tables = RopeTables::new(hd, rows, 1e6).unwrap();
+            let tables = RopeTables::new(hd, &[rows], 1e6).unwrap();
             b.rope_rows(&mut got, heads, &tables).unwrap();
             assert!(bits(&got) == bits(&rotated), "rope {:?}", b.mode());
             let mut got = z.clone();
@@ -548,12 +657,12 @@ mod tests {
             b.attention_full(&q, &kv[1..], &kv, shape, &mut out)
                 .is_err()
         );
-        let tables = RopeTables::new(4, 1, 1e4).unwrap();
+        let tables = RopeTables::new(4, &[1], 1e4).unwrap();
         assert!(
             b.rope_rows(&mut out, 2, &tables).is_err(),
             "too few positions"
         );
-        assert!(RopeTables::new(3, 1, 1e4).is_err());
+        assert!(RopeTables::new(3, &[1], 1e4).is_err());
         assert!(b.gelu_gate(&mut out, &[1.0]).is_err());
         let w = [1.0; 4];
         assert!(b.rmsnorm_rows(&q, 4, &w[1..], 1e-6, &mut out).is_err());

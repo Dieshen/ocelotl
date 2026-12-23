@@ -6,22 +6,83 @@
 //! it builds a new pipeline for every text length: Harrier 270m took 251 ms a
 //! text over 40 different lengths and 59 ms over 40 of the same.
 
+use cubecl::frontend::FloatOps;
 use cubecl::prelude::*;
+use half::f16;
 use ocelotl_core::Result;
 
-use super::decoder_ops::{check_len, resident, swap};
-use super::{CubeClKernelBackend, GpuRuntime, cubecl_wgpu_err, tree_max_shared, tree_sum_shared};
+use super::decoder_ops::{cell_count, cell_dim, check_len, resident, swap};
+use super::{
+    CubeClKernelBackend, GpuDevice, GpuRuntime, cubecl_wgpu_err, tree_max_shared, tree_sum_shared,
+};
 use crate::DeviceTensor;
 use crate::encoder::FullAttentionShape;
 
 const NORM_THREADS: u32 = 64;
-/// Values per vector load.
+/// Values per vector load. An `ArrayArg` still takes its length in values:
+/// CubeCL divides by this, and a kernel's `len()` is in vectors.
 const LANES: usize = 4;
-/// Output block of one workgroup, and the micro-tile each thread holds.
+/// Attention's output block for one workgroup, and the tile each thread holds.
 const BLOCK: usize = 64;
 const TILE: usize = 4;
 /// Vectors of the inner dimension staged through shared memory at a time.
 const STAGE: usize = 8;
+
+/// How [`linear_rows_kernel`] divides its output: the rows and columns of one
+/// workgroup's block, and of the tile each of its threads holds; and how many
+/// vectors of the inner dimension it stages through shared memory at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinearTiles {
+    block: (usize, usize),
+    tile: (usize, usize),
+    stage: usize,
+}
+
+impl LinearTiles {
+    const TINY: Self = Self::new((16, 32), (1, 2), 32);
+    const SHORT: Self = Self::new((32, 32), (2, 2), 16);
+    const MIDDLE: Self = Self::new((64, 64), (4, 4), 8);
+    const LONG: Self = Self::new((128, 128), (8, 8), 8);
+    /// [`Self::LONG`] for devices without its 32 KiB of shared memory.
+    const LONG_SMALL: Self = Self::new((64, 128), (8, 4), 8);
+
+    const fn new(block: (usize, usize), tile: (usize, usize), stage: usize) -> Self {
+        Self { block, tile, stage }
+    }
+
+    /// Few rows are limited by waiting for the weights, so they want many small
+    /// workgroups that each ask for a lot at once. Many rows are limited by
+    /// arithmetic, so they want big tiles that reuse each load.
+    ///
+    /// Milliseconds for a Harrier 270m forward on an RX 6600: tiny against
+    /// middle, 6.9 and 12.3 at 16 rows; short against middle, 9.1 and 12.7 at
+    /// 32; middle against long, 17 and 21 at 128, 90 and 77 at 1024. Tune this
+    /// on a whole model: timing one matrix over and over reads it from cache
+    /// and picks the wrong tile for short texts.
+    fn pick(rows: usize, shared_bytes: usize, precision: Precision) -> Self {
+        match rows {
+            0..=16 => Self::TINY,
+            17..=32 => Self::SHORT,
+            33..=256 => Self::MIDDLE,
+            // The long tile's f16 pipeline did not finish building in 20 s.
+            _ if precision == Precision::F16 => Self::LONG_SMALL,
+            _ if Self::LONG.shared_bytes() > shared_bytes => Self::LONG_SMALL,
+            _ => Self::LONG,
+        }
+    }
+
+    fn shared_bytes(self) -> usize {
+        (self.block.0 + self.block.1) * self.stage * LANES * size_of::<f32>()
+    }
+}
+
+fn has_f16(client: &ComputeClient<GpuRuntime>) -> bool {
+    use cubecl::ir::features::TypeUsage;
+    use cubecl::ir::{ElemType, FloatKind};
+    let f16 = ElemType::Float(FloatKind::F16).into();
+    let usage = client.features().type_usage(f16);
+    usage.contains(TypeUsage::Buffer) && usage.contains(TypeUsage::Arithmetic)
+}
 
 /// `count` workgroups, wrapped onto a second axis at WebGPU's 65,535.
 fn group_count(op: &str, count: usize) -> Result<CubeCount> {
@@ -31,7 +92,66 @@ fn group_count(op: &str, count: usize) -> Result<CubeCount> {
     Ok(CubeCount::Static(x, count.div_ceil(x), 1))
 }
 
+/// The arithmetic of a [`RowsWeight`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Precision {
+    #[default]
+    F32,
+    /// Weights stored as f16, and inputs rounded to it, with sums in f32. An
+    /// input past 65,504 becomes infinite, so check that the result is finite.
+    F16,
+}
+
+/// A linear weight on the device, for [`CubeClKernelBackend::linear_rows_d`].
+pub struct RowsWeight {
+    handle: cubecl::server::Handle,
+    in_features: usize,
+    out_features: usize,
+    precision: Precision,
+}
+
+impl RowsWeight {
+    /// The precision it was placed with, which may be wider than the one asked.
+    pub fn precision(&self) -> Precision {
+        self.precision
+    }
+}
+
+/// Where each text of a batch sits when their rows are laid end to end, on the
+/// device. Built once per forward and shared by every layer.
+pub struct TextSpans {
+    /// `[first row, rows]` per text.
+    handle: cubecl::server::Handle,
+    texts: usize,
+    rows: usize,
+    longest: usize,
+}
+
 impl CubeClKernelBackend {
+    /// Lay texts of these lengths end to end.
+    pub fn text_spans(&self, lengths: &[usize]) -> Result<TextSpans> {
+        let mut spans = Vec::with_capacity(lengths.len() * 2);
+        let mut rows = 0usize;
+        for &n in lengths {
+            let end = rows
+                .checked_add(n)
+                .filter(|end| n > 0 && u32::try_from(*end).is_ok());
+            let end =
+                end.ok_or_else(|| cubecl_wgpu_err("text_spans: a text is empty or too long"))?;
+            spans.extend([rows as u32, n as u32]);
+            rows = end;
+        }
+        let longest = lengths.iter().copied().max();
+        let longest = longest.ok_or_else(|| cubecl_wgpu_err("text_spans: no texts"))?;
+        let client = GpuRuntime::client(&GpuDevice::default());
+        Ok(TextSpans {
+            handle: client.create_from_slice(u32::as_bytes(&spans)),
+            texts: lengths.len(),
+            rows,
+            longest,
+        })
+    }
+
     /// `rmsnorm_d` with a workgroup per row in place of a thread per row.
     pub fn rmsnorm_rows_d(
         &self,
@@ -72,69 +192,181 @@ impl CubeClKernelBackend {
         Ok(())
     }
 
+    /// Upload a `[out][in]` weight, `in_features` a multiple of four.
+    ///
+    /// F16 falls back to F32 where the device has no f16 arithmetic or the
+    /// weight has a value f16 cannot hold.
+    pub fn place_rows_weight(
+        &self,
+        weight_out_by_in: &[f32],
+        in_features: usize,
+        out_features: usize,
+        precision: Precision,
+    ) -> Result<RowsWeight> {
+        if in_features == 0
+            || out_features == 0
+            || in_features % LANES != 0
+            || out_features.checked_mul(in_features) != Some(weight_out_by_in.len())
+        {
+            return Err(cubecl_wgpu_err(format!(
+                "place_rows_weight: {} weights are not {out_features}x{in_features} with a multiple of {LANES} inputs",
+                weight_out_by_in.len()
+            )));
+        }
+        let client = GpuRuntime::client(&GpuDevice::default());
+        let fits = |w: &f32| w.abs() <= f16::MAX.to_f32();
+        let half =
+            precision == Precision::F16 && has_f16(&client) && weight_out_by_in.iter().all(fits);
+        let (handle, precision) = if half {
+            let narrow: Vec<f16> = weight_out_by_in.iter().map(|w| f16::from_f32(*w)).collect();
+            (
+                client.create_from_slice(f16::as_bytes(&narrow)),
+                Precision::F16,
+            )
+        } else {
+            let wide = f32::as_bytes(weight_out_by_in);
+            (client.create_from_slice(wide), Precision::F32)
+        };
+        Ok(RowsWeight {
+            handle,
+            in_features,
+            out_features,
+            precision,
+        })
+    }
+
+    /// `gate = gelu(gate) * up`, with the tanh form of GELU.
+    pub fn gelu_gate_d(&self, gate: &DeviceTensor, up: &DeviceTensor) -> Result<()> {
+        self.gate_d("gelu_gate_d", gate, up, true)
+    }
+
+    /// `gate = silu(gate) * up`.
+    pub fn silu_gate_d(&self, gate: &DeviceTensor, up: &DeviceTensor) -> Result<()> {
+        self.gate_d("silu_gate_d", gate, up, false)
+    }
+
+    fn gate_d(&self, op: &str, gate: &DeviceTensor, up: &DeviceTensor, gelu: bool) -> Result<()> {
+        let (gate, up) = (resident(op, "gate", gate)?, resident(op, "up", up)?);
+        check_len(op, "up", up, Some(gate.len_f32))?;
+        if gate.len_f32 % LANES != 0 {
+            return Err(cubecl_wgpu_err(format!(
+                "{op}: {} values are not a multiple of {LANES}",
+                gate.len_f32
+            )));
+        }
+        let vectors = gate.len_f32 / LANES;
+        let output = gate.client.empty(size_of::<f32>() * gate.len_f32);
+        // SAFETY: the lengths are equal and the kernel stops past them.
+        unsafe {
+            gate_kernel::launch_unchecked::<GpuRuntime>(
+                &gate.client,
+                cell_count(vectors)?,
+                cell_dim(),
+                LANES,
+                ArrayArg::from_raw_parts(gate.clone_handle(), gate.len_f32),
+                ArrayArg::from_raw_parts(up.clone_handle(), gate.len_f32),
+                ArrayArg::from_raw_parts(output.clone(), gate.len_f32),
+                gelu,
+            );
+        }
+        swap(gate, output);
+        Ok(())
+    }
+
     /// `linear_d` without a bias, reading four values per load.
-    /// `in_features` must be a multiple of four.
     pub fn linear_rows_d(
         &self,
         x: &DeviceTensor,
-        in_features: usize,
-        weight: &DeviceTensor,
-        out_features: usize,
+        weight: &RowsWeight,
         out: &DeviceTensor,
     ) -> Result<()> {
         const OP: &str = "linear_rows_d";
         let (x, out) = (resident(OP, "x", x)?, resident(OP, "out", out)?);
-        let weight = resident(OP, "weight", weight)?;
-        if in_features == 0
-            || out_features == 0
-            || in_features % LANES != 0
-            || x.len_f32 == 0
-            || x.len_f32 % in_features != 0
-        {
+        let (in_features, out_features) = (weight.in_features, weight.out_features);
+        if x.len_f32 == 0 || x.len_f32 % in_features != 0 {
             return Err(cubecl_wgpu_err(format!(
-                "{OP}: {} values are not rows of {in_features}, a multiple of {LANES}",
+                "{OP}: {} values are not rows of {in_features}",
                 x.len_f32
             )));
         }
         let rows = x.len_f32 / in_features;
-        check_len(OP, "weight", weight, out_features.checked_mul(in_features))?;
         check_len(OP, "out", out, rows.checked_mul(out_features))?;
-        let groups = |n: usize| {
-            u32::try_from(n.div_ceil(BLOCK))
+        let hardware = &x.client.properties().hardware;
+        let LinearTiles { block, tile, stage } =
+            LinearTiles::pick(rows, hardware.max_shared_memory_size, weight.precision);
+        let groups = |n: usize, block: usize| {
+            u32::try_from(n.div_ceil(block))
                 .ok()
                 .filter(|n| *n <= 65_535)
                 .ok_or_else(|| cubecl_wgpu_err(format!("{OP}: {n} is too many for one dispatch")))
         };
-        let side = (BLOCK / TILE) as u32;
+        let (down, across) = (block.0 / tile.0, block.1 / tile.1);
         let output = x.client.empty(size_of::<f32>() * out.len_f32);
         // SAFETY: lengths were checked above, and the kernel bounds every row
         // and output it reads or writes.
         unsafe {
-            linear_rows_kernel::launch_unchecked::<GpuRuntime>(
-                &x.client,
-                CubeCount::Static(groups(out_features)?, groups(rows)?, 1),
-                CubeDim::new_2d(side, side),
-                LANES,
-                ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32 / LANES),
-                ArrayArg::from_raw_parts(weight.clone_handle(), weight.len_f32 / LANES),
-                ArrayArg::from_raw_parts(output.clone(), out.len_f32),
-                rows,
-                in_features / LANES,
-                out_features,
-            );
+            match weight.precision {
+                Precision::F32 => linear_rows_kernel::launch_unchecked::<f32, GpuRuntime>(
+                    &x.client,
+                    CubeCount::Static(groups(out_features, block.1)?, groups(rows, block.0)?, 1),
+                    CubeDim::new_2d(across as u32, down as u32),
+                    LANES,
+                    ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                    ArrayArg::from_raw_parts(
+                        weight.handle.clone(),
+                        in_features * out_features / LANES,
+                    ),
+                    ArrayArg::from_raw_parts(output.clone(), out.len_f32),
+                    rows,
+                    in_features / LANES,
+                    out_features,
+                    block.0,
+                    block.1,
+                    tile.0,
+                    tile.1,
+                    down * across,
+                    stage,
+                ),
+                Precision::F16 => linear_rows_kernel::launch_unchecked::<f16, GpuRuntime>(
+                    &x.client,
+                    CubeCount::Static(groups(out_features, block.1)?, groups(rows, block.0)?, 1),
+                    CubeDim::new_2d(across as u32, down as u32),
+                    LANES,
+                    ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                    ArrayArg::from_raw_parts(
+                        weight.handle.clone(),
+                        in_features * out_features / LANES,
+                    ),
+                    ArrayArg::from_raw_parts(output.clone(), out.len_f32),
+                    rows,
+                    in_features / LANES,
+                    out_features,
+                    block.0,
+                    block.1,
+                    tile.0,
+                    tile.1,
+                    down * across,
+                    stage,
+                ),
+            }
         }
         swap(out, output);
         Ok(())
     }
 
     /// The device counterpart of [`crate::CpuKernelBackend::attention_full`]:
-    /// scores, softmax and weighted values as three kernels.
+    /// scores, softmax and weighted values as three kernels. Each text of
+    /// `spans` attends only to itself; `shape.rows` is the rows of all of them.
     /// `head_dim` must be a multiple of four.
+    ///
+    /// Scores take `texts * q_heads * longest^2` values, so batch texts of
+    /// similar length together.
     pub fn attention_full_d(
         &self,
         q: &DeviceTensor,
         k: &DeviceTensor,
         v: &DeviceTensor,
+        spans: &TextSpans,
         shape: FullAttentionShape,
         out: &DeviceTensor,
     ) -> Result<()> {
@@ -149,7 +381,7 @@ impl CubeClKernelBackend {
             causal,
             scale,
         } = shape;
-        if rows == 0
+        if rows != spans.rows
             || q_heads == 0
             || kv_heads == 0
             || q_heads % kv_heads != 0
@@ -164,17 +396,27 @@ impl CubeClKernelBackend {
         check_len(OP, "k", k, kv_len)?;
         check_len(OP, "v", v, kv_len)?;
         check_len(OP, "out", out, q_len)?;
-        let cells = rows
-            .checked_mul(rows)
-            .and_then(|n| n.checked_mul(q_heads))
+        let (longest, grids) = (spans.longest, spans.texts * q_heads);
+        let cells = longest
+            .checked_mul(longest)
+            .and_then(|n| n.checked_mul(grids))
             .filter(|n| u32::try_from(*n).is_ok())
-            .ok_or_else(|| cubecl_wgpu_err(format!("{OP}: {rows} rows is too many")))?;
+            .filter(|_| longest <= 65_535 && grids <= 65_535)
+            .ok_or_else(|| {
+                cubecl_wgpu_err(format!(
+                    "{OP}: {} texts of up to {longest} rows is too many",
+                    spans.texts
+                ))
+            })?;
 
         let client = &q.client;
         let scores = client.empty(cells * size_of::<f32>());
         let probs = client.empty(cells * size_of::<f32>());
         let output = client.empty(out.len_f32 * size_of::<f32>());
-        let (blocks, heads) = (rows.div_ceil(BLOCK) as u32, q_heads as u32);
+        let (blocks, grids) = (longest.div_ceil(BLOCK) as u32, grids as u32);
+        // SAFETY: `text_spans` wrote exactly two values per text.
+        let spans_arg =
+            || unsafe { ArrayArg::from_raw_parts(spans.handle.clone(), spans.texts * 2) };
         let side = (BLOCK / TILE) as u32;
         let vectors = head_dim / LANES;
         // SAFETY: lengths were checked above, and every kernel bounds the rows
@@ -182,13 +424,14 @@ impl CubeClKernelBackend {
         unsafe {
             attention_scores_kernel::launch_unchecked::<GpuRuntime>(
                 client,
-                CubeCount::Static(blocks, blocks, heads),
+                CubeCount::Static(blocks, blocks, grids),
                 CubeDim::new_2d(side, side),
                 LANES,
-                ArrayArg::from_raw_parts(q.clone_handle(), q.len_f32 / LANES),
-                ArrayArg::from_raw_parts(k.clone_handle(), k.len_f32 / LANES),
+                ArrayArg::from_raw_parts(q.clone_handle(), q.len_f32),
+                ArrayArg::from_raw_parts(k.clone_handle(), k.len_f32),
                 ArrayArg::from_raw_parts(scores.clone(), cells),
-                rows,
+                spans_arg(),
+                longest,
                 vectors,
                 q_heads,
                 kv_heads,
@@ -197,23 +440,25 @@ impl CubeClKernelBackend {
             );
             attention_softmax_kernel::launch_unchecked::<GpuRuntime>(
                 client,
-                group_count(OP, rows * q_heads)?,
+                CubeCount::Static(longest as u32, grids, 1),
                 CubeDim::new_1d(NORM_THREADS),
                 ArrayArg::from_raw_parts(scores, cells),
                 ArrayArg::from_raw_parts(probs.clone(), cells),
-                rows,
+                spans_arg(),
+                longest,
                 q_heads,
                 causal,
             );
             attention_values_kernel::launch_unchecked::<GpuRuntime>(
                 client,
-                CubeCount::Static(vectors.div_ceil(BLOCK) as u32, blocks, heads),
+                CubeCount::Static(vectors.div_ceil(BLOCK) as u32, blocks, grids),
                 CubeDim::new_2d(side, side),
                 LANES,
                 ArrayArg::from_raw_parts(probs, cells),
-                ArrayArg::from_raw_parts(v.clone_handle(), v.len_f32 / LANES),
-                ArrayArg::from_raw_parts(output.clone(), out.len_f32 / LANES),
-                rows,
+                ArrayArg::from_raw_parts(v.clone_handle(), v.len_f32),
+                ArrayArg::from_raw_parts(output.clone(), out.len_f32),
+                spans_arg(),
+                longest,
                 vectors,
                 q_heads,
                 kv_heads,
@@ -258,103 +503,145 @@ fn rmsnorm_rows_kernel(
     }
 }
 
-/// Where shared memory keeps vector `k` of line `tile * TILE + line`.
+/// Where shared memory keeps vector `k` of `line`, for lines read by threads
+/// that each hold `tile` of them.
 ///
 /// Neighbouring threads must land on neighbouring vectors. AMD interleaves
 /// shared memory over 32 banks a word at a time, so with the lines laid end to
 /// end every thread of a row would read the same bank and wait in turn.
 #[cube]
-fn staged(k: usize, line: usize, tile: usize) -> usize {
-    (k * TILE + line) * (BLOCK / TILE) + tile
+fn staged(k: usize, line: usize, #[comptime] block: usize, #[comptime] tile: usize) -> usize {
+    (k * tile + line % tile) * (block / tile) + line / tile
 }
 
-/// A workgroup computes a `BLOCK x BLOCK` piece of the output and each thread a
-/// `TILE x TILE` piece of that, held in registers. The inner dimension passes
-/// through shared memory [`STAGE`] vectors at a time. Accumulators stay
-/// vectors to the end, so the sum order is one sum per lane, then the lanes.
+/// A workgroup computes a `block` of the output and each thread a `tile` of
+/// that, held in registers. The inner dimension passes through shared memory
+/// `stage` vectors at a time.
+///
+/// `W` is the type of the weights and of shared memory. Sums are f32 either
+/// way: with f16 the gain is in half the memory traffic, and AMD multiplies f16
+/// into an f32 sum in one instruction.
 #[cube(launch_unchecked)]
-fn linear_rows_kernel<N: Size>(
+#[allow(clippy::too_many_arguments)]
+fn linear_rows_kernel<W: Float, N: Size>(
     x: &Array<Vector<f32, N>>,
-    weight: &Array<Vector<f32, N>>,
+    weight: &Array<Vector<W, N>>,
     output: &mut Array<f32>,
     rows: usize,
     #[comptime] in_vectors: usize,
     #[comptime] out_features: usize,
+    #[comptime] block_rows: usize,
+    #[comptime] block_cols: usize,
+    #[comptime] tile_rows: usize,
+    #[comptime] tile_cols: usize,
+    #[comptime] threads: usize,
+    #[comptime] stage: usize,
 ) {
-    let (tx, ty) = (UNIT_POS_X as usize, UNIT_POS_Y as usize);
     let tid = UNIT_POS as usize;
-    let threads = 256usize;
-    let row0 = CUBE_POS_Y as usize * BLOCK;
-    let col0 = CUBE_POS_X as usize * BLOCK;
-    let mut xs = SharedMemory::<Vector<f32, N>>::new(BLOCK * STAGE);
-    let mut ws = SharedMemory::<Vector<f32, N>>::new(BLOCK * STAGE);
-    let mut acc = Array::<Vector<f32, N>>::new(TILE * TILE);
+    let row0 = CUBE_POS_Y as usize * block_rows;
+    let col0 = CUBE_POS_X as usize * block_cols;
+    // This thread's first row and column within the block.
+    let my_row = UNIT_POS_Y as usize * tile_rows;
+    let my_col = UNIT_POS_X as usize * tile_cols;
+    let mut xs = SharedMemory::<Vector<W, N>>::new(block_rows * stage);
+    let mut ws = SharedMemory::<Vector<W, N>>::new(block_cols * stage);
+    let mut acc = Array::<f32>::new(tile_rows * tile_cols);
     #[unroll]
-    for i in 0..TILE * TILE {
-        acc[i] = Vector::new(0.0);
+    for i in 0..tile_rows * tile_cols {
+        acc[i] = f32::new(0.0);
     }
-    let zero = Vector::new(0.0);
-    for stage in 0..in_vectors.div_ceil(STAGE) {
-        let k0 = stage * STAGE;
+    for step in 0..in_vectors.div_ceil(stage) {
         #[unroll]
-        for l in 0..BLOCK * STAGE / 256 {
+        for l in 0..block_rows * stage / threads {
             let e = tid + l * threads;
-            let line = e / STAGE;
-            let k = k0 + e % STAGE;
-            let (row, col) = (row0 + line, col0 + line);
-            let mut xv = zero;
-            let mut wv = zero;
-            if k < in_vectors {
-                if row < rows {
-                    xv = x[row * in_vectors + k];
-                }
-                if col < out_features {
-                    wv = weight[col * in_vectors + k];
-                }
+            let (line, k) = (e / stage, step * stage + e % stage);
+            let mut value = Vector::new(W::new(0.0));
+            if k < in_vectors && row0 + line < rows {
+                value = Vector::cast_from(x[(row0 + line) * in_vectors + k]);
             }
-            let at = staged(e % STAGE, line % TILE, line / TILE);
-            xs[at] = xv;
-            ws[at] = wv;
+            xs[staged(e % stage, line, block_rows, tile_rows)] = value;
+        }
+        #[unroll]
+        for l in 0..block_cols * stage / threads {
+            let e = tid + l * threads;
+            let (line, k) = (e / stage, step * stage + e % stage);
+            let mut value = Vector::new(W::new(0.0));
+            if k < in_vectors && col0 + line < out_features {
+                value = weight[(col0 + line) * in_vectors + k];
+            }
+            ws[staged(e % stage, line, block_cols, tile_cols)] = value;
         }
         sync_cube();
         #[unroll]
-        for k in 0..STAGE {
-            let mut wr = Array::<Vector<f32, N>>::new(TILE);
+        for k in 0..stage {
+            let mut wr = Array::<Vector<W, N>>::new(tile_cols);
             #[unroll]
-            for j in 0..TILE {
-                wr[j] = ws[staged(k, j, tx)];
+            for j in 0..tile_cols {
+                wr[j] = ws[staged(k, my_col + j, block_cols, tile_cols)];
             }
             #[unroll]
-            for i in 0..TILE {
-                let xr = xs[staged(k, i, ty)];
+            for i in 0..tile_rows {
+                let xr = xs[staged(k, my_row + i, block_rows, tile_rows)];
                 #[unroll]
-                for j in 0..TILE {
-                    acc[i * TILE + j] = fma(xr, wr[j], acc[i * TILE + j]);
+                for j in 0..tile_cols {
+                    let w = wr[j];
+                    let at = i * tile_cols + j;
+                    #[unroll]
+                    for lane in 0..N::value() {
+                        let (a, b) = (f32::cast_from(xr[lane]), f32::cast_from(w[lane]));
+                        acc[at] = fma(a, b, acc[at]);
+                    }
                 }
             }
         }
         sync_cube();
     }
     #[unroll]
-    for i in 0..TILE {
+    for i in 0..tile_rows {
         #[unroll]
-        for j in 0..TILE {
-            let row = row0 + ty * TILE + i;
-            let col = col0 + tx * TILE + j;
+        for j in 0..tile_cols {
+            let row = row0 + my_row + i;
+            let col = col0 + my_col + j;
             if row < rows && col < out_features {
-                let a = acc[i * TILE + j];
-                let mut sum = f32::new(0.0);
-                #[unroll]
-                for l in 0..N::value() {
-                    sum += a[l];
-                }
-                output[row * out_features + col] = sum;
+                output[row * out_features + col] = acc[i * tile_cols + j];
             }
         }
     }
 }
 
-/// `scores[h][i][j] = q_i . k_j * scale`, blocked as in [`linear_rows_kernel`].
+/// `gate[i] = activation(gate[i]) * up[i]`.
+#[cube(launch_unchecked)]
+fn gate_kernel<N: Size>(
+    gate: &Array<Vector<f32, N>>,
+    up: &Array<Vector<f32, N>>,
+    out: &mut Array<Vector<f32, N>>,
+    #[comptime] gelu: bool,
+) {
+    let i = ABSOLUTE_POS;
+    if i >= out.len() {
+        terminate!();
+    }
+    let v = gate[i];
+    let one = Vector::new(1.0);
+    if gelu {
+        // tanh saturates long before 10; past it some drivers overflow to NaN.
+        let (low, high) = (Vector::<f32, N>::new(-10.0), Vector::<f32, N>::new(10.0));
+        let z = <Vector<f32, N> as FloatOps>::clamp(v, low, high);
+        let cubic = one + Vector::new(0.044_715) * z * z;
+        let t = Vector::tanh(Vector::new(0.797_884_6) * z * cubic);
+        // `1 + t` need not be exactly 0, so bound what it multiplies too.
+        let v = <Vector<f32, N> as FloatOps>::max(v, low);
+        out[i] = Vector::new(0.5) * v * (one + t) * up[i];
+    } else {
+        // Below -88 silu is 0 to f32 precision and `exp(-v)` overflows.
+        let z = <Vector<f32, N> as FloatOps>::max(v, Vector::<f32, N>::new(-88.0));
+        // `-z` on a vector does not compile on CubeCL 0.10's HIP backend.
+        let minus_z = Vector::new(0.0) - z;
+        out[i] = z / (one + Vector::exp(minus_z)) * up[i];
+    }
+}
+
+/// `scores[text, h][i][j] = q_i . k_j * scale`, blocked like [`linear_rows_kernel`].
 /// Blocks a causal model never reads are skipped.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -362,7 +649,8 @@ fn attention_scores_kernel<N: Size>(
     q: &Array<Vector<f32, N>>,
     k: &Array<Vector<f32, N>>,
     scores: &mut Array<f32>,
-    rows: usize,
+    spans: &Array<u32>,
+    longest: usize,
     #[comptime] vectors: usize,
     #[comptime] q_heads: usize,
     #[comptime] kv_heads: usize,
@@ -373,9 +661,12 @@ fn attention_scores_kernel<N: Size>(
     let tid = UNIT_POS as usize;
     let row0 = CUBE_POS_Y as usize * BLOCK;
     let col0 = CUBE_POS_X as usize * BLOCK;
-    let h = CUBE_POS_Z as usize;
+    let grid = CUBE_POS_Z as usize;
+    let h = grid % q_heads;
+    let first = spans[grid / q_heads * 2] as usize;
+    let rows = spans[grid / q_heads * 2 + 1] as usize;
     let kh = h / (q_heads / kv_heads);
-    if causal && col0 > row0 {
+    if row0 >= rows || col0 >= rows || (causal && col0 > row0) {
         terminate!();
     }
     let mut qs = SharedMemory::<Vector<f32, N>>::new(BLOCK * STAGE);
@@ -396,13 +687,13 @@ fn attention_scores_kernel<N: Size>(
             let mut kv = zero;
             if c < vectors {
                 if row0 + line < rows {
-                    qv = q[((row0 + line) * q_heads + h) * vectors + c];
+                    qv = q[((first + row0 + line) * q_heads + h) * vectors + c];
                 }
                 if col0 + line < rows {
-                    kv = k[((col0 + line) * kv_heads + kh) * vectors + c];
+                    kv = k[((first + col0 + line) * kv_heads + kh) * vectors + c];
                 }
             }
-            let at = staged(e % STAGE, line % TILE, line / TILE);
+            let at = staged(e % STAGE, line, BLOCK, TILE);
             qs[at] = qv;
             ks[at] = kv;
         }
@@ -412,11 +703,11 @@ fn attention_scores_kernel<N: Size>(
             let mut kr = Array::<Vector<f32, N>>::new(TILE);
             #[unroll]
             for j in 0..TILE {
-                kr[j] = ks[staged(c, j, tx)];
+                kr[j] = ks[staged(c, tx * TILE + j, BLOCK, TILE)];
             }
             #[unroll]
             for i in 0..TILE {
-                let qr = qs[staged(c, i, ty)];
+                let qr = qs[staged(c, ty * TILE + i, BLOCK, TILE)];
                 #[unroll]
                 for j in 0..TILE {
                     acc[i * TILE + j] = fma(qr, kr[j], acc[i * TILE + j]);
@@ -438,7 +729,7 @@ fn attention_scores_kernel<N: Size>(
                 for l in 0..N::value() {
                     sum += a[l];
                 }
-                scores[(h * rows + row) * rows + col] = sum * scale;
+                scores[(grid * longest + row) * longest + col] = sum * scale;
             }
         }
     }
@@ -458,22 +749,24 @@ fn columns_read(row: usize, rows: usize, causal: bool) -> usize {
     end
 }
 
-/// Softmax over the columns each row sees, one workgroup per head and row.
+/// Softmax over the columns each row sees, one workgroup per text, head and row.
 /// Hidden columns that the next kernel reads are written as zero.
 #[cube(launch_unchecked)]
 fn attention_softmax_kernel(
     scores: &Array<f32>,
     probs: &mut Array<f32>,
-    rows: usize,
+    spans: &Array<u32>,
+    longest: usize,
     #[comptime] q_heads: usize,
     #[comptime] causal: bool,
 ) {
-    let line = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
-    if line >= rows * q_heads {
+    let row = CUBE_POS_X as usize;
+    let grid = CUBE_POS_Y as usize;
+    let rows = spans[grid / q_heads * 2 + 1] as usize;
+    if row >= rows {
         terminate!();
     }
-    let row = line % rows;
-    let base = line * rows;
+    let base = (grid * longest + row) * longest;
     let tid = UNIT_POS as usize;
     let threads = CUBE_DIM as usize;
     let mut seen = rows;
@@ -507,7 +800,7 @@ fn attention_softmax_kernel(
     }
 }
 
-/// `out[i][h] = sum_j probs[h][i][j] * v_j`. A thread holds four rows by four
+/// `out[i][h] = sum_j probs[text, h][i][j] * v_j`. A thread holds four rows by four
 /// vectors of the head; the sum over `j` passes through shared memory.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -515,7 +808,8 @@ fn attention_values_kernel<N: Size>(
     probs: &Array<f32>,
     v: &Array<Vector<f32, N>>,
     out: &mut Array<Vector<f32, N>>,
-    rows: usize,
+    spans: &Array<u32>,
+    longest: usize,
     #[comptime] vectors: usize,
     #[comptime] q_heads: usize,
     #[comptime] kv_heads: usize,
@@ -525,8 +819,14 @@ fn attention_values_kernel<N: Size>(
     let tid = UNIT_POS as usize;
     let row0 = CUBE_POS_Y as usize * BLOCK;
     let col0 = CUBE_POS_X as usize * BLOCK;
-    let h = CUBE_POS_Z as usize;
+    let grid = CUBE_POS_Z as usize;
+    let h = grid % q_heads;
+    let first = spans[grid / q_heads * 2] as usize;
+    let rows = spans[grid / q_heads * 2 + 1] as usize;
     let kh = h / (q_heads / kv_heads);
+    if row0 >= rows {
+        terminate!();
+    }
     let mut ps = SharedMemory::<f32>::new(BLOCK * STAGE);
     let mut vs = SharedMemory::<Vector<f32, N>>::new(BLOCK * STAGE);
     let mut acc = Array::<Vector<f32, N>>::new(TILE * TILE);
@@ -545,15 +845,15 @@ fn attention_values_kernel<N: Size>(
             let (line, pj) = (e / STAGE, stage * STAGE + e % STAGE);
             let mut p = f32::new(0.0);
             if row0 + line < rows && pj < end {
-                p = probs[(h * rows + row0 + line) * rows + pj];
+                p = probs[(grid * longest + row0 + line) * longest + pj];
             }
-            ps[staged(e % STAGE, line % TILE, line / TILE)] = p;
+            ps[staged(e % STAGE, line, BLOCK, TILE)] = p;
             let (c, vj) = (e % BLOCK, stage * STAGE + e / BLOCK);
             let mut value = zero;
             if col0 + c < vectors && vj < end {
-                value = v[(vj * kv_heads + kh) * vectors + col0 + c];
+                value = v[((first + vj) * kv_heads + kh) * vectors + col0 + c];
             }
-            vs[staged(e / BLOCK, c % TILE, c / TILE)] = value;
+            vs[staged(e / BLOCK, c, BLOCK, TILE)] = value;
         }
         sync_cube();
         #[unroll]
@@ -561,11 +861,11 @@ fn attention_values_kernel<N: Size>(
             let mut vr = Array::<Vector<f32, N>>::new(TILE);
             #[unroll]
             for c in 0..TILE {
-                vr[c] = vs[staged(j, c, tx)];
+                vr[c] = vs[staged(j, tx * TILE + c, BLOCK, TILE)];
             }
             #[unroll]
             for i in 0..TILE {
-                let p = Vector::new(ps[staged(j, i, ty)]);
+                let p = Vector::new(ps[staged(j, ty * TILE + i, BLOCK, TILE)]);
                 #[unroll]
                 for c in 0..TILE {
                     acc[i * TILE + c] = fma(p, vr[c], acc[i * TILE + c]);
@@ -581,7 +881,28 @@ fn attention_values_kernel<N: Size>(
             let row = row0 + ty * TILE + i;
             let col = col0 + tx * TILE + c;
             if row < rows && col < vectors {
-                out[(row * q_heads + h) * vectors + col] = acc[i * TILE + c];
+                out[((first + row) * q_heads + h) * vectors + col] = acc[i * TILE + c];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_tiles_are_used_only_where_shared_memory_holds_them() {
+        use LinearTiles as T;
+        assert_eq!(LinearTiles::LONG.shared_bytes(), 32 * 1024);
+        assert_eq!(T::pick(2048, 32 * 1024, Precision::F32), T::LONG);
+        assert_eq!(T::pick(2048, 32 * 1024 - 1, Precision::F32), T::LONG_SMALL);
+        // Every loop count in the kernel divides exactly.
+        for t in [T::TINY, T::SHORT, T::MIDDLE, T::LONG, T::LONG_SMALL] {
+            let threads = t.block.0 / t.tile.0 * (t.block.1 / t.tile.1);
+            assert!(threads <= 256, "{t:?}");
+            for (block, tile) in [(t.block.0, t.tile.0), (t.block.1, t.tile.1)] {
+                assert_eq!((block % tile, block * t.stage % threads), (0, 0), "{t:?}");
             }
         }
     }
