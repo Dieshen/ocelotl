@@ -529,6 +529,10 @@ impl CubeClKernelBackend {
         if let Some(scales) = weight.scales.as_ref().filter(|_| has_byte_dot(&x.client)) {
             return linear_rows_dot(x, weight, scales, rows, out);
         }
+        if rows == 1 && weight.scales.is_none() && out_features <= 65_535 {
+            linear_one_row(x, weight, out);
+            return Ok(());
+        }
         let (down, across) = (block.0 / tile.0, block.1 / tile.1);
         let (values, blocks) = (
             in_features * out_features,
@@ -731,6 +735,65 @@ impl CubeClKernelBackend {
         }
         swap(out, output);
         Ok(())
+    }
+}
+
+/// [`CubeClKernelBackend::linear_rows_d`] for one row. Its smallest block is 16
+/// rows and costs the same for one. Lengths were checked there, and there are
+/// at most 65,535 outputs. Two rows would read the weights twice, which loses
+/// on a matrix too big for the cache.
+fn linear_one_row(x: &WgpuDeviceBuffer, weight: &RowsWeight, out: &WgpuDeviceBuffer) {
+    let (in_features, out_features) = (weight.in_features, weight.out_features);
+    let client = &x.client;
+    let output = client.empty(size_of::<f32>() * out.len_f32);
+    let count = CubeCount::Static(out_features as u32, 1, 1);
+    let dim = CubeDim::new_1d(NORM_THREADS);
+    // SAFETY: each length is what its buffer holds; a cube reads one row of
+    // weights and writes the one output that is its own.
+    unsafe {
+        let x = BufferArg::from_raw_parts(x.clone_handle(), x.len_f32);
+        let w = BufferArg::from_raw_parts(weight.handle.clone(), in_features * out_features);
+        let o = BufferArg::from_raw_parts(output.clone(), out.len_f32);
+        let vectors = in_features / LANES;
+        match weight.precision {
+            Precision::F32 => linear_one_row_kernel::launch_unchecked::<f32>(
+                client, count, dim, LANES, x, w, o, vectors,
+            ),
+            Precision::F16 => linear_one_row_kernel::launch_unchecked::<f16>(
+                client, count, dim, LANES, x, w, o, vectors,
+            ),
+        }
+    }
+    swap(out, output);
+}
+
+/// One cube per output; its threads share out the inner dimension.
+#[cube(launch_unchecked)]
+fn linear_one_row_kernel<W: Float, N: Size>(
+    x: &[Vector<f32, N>],
+    weight: &[Vector<W, N>],
+    output: &mut [f32],
+    vectors: usize,
+) {
+    let column = CUBE_POS_X as usize;
+    let tid = UNIT_POS as usize;
+    let threads = CUBE_DIM as usize;
+    let mut acc = Vector::<f32, N>::new(0.0);
+    for k in range_stepped(tid, vectors, threads) {
+        let w = Vector::<f32, N>::cast_from(weight[column * vectors + k]);
+        acc = fma(x[k], w, acc);
+    }
+    let mut sum = f32::new(0.0);
+    #[unroll]
+    for l in 0..N::value() {
+        sum += acc.extract(l);
+    }
+    let mut sums = Shared::<[f32]>::new_slice(64usize);
+    sums[tid] = sum;
+    sync_cube();
+    tree_sum_shared(&mut sums, tid, threads);
+    if tid == 0 {
+        output[column] = sums[0];
     }
 }
 

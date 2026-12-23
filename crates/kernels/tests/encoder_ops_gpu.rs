@@ -157,6 +157,10 @@ fn linear_rows_matches_the_cpu() {
     // both sides of each change of tile.
     for (rows, inp, out) in [
         (1, 4, 1),
+        (1, 2560, 256),
+        (3, 256, 2560),
+        (4, 644, 33),
+        (5, 644, 33),
         (16, 644, 33),
         (17, 132, 32),
         (32, 68, 31),

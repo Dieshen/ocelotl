@@ -104,12 +104,17 @@ impl CubeClKernelBackend {
     /// Run `place` with the device memory it takes set aside for good, as a
     /// model's weights want. Hundreds of small weights among the short-lived
     /// buffers make every later allocation search past them: 10 us in place of
-    /// 0.6 with 500 of them, and a model step makes over a thousand.
+    /// 0.6 with 500 of them, and a model step makes hundreds.
+    ///
+    /// Only on CUDA. On Vulkan it costs a Gemma4 prompt 12% of its speed and
+    /// gains 1 to 4% writing; ROCm has not been measured.
     #[cfg(feature = "_gpu")]
     pub fn place_for_good<T: Send>(&self, place: impl FnOnce() -> T + Send) -> T {
-        gpu_device()
-            .client()
-            .memory_persistent_allocation((), |()| place())
+        let client = gpu_device().client();
+        if client.name() != "cuda" {
+            return place();
+        }
+        client.memory_persistent_allocation((), |()| place())
     }
 
     /// Give device memory that nothing uses back to the driver, such as that of
