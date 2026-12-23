@@ -193,7 +193,10 @@ fn attention_full_matches_the_cpu() {
         (&[130, 7, 129], 16, 8, 128),
     ];
     for (lengths, q_heads, kv_heads, head_dim) in cases {
-        for causal in [true, false] {
+        // Windows inside a stage, across its edge and across a block, and one
+        // longer than any text.
+        let windows = [Some(1), Some(7), Some(65), Some(500)].map(|w| (true, w));
+        for (causal, window) in [(true, None), (false, None)].into_iter().chain(windows) {
             let rows: usize = lengths.iter().sum();
             let shape = |rows| FullAttentionShape {
                 rows,
@@ -201,6 +204,7 @@ fn attention_full_matches_the_cpu() {
                 kv_heads,
                 head_dim,
                 causal,
+                window,
                 scale: 1.0 / (head_dim as f32).sqrt(),
             };
             let (qd, kd) = (q_heads * head_dim, kv_heads * head_dim);

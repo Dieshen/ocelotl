@@ -653,8 +653,8 @@ evidence the project owner accepted Q8_0 on the GPU without the rounding
 - Data and script: `bench-results/gemma4-against-original-positions.csv`,
   `tools/gemma4-against-original.py report`.
 
-**On Vulkan the GPU gate test is therefore expected to fail on Q8_0**, on p99
-alone, at 0.035982. Any other failure, or a different value, is a change to look into.
+So the GPU gate test failed on Q8_0 here, on p99 alone. What it is expected to
+give today is under "The GPU path today" below.
 `Gemma4DeviceModel::place` accepts Q4_K_M and Q8_0 and returns an unsupported
 error for anything else.
 
@@ -675,8 +675,33 @@ Q8_0 was scored against Google's weights as above, by the same reading: mean
 of the difference to the Vulkan path include zero on all three metrics, and it
 is closer to the original than both llama.cpp Q8_0 runs on mean and top-1. On
 that evidence the project owner accepted Q8_0 on CUDA too, with both misses. No
-limit was changed. **On CUDA the Q8_0 gate is expected to fail on mean and p99,
-at those values.**
+limit was changed.
+
+**The GPU path today** (2026-12-23, commit 22fcbc4). RMS norm and attention moved
+to the kernels the embedders use. They add in another order, which changes the
+last bits on both runtimes:
+
+| metric vs llama.cpp CPU | Q4_K_M Vulkan | Q4_K_M CUDA | limit | Q8_0 Vulkan | Q8_0 CUDA | limit |
+|---|---|---|---|---|---|---|
+| mean KL divergence | 0.011276 | 0.011256 | 0.021078 | **0.003595, fail** | **0.003598, fail** | 0.003583 |
+| p99 KL divergence | 0.112831 | 0.112802 | 0.199631 | **0.036411, fail** | **0.036808, fail** | 0.031942 |
+| max KL divergence | 1.808 | 1.813 | 4.097 | 1.605 | 1.587 | 2.087 |
+| top-1 disagreements | 372 | 371 | 564.6 | 196 | 197 | 229.4 |
+| confident, p50 / p90 / p99 | 128 / 20 / 5 | 128 / 21 / 5 | 290.1 / 66.4 / 10.9 | 106 / 22 / 2 | 108 / 22 / 2 | 120.0 / 28.9 / 4.8 |
+
+| Q8_0 against the original | mean KLD | p99 KLD | max KLD | top-1 disagreements |
+|---|---|---|---|---|
+| Vulkan | 0.002736 | 0.026939 | 0.891 | 185 |
+| CUDA | 0.002691 | 0.026413 | 0.908 | 188 |
+
+Against the runs before the change, the paired intervals include zero on mean
+and p99. Both runtimes stay closer to the original than llama.cpp's Q8_0 runs on
+mean and top-1. The project owner's rule for a small Q8_0 miss is that ocelotl
+must be as close to the original as llama.cpp is, or closer. The mean miss on
+Vulkan is new and was accepted under it. No limit was changed.
+
+**The Q8_0 gate is expected to fail on mean and p99 on both runtimes, at these
+values.** Any other failure, or a different value, is a change to look into.
 
 **Layer check.** The gate cannot see a 10% error in one layer, so
 `gemma4_device_layers.rs` compares each of the 42 GPU layers with the CPU's on

@@ -37,6 +37,9 @@ pub struct FullAttentionShape {
     pub head_dim: usize,
     /// Each row sees itself and earlier rows only; otherwise every row.
     pub causal: bool,
+    /// With `causal`, a row sees at most this many rows, itself included.
+    /// `None` sees every earlier row. Without `causal` it must be `None`.
+    pub window: Option<usize>,
     pub scale: f32,
 }
 
@@ -46,6 +49,17 @@ pub struct RopeTables {
     head_dim: usize,
     cos: Vec<f32>,
     sin: Vec<f32>,
+}
+
+impl FullAttentionShape {
+    /// Heads that divide, and a window only where one has a meaning.
+    pub(crate) fn is_valid(&self) -> bool {
+        self.head_dim != 0
+            && self.q_heads != 0
+            && self.kv_heads != 0
+            && self.q_heads % self.kv_heads == 0
+            && self.window.is_none_or(|w| self.causal && w != 0)
+    }
 }
 
 impl RopeTables {
@@ -258,9 +272,10 @@ impl CpuKernelBackend {
             kv_heads,
             head_dim: hd,
             causal,
+            window,
             scale,
         } = shape;
-        if hd == 0 || q_heads == 0 || kv_heads == 0 || q_heads % kv_heads != 0 {
+        if !shape.is_valid() {
             return Err(kernel_err(format!("attention_full: bad shape {shape:?}")));
         }
         let (q_dim, kv_dim) = (q_heads * hd, kv_heads * hd);
@@ -309,9 +324,13 @@ impl CpuKernelBackend {
                 let kp = &kp[..seen * hd];
                 linear_out_by_in_chunk(mode, &qp, n, hd, kp, seen, None, &mut probs);
                 for (i, p) in probs.chunks_exact_mut(seen).enumerate() {
-                    let (p, hidden) = p.split_at_mut(if causal { first + i + 1 } else { seen });
+                    let end = if causal { first + i + 1 } else { seen };
+                    let start = window.map_or(0, |w| end.saturating_sub(w));
+                    let (p, later) = p.split_at_mut(end);
+                    let (earlier, p) = p.split_at_mut(start);
                     softmax_scaled(mode, p, scale);
-                    hidden.fill(0.0);
+                    earlier.fill(0.0);
+                    later.fill(0.0);
                 }
                 vp.clear();
                 vt.chunks_exact(rows)
@@ -472,8 +491,18 @@ mod tests {
     use crate::KernelBackend;
     use crate::attention::{
         scaled_dot_product_attention_bidirectional_with_scale,
-        scaled_dot_product_attention_with_scale,
+        scaled_dot_product_attention_windowed_with_scale, scaled_dot_product_attention_with_scale,
     };
+
+    fn check(shape: FullAttentionShape, q: &[f32], k: &[f32], v: &[f32], want: &[f32]) {
+        for b in backends() {
+            let mut got = vec![f32::NAN; q.len()];
+            b.attention_full(q, k, v, shape, &mut got).unwrap();
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 2e-5, "{shape:?} {:?}: {g} vs {w}", b.mode());
+            }
+        }
+    }
 
     fn backends() -> Vec<CpuKernelBackend> {
         let mut b = vec![CpuKernelBackend::scalar(), CpuKernelBackend::optimized()];
@@ -525,15 +554,27 @@ mod tests {
                     kv_heads,
                     head_dim,
                     causal,
+                    window: None,
                     scale,
                 };
-                for b in backends() {
-                    let mut got = vec![f32::NAN; q.len()];
-                    b.attention_full(&q, &k, &v, shape, &mut got).unwrap();
-                    for (g, w) in got.iter().zip(&want) {
-                        assert!((g - w).abs() < 2e-5, "{shape:?} {:?}: {g} vs {w}", b.mode());
-                    }
-                }
+                check(shape, &q, &k, &v, &want);
+            }
+            for window in [1, 5, rows, rows + 1] {
+                let mut want = vec![0.0; q.len()];
+                scaled_dot_product_attention_windowed_with_scale(
+                    &q, &k, &v, rows, q_heads, kv_heads, head_dim, window, scale, &mut want,
+                )
+                .unwrap();
+                let shape = FullAttentionShape {
+                    rows,
+                    q_heads,
+                    kv_heads,
+                    head_dim,
+                    causal: true,
+                    window: Some(window),
+                    scale,
+                };
+                check(shape, &q, &k, &v, &want);
             }
         }
     }
@@ -550,6 +591,7 @@ mod tests {
             kv_heads,
             head_dim,
             causal: true,
+            window: None,
             scale: 0.2,
         };
         let (q, k, v) = (
@@ -650,8 +692,17 @@ mod tests {
             kv_heads: 1,
             head_dim: 4,
             causal: true,
+            window: None,
             scale: 1.0,
         };
+        for (causal, window) in [(true, Some(0)), (false, Some(1))] {
+            let bad = FullAttentionShape {
+                causal,
+                window,
+                ..shape
+            };
+            assert!(!bad.is_valid(), "{bad:?}");
+        }
         let (q, kv, mut out) = ([0.0; 16], [0.0; 8], [0.0; 16]);
         assert!(b.attention_full(&q, &kv, &kv, shape, &mut out).is_ok());
         assert!(

@@ -1,6 +1,6 @@
 # Gemma4 on the GPU: prompt speed and memory
 
-*Measured 2026-12-22. RTX 4080 SUPER 16 GB (driver 617.14), i9-14900KF, Windows 11, CubeCL 0.10,
+*Measured 2026-12-22 and 23. RTX 4080 SUPER 16 GB (driver 617.14), i9-14900KF, Windows 11, CubeCL 0.10,
 unsloth `gemma-4-E4B-it-Q4_K_M.gguf` (SHA-256 in `fixtures/gemma4/llama_cpp_reference.json`).*
 
 | 1,024-token prompt, Q4_K_M | average tokens/s | over |
@@ -8,26 +8,35 @@ unsloth `gemma-4-E4B-it-Q4_K_M.gguf` (SHA-256 in `fixtures/gemma4/llama_cpp_refe
 | llama.cpp b11606 CUDA | 9,864 | 400 prompts, 41 s |
 | llama.cpp b11606 Vulkan, NVIDIA's own matrix extension | 9,216 | 350 prompts, 39 s |
 | llama.cpp b11606 Vulkan, `VK_KHR_cooperative_matrix` only | 6,697 | 250 prompts, 38 s |
-| **ocelotl, CUDA** (cfa974c) | **2,513** | three runs of 60 s, 2,505 to 2,518 |
-| **ocelotl, Vulkan** (6f9319f) | **1,599** | one run of 60 s |
+| **ocelotl, CUDA** (22fcbc4) | **3,658** | three runs of 60 s, 3,641 to 3,676 |
+| **ocelotl, Vulkan** (22fcbc4) | **1,832** | three runs of 60 s, 1,817 to 1,840 |
 
-**ocelotl is about four times slower than llama.cpp on CUDA, and about six times on Vulkan.**
+**ocelotl is 2.7 times slower than llama.cpp CUDA on CUDA, and 5.4 times on Vulkan.**
 llama.cpp ran with flash attention off.
 
-- Peak VRAM above idle was about 4.9 GB on CUDA and 4.7 to 4.8 GB on Vulkan. The weights alone are
+- Peak VRAM above idle was about 4.8 GB on CUDA and 4.9 GB on Vulkan. The weights alone are
   2.8 GB. llama.cpp CUDA used 3.8 GB in its `llama-perplexity` gate run.
 - ocelotl's time ends with the last position's logits on the host. The first pass, which compiles the
   shaders, is not counted.
-- About 70 to 95 ms of each pass goes on preparing the embeddings and producing the logits, much of it
+- About 80 to 95 ms of each pass, a third of it on CUDA, goes on preparing the embeddings and producing the logits, much of it
   on the CPU.
 - There is no GPU decode yet: every call runs a whole prompt.
+
+| what changed | CUDA | Vulkan |
+|---|---:|---:|
+| CUDA support (cfa974c, 6f9319f) | 2,513 | about 1,546 to 1,599 |
+| RMS norm with a workgroup per row (d5bc6ae) | 2,915 | 1,609 |
+| attention as scores, softmax and values (22fcbc4) | 3,658 | 1,832 |
+
+A layer's attention at 1,024 rows went from 1.6 to 0.3 ms with a window of 512, and from 4.4 to 0.6 ms
+without one. The old kernel recomputed every softmax weight for every output column.
 
 ## Why Vulkan keeps the slower kernel
 
 On CUDA a plane computes 4x4 output tiles and reads its operands from shared memory. On Vulkan the same
 kernel is faster at first, then stalls:
 
-| Vulkan, whole model, 60 s | average tokens/s | slowest pass |
+| Vulkan, whole model, 60 s, before the changes above | average tokens/s | slowest pass |
 |---|---:|---:|
 | one tile per plane (used) | 1,599 | 687 ms |
 | 4x4 tiles, loaded straight from the buffers | 1,395 | 2,811 ms |
