@@ -51,6 +51,9 @@ def main():
     p.add_argument("--llama", required=True, help="directory holding llama-embedding")
     p.add_argument("--gpu", help="cargo feature for the device path, e.g. cubecl-vulkan")
     p.add_argument("--bar", type=float, default=0.9999)
+    p.add_argument("--quantized", action="store_true",
+                   help="for a Q8_0 file: bar 0.999, and the ranking is shown but not required, since\n"
+                        "both programs round and neither is the reference")
     p.add_argument("--skip-long", action="store_true",
                    help="for EmbeddingGemma, whose sliding window ocelotl does not apply past 512 tokens")
     a = p.parse_args()
@@ -109,7 +112,7 @@ def main():
             cos = [dot(g, e) / math.sqrt(dot(g, g) * dot(e, e)) for g, e in zip(got, ref)]
             worst = min(range(len(cos)), key=cos.__getitem__)
             same = order(got) == order(ref)
-            ok = min(cos) >= a.bar and same
+            ok = min(cos) >= (0.999 if a.quantized else a.bar) and (same or a.quantized)
             failed |= not ok
             print(f"{a.model} {f'GPU {gpu}' if gpu else 'CPU'}: {'PASS' if ok else 'FAIL'}  worst cosine {min(cos):.7f} "
                   f"({len(ids[worst])} tokens)  same ranking: {same}  texts {len(cos)}, "

@@ -11,6 +11,7 @@
 //! outside.
 
 mod packed;
+mod packed_q8;
 
 use std::sync::OnceLock;
 
