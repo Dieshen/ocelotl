@@ -122,8 +122,11 @@ Tried on 2026-12-22 with `hipMallocAsync` and `hipFreeAsync` replaced by the pla
 calls in a local copy of `cubecl-hip` 0.10:
 
 - All four embedders match llama.cpp, and 41 of 41 device tests pass one at a time.
-- **With tests on several threads, one to four fail with wrong values every run.**
-  Do not use this backend from more than one thread. The cause is not known.
+- **With tests on many threads, some fail with wrong values in most runs**: 10 of 12
+  at the default thread count, none of 12 with one thread or two. Do not use this
+  backend from several threads. The cause is not known. It is not the frees: with
+  nothing freed, 7 of 12 runs still failed. CubeCL's CUDA backend passed 25 of 25
+  parallel runs on an RTX 4080 SUPER.
 - Speed is close to Vulkan: 6.50 against 6.84 ms at 64 texts of 128 in F16, and
   7.35 against 5.94 for one of 16.
 
