@@ -33,7 +33,7 @@ versions may make breaking changes.
   256 short texts take 4.4 ms each on the CPU and 0.96 on the GPU.
   See `docs/benchmarks/embeddings.md`.
 - Q8_0 embedders on the GPU multiply bytes: 1.5 to 2.0 times as fast on Vulkan, 1.1 to
-  1.4 on ROCm. Inputs are now rounded to 8 bits, as on the CPU, which costs about one
+  1.4 on ROCm, 1.3 to 1.7 on CUDA. Inputs are now rounded to 8 bits, as on the CPU, which costs about one
   top-10 match in a hundred.
 - Gemma4 E4B Q4_K_M, 1,024-token prompt on an RTX 4080 SUPER: 3,658 tokens/s on
   CUDA and 1,832 on Vulkan. See `docs/benchmarks/gemma4-gpu.md`.

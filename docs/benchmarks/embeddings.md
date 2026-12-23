@@ -136,7 +136,11 @@ LLVM. LLVM finds the hardware instruction again, but leaves about 1,300 instruct
 packing around 512 of them. Unrolled, that also took up to 10 s longer to compile at the
 first embed, so on ROCm one loop stays rolled. Plain WebGPU (`cubecl-wgpu` without
 `cubecl-vulkan`) has no such instruction in CubeCL and ran at half the speed with bytes,
-so it still widens the weights. **CUDA has not been measured.**
+so it still widens the weights.
+
+CUDA gains as well. EmbeddingGemma 300M, RTX 4080 SUPER, median of three runs: one text
+of 128 tokens 10.5 to 6.2 ms, one of 1,024 33.3 to 24.8, 64 of 128 2.75 to 1.97. The
+kernel tests pass there; the embeddings themselves were not compared with llama.cpp.
 
 **Accuracy** on 400 real paragraphs, against ocelotl's F32 of the same model:
 
