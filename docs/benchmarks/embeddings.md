@@ -36,26 +36,35 @@ cosine was 0.40 at worst with nothing wrong in the model.
 
 ## Speed
 
-One text, F32, milliseconds. ocelotl rows are the median of three runs and
-llama.cpp rows the mean of `llama-bench -embd 1`, on an idle machine. Both CPU
-columns use 8 threads, one per core. ocelotl's GPU column is Vulkan, llama.cpp's
-is ROCm.
+F32, milliseconds per text, 2026-12-22 evening. The two programs took turns on
+the same token files and the figure is the median. Both CPU columns use 8 threads,
+one per core. Both GPU columns are Vulkan on the RX 6600M. Ratio above 1 means
+ocelotl is faster.
 
-| Model | Tokens | ocelotl CPU | llama.cpp CPU | ocelotl GPU | llama.cpp GPU |
-|---|---:|---:|---:|---:|---:|
-| Harrier 270m | 16 | 12.0 | 10.0 | 13.1 | 9.0 |
-| Harrier 270m | 128 | 49.0 | 43.7 | 17.6 | 13.6 |
-| Harrier 270m | 1024 | 467 | 424 | 99.4 | 52.4 |
-| Harrier 0.6b | 16 | 47.0 | 34.9 | 39.0 | 24.3 |
-| Harrier 0.6b | 128 | 208 | 177 | 60.1 | 47.4 |
-| Harrier 0.6b | 1024 | 2061 | 1733 | 394 | 188 |
-| EmbeddingGemma 300m | 16 | 13.2 | 9.9 | 15.8 | 9.4 |
-| EmbeddingGemma 300m | 128 | 51.7 | 48.1 | 19.5 | 16.0 |
+| Model | Texts | ocelotl CPU | llama.cpp CPU | Ratio | ocelotl GPU | llama.cpp GPU | Ratio |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Harrier 270m | one, 16 tokens | 10.3 | 9.2 | 0.89 | 7.0 | 6.2 | 0.88 |
+| Harrier 270m | one, 128 | 41.2 | 43.9 | 1.07 | 16.7 | 9.9 | 0.60 |
+| Harrier 270m | one, 1024 | 395 | 426 | 1.08 | 76.7 | 50.4 | 0.66 |
+| Harrier 270m | 256 of 16 | 4.37 | 4.90 | 1.12 | 0.96 | 0.68 | 0.71 |
+| Harrier 270m | 64 of 128 | 35.7 | 41.6 | 1.16 | 7.59 | 5.24 | 0.69 |
+| Harrier 270m | 128 mixed, mean 96 | 32.6 | 32.4 | 0.99 | 6.24 | 4.32 | 0.69 |
+| Harrier 0.6b | one, 16 | 36.6 | 35.2 | 0.96 | 23.5 | 25.5 | 1.09 |
+| Harrier 0.6b | one, 128 | 158 | 177 | 1.12 | 55.2 | 39.9 | 0.72 |
+| Harrier 0.6b | 128 of 16 | 17.2 | 19.9 | 1.16 | 3.53 | 2.69 | 0.76 |
+| Harrier 0.6b | 24 mixed, mean 79 | 115 | 112 | 0.97 | 20.5 | 14.9 | 0.73 |
 
-llama.cpp is still faster everywhere. It uses AVX-512 on this CPU; ocelotl uses
-AVX2, because Rust's AVX-512 intrinsics need 1.89 and the MSRV is 1.85.
+Differences under about 10% are close to what this machine drifts by: one build
+gave 42 and 50 ms for the same text twenty minutes apart, and llama.cpp moved with
+it. Compare the programs side by side or not at all.
 
-### Where the time was
+On the GPU llama.cpp computes in 16-bit floats and ocelotl in 32-bit. Its Vulkan
+build matched or beat its ROCm build in five of six cases here, so Vulkan is not
+what holds ocelotl back.
+
+llama.cpp's bulk side is `tools/bench/llama-bulk-embed.cpp`.
+
+### Where the time was, first pass
 
 Harrier 270m, 128 tokens, before and after:
 
@@ -64,6 +73,18 @@ Harrier 270m, 128 tokens, before and after:
 | CPU | 271 | 49 | Attention, GELU, RoPE and norms ran on one thread and were 205 of the 271 ms. The linear microkernel needed 24 registers of 16. |
 | GPU | 94 | 17.6 | RMSNorm ran one thread per row: 53 ms. In the linear, the threads of a row all read one shared-memory bank. |
 | GPU, 40 texts of different lengths | 251 | 14 | The row count was compiled into the kernels, so each new length built new pipelines. The benchmarks use one length and never showed it. |
+
+### Second pass
+
+| | Before | After | What changed |
+|---|---:|---:|---|
+| CPU, one 128-token text, 0.6b | 211 | 158 | Weights are packed at load into panels read straight through, in place of dot products along rows. |
+| CPU, 64 texts of 128 | 50 | 35 | Each thread takes whole texts; splitting one text over the pool spends the rest waiting. |
+| GPU, 256 texts of 16 | 13.1 | 0.96 | Texts run end to end in one pass, without padding. |
+| GPU, one 16-token text | 12.3 | 7.0 | Few rows wait on memory, so they get many small workgroups that each load more at once. |
+
+GPU tiles were first tuned by timing one matrix over and over. That reads it from
+cache, and it chose a tile that made the real model slower at 128 tokens.
 
 The figures first published here labelled ocelotl's CPU rows "8 threads". They
 ran on 16: `RAYON_NUM_THREADS` does not reach the backend's own pool.

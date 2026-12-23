@@ -41,13 +41,13 @@ use std::collections::BTreeMap;
 
 use ocelotl_core::{OcelotlError, Result, RuntimeError, TokenId};
 use ocelotl_kernels::CpuKernelBackend;
-use ocelotl_kernels::encoder::{FullAttentionShape, RopeTables};
+use ocelotl_kernels::encoder::{FullAttentionShape, PackedLinear, RopeTables};
 use ocelotl_loader::{
     GgufManifest, GgufMetadataValue, LoadedTensor, inspect_gguf, load_gguf_tensors_f32,
 };
 
 use crate::cpu_embedding_backend;
-use crate::embedding::{Pooling, is_causal};
+use crate::embedding::{Pooling, embed_on_cpu, gather_rows, is_causal, pool_texts};
 
 fn rt<S: Into<String>>(message: S) -> OcelotlError {
     OcelotlError::Runtime(RuntimeError {
@@ -107,16 +107,16 @@ impl PplxEmbedConfig {
 
 struct Layer {
     attn_norm: Vec<f32>,
-    attn_q: Vec<f32>,
-    attn_k: Vec<f32>,
-    attn_v: Vec<f32>,
+    attn_q: PackedLinear,
+    attn_k: PackedLinear,
+    attn_v: PackedLinear,
     attn_q_norm: Vec<f32>,
     attn_k_norm: Vec<f32>,
-    attn_output: Vec<f32>,
+    attn_output: PackedLinear,
     ffn_norm: Vec<f32>,
-    ffn_gate: Vec<f32>,
-    ffn_up: Vec<f32>,
-    ffn_down: Vec<f32>,
+    ffn_gate: PackedLinear,
+    ffn_up: PackedLinear,
+    ffn_down: PackedLinear,
 }
 
 /// Harrier-OSS-v1-0.6b: the same Qwen3 block, run causally and pooled from the
@@ -138,15 +138,13 @@ fn take(map: &mut BTreeMap<String, LoadedTensor>, name: &str) -> Result<Vec<f32>
         .ok_or_else(|| rt(format!("pplx-embed GGUF missing tensor `{name}`")))
 }
 
-/// Take a 2D linear weight in the raw GGUF `[out_features][in_features]` layout,
-/// validating its length. `linear_out_by_in` (and its AVX2 microkernel) consume
-/// this layout directly — `out[o] = Σ_i x[i]·W[o,i]` — so no transpose is needed.
+/// Take a `[out_features][in_features]` weight, check its length and pack it.
 fn take_linear(
     map: &mut BTreeMap<String, LoadedTensor>,
     name: &str,
     out_dim: usize,
     in_dim: usize,
-) -> Result<Vec<f32>> {
+) -> Result<PackedLinear> {
     let raw = take(map, name)?;
     if raw.len() != out_dim * in_dim {
         return Err(rt(format!(
@@ -154,7 +152,7 @@ fn take_linear(
             raw.len()
         )));
     }
-    Ok(raw)
+    PackedLinear::new(&raw, in_dim, out_dim)
 }
 
 impl PplxEmbedModel {
@@ -229,14 +227,24 @@ impl PplxEmbedModel {
     /// (Qwen3: `add_bos = false`). With last-token pooling the EOS is not a
     /// detail: it is the token the vector is read from.
     pub fn embed(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
-        self.kernels.install(|| self.forward(tokens))
+        Ok(self.embed_batch(&[tokens])?.remove(0))
     }
 
-    fn forward(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
-        let kern = &self.kernels;
+    /// Embed texts of any lengths, returned in the order given. Short ones run
+    /// together, so the weights are read from memory once for all of them.
+    pub fn embed_batch(&self, texts: &[&[TokenId]]) -> Result<Vec<Vec<f32>>> {
+        for text in texts {
+            self.config.pooling.check(text)?;
+        }
+        embed_on_cpu(&self.kernels, texts, |kern, batch| {
+            self.forward(kern, batch)
+        })
+    }
+
+    fn forward(&self, kern: &CpuKernelBackend, texts: &[&[TokenId]]) -> Result<Vec<Vec<f32>>> {
         let cfg = &self.config;
-        let seq = tokens.len();
-        cfg.pooling.check(tokens)?;
+        let lengths: Vec<usize> = texts.iter().map(|t| t.len()).collect();
+        let rows: usize = lengths.iter().sum();
         let h = cfg.embedding_length;
         let hd = cfg.head_dim;
         let nq = cfg.head_count;
@@ -246,7 +254,7 @@ impl PplxEmbedModel {
         let f = cfg.feed_forward_length;
         let eps = cfg.rms_norm_eps;
         let shape = FullAttentionShape {
-            rows: seq,
+            rows,
             q_heads: nq,
             kv_heads: nkv,
             head_dim: hd,
@@ -254,68 +262,57 @@ impl PplxEmbedModel {
             scale: 1.0 / (hd as f32).sqrt(),
         };
 
-        // Token embedding — no Gemma-style √n_embd scaling for Qwen.
-        let mut hidden = vec![0.0_f32; seq * h];
-        for (pos, tok) in tokens.iter().enumerate() {
-            let src = (tok.0 as usize) * h;
-            if src + h > self.token_embd.len() {
-                return Err(rt(format!("token id {} out of vocab range", tok.0)));
-            }
-            hidden[pos * h..pos * h + h].copy_from_slice(&self.token_embd[src..src + h]);
-        }
+        let mut hidden = gather_rows(&self.token_embd, h, 1.0, texts)?;
 
-        let rope = RopeTables::new(hd, seq, cfg.rope_freq_base)?;
+        let rope = RopeTables::new(hd, &lengths, cfg.rope_freq_base)?;
 
         // Reused scratch buffers.
-        let mut norm = vec![0.0_f32; seq * h];
-        let mut q = vec![0.0_f32; seq * q_dim];
-        let mut k = vec![0.0_f32; seq * kv_dim];
-        let mut v = vec![0.0_f32; seq * kv_dim];
-        let mut qn = vec![0.0_f32; seq * q_dim];
-        let mut kn = vec![0.0_f32; seq * kv_dim];
-        let mut attn = vec![0.0_f32; seq * q_dim];
-        let mut o = vec![0.0_f32; seq * h];
-        let mut ffn_in = vec![0.0_f32; seq * h];
-        let mut gate_buf = vec![0.0_f32; seq * f];
-        let mut up_buf = vec![0.0_f32; seq * f];
-        let mut mlp_out = vec![0.0_f32; seq * h];
+        let mut norm = vec![0.0_f32; rows * h];
+        let mut q = vec![0.0_f32; rows * q_dim];
+        let mut k = vec![0.0_f32; rows * kv_dim];
+        let mut v = vec![0.0_f32; rows * kv_dim];
+        let mut qn = vec![0.0_f32; rows * q_dim];
+        let mut kn = vec![0.0_f32; rows * kv_dim];
+        let mut attn = vec![0.0_f32; rows * q_dim];
+        let mut o = vec![0.0_f32; rows * h];
+        let mut ffn_in = vec![0.0_f32; rows * h];
+        let mut gate_buf = vec![0.0_f32; rows * f];
+        let mut up_buf = vec![0.0_f32; rows * f];
+        let mut mlp_out = vec![0.0_f32; rows * h];
 
         for layer in &self.layers {
             // --- attention sublayer (pre-norm, no post-norm) ---
             // Projections use `linear_out_by_in` on the raw GGUF [out][in]
             // weights so the AVX2 microkernel applies.
             kern.rmsnorm_rows(&hidden, h, &layer.attn_norm, eps, &mut norm)?;
-            kern.linear_out_by_in(&norm, seq, h, &layer.attn_q, q_dim, None, &mut q)?;
-            kern.linear_out_by_in(&norm, seq, h, &layer.attn_k, kv_dim, None, &mut k)?;
-            kern.linear_out_by_in(&norm, seq, h, &layer.attn_v, kv_dim, None, &mut v)?;
+            kern.linear_packed(&norm, &layer.attn_q, &mut q)?;
+            kern.linear_packed(&norm, &layer.attn_k, &mut k)?;
+            kern.linear_packed(&norm, &layer.attn_v, &mut v)?;
             // QK-norm: per-head RMSNorm over head_dim, weight shared across heads.
             kern.rmsnorm_rows(&q, hd, &layer.attn_q_norm, eps, &mut qn)?;
             kern.rmsnorm_rows(&k, hd, &layer.attn_k_norm, eps, &mut kn)?;
             // RoPE (NEOX) per (position, head); single global base.
             kern.rope_rows(&mut qn, nq, &rope)?;
             kern.rope_rows(&mut kn, nkv, &rope)?;
-            kern.attention_full(&qn, &kn, &v, shape, &mut attn)?;
-            kern.linear_out_by_in(&attn, seq, q_dim, &layer.attn_output, h, None, &mut o)?;
-            for i in 0..seq * h {
+            kern.attention_texts(&qn, &kn, &v, &lengths, shape, &mut attn)?;
+            kern.linear_packed(&attn, &layer.attn_output, &mut o)?;
+            for i in 0..rows * h {
                 hidden[i] += o[i];
             }
 
             // --- FFN sublayer (SwiGLU, pre-norm, no post-norm, [out][in]) ---
             kern.rmsnorm_rows(&hidden, h, &layer.ffn_norm, eps, &mut ffn_in)?;
-            kern.linear_out_by_in(&ffn_in, seq, h, &layer.ffn_gate, f, None, &mut gate_buf)?;
-            kern.linear_out_by_in(&ffn_in, seq, h, &layer.ffn_up, f, None, &mut up_buf)?;
+            kern.linear_packed(&ffn_in, &layer.ffn_gate, &mut gate_buf)?;
+            kern.linear_packed(&ffn_in, &layer.ffn_up, &mut up_buf)?;
             kern.silu_gate(&mut gate_buf, &up_buf)?;
-            kern.linear_out_by_in(&gate_buf, seq, f, &layer.ffn_down, h, None, &mut mlp_out)?;
-            for i in 0..seq * h {
+            kern.linear_packed(&gate_buf, &layer.ffn_down, &mut mlp_out)?;
+            for i in 0..rows * h {
                 hidden[i] += mlp_out[i];
             }
         }
 
-        // Final norm over the rows the pooling reads → pool → L2.
-        let from = cfg.pooling.first_row(seq);
-        let out = &mut norm[from * h..];
-        kern.rmsnorm_rows(&hidden[from * h..], h, &self.output_norm, eps, out)?;
-        cfg.pooling.finish(out, h)
+        kern.rmsnorm_rows(&hidden, h, &self.output_norm, eps, &mut norm)?;
+        pool_texts(cfg.pooling, &norm, h, &lengths)
     }
 }
 
@@ -326,7 +323,7 @@ impl PplxEmbedModel {
 #[cfg(feature = "_gpu")]
 mod gpu {
     use super::*;
-    use crate::embedding::rope_tables;
+    use crate::embedding::{embed_in_batches, rope_tables};
     use ocelotl_kernels::{CubeClKernelBackend, DeviceTensor, KernelBackend};
 
     struct GpuLayer {
@@ -363,16 +360,16 @@ mod gpu {
             for l in &cpu.layers {
                 layers.push(GpuLayer {
                     attn_norm: up(&l.attn_norm)?,
-                    attn_q: up(&l.attn_q)?,
-                    attn_k: up(&l.attn_k)?,
-                    attn_v: up(&l.attn_v)?,
+                    attn_q: up(&l.attn_q.to_out_by_in())?,
+                    attn_k: up(&l.attn_k.to_out_by_in())?,
+                    attn_v: up(&l.attn_v.to_out_by_in())?,
                     attn_q_norm: up(&l.attn_q_norm)?,
                     attn_k_norm: up(&l.attn_k_norm)?,
-                    attn_output: up(&l.attn_output)?,
+                    attn_output: up(&l.attn_output.to_out_by_in())?,
                     ffn_norm: up(&l.ffn_norm)?,
-                    ffn_gate: up(&l.ffn_gate)?,
-                    ffn_up: up(&l.ffn_up)?,
-                    ffn_down: up(&l.ffn_down)?,
+                    ffn_gate: up(&l.ffn_gate.to_out_by_in())?,
+                    ffn_up: up(&l.ffn_up.to_out_by_in())?,
+                    ffn_down: up(&l.ffn_down.to_out_by_in())?,
                 });
             }
             Ok(Self {
@@ -388,11 +385,25 @@ mod gpu {
             &self.config
         }
 
-        /// Device-resident [`PplxEmbedModel::embed`].
+        /// Device-resident forward of one text.
         pub fn embed(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+            Ok(self.embed_batch(&[tokens])?.remove(0))
+        }
+
+        /// Embed texts of any lengths, returned in the order given. They run in
+        /// batches laid end to end without padding, which spreads the cost of
+        /// launching each kernel: measured in `docs/benchmarks/embeddings.md`.
+        pub fn embed_batch(&self, texts: &[&[TokenId]]) -> Result<Vec<Vec<f32>>> {
+            for text in texts {
+                self.config.pooling.check(text)?;
+            }
+            embed_in_batches(texts, |batch| self.forward(batch))
+        }
+
+        fn forward(&self, texts: &[&[TokenId]]) -> Result<Vec<Vec<f32>>> {
             let cfg = &self.config;
-            cfg.pooling.check(tokens)?;
-            let seq = tokens.len();
+            let lengths: Vec<usize> = texts.iter().map(|t| t.len()).collect();
+            let rows: usize = lengths.iter().sum();
             let h = cfg.embedding_length;
             let hd = cfg.head_dim;
             let nq = cfg.head_count;
@@ -402,7 +413,7 @@ mod gpu {
             let f = cfg.feed_forward_length;
             let eps = cfg.rms_norm_eps;
             let shape = FullAttentionShape {
-                rows: seq,
+                rows,
                 q_heads: nq,
                 kv_heads: nkv,
                 head_dim: hd,
@@ -411,28 +422,21 @@ mod gpu {
             };
             let b = &self.backend;
 
-            let mut hidden_host = vec![0.0_f32; seq * h];
-            for (pos, tok) in tokens.iter().enumerate() {
-                let src = (tok.0 as usize) * h;
-                if src + h > self.token_embd.len() {
-                    return Err(rt(format!("token id {} out of vocab range", tok.0)));
-                }
-                hidden_host[pos * h..pos * h + h].copy_from_slice(&self.token_embd[src..src + h]);
-            }
-            let hidden = b.upload(&hidden_host)?;
-            let (cos, sin) = rope_tables(hd, seq, cfg.rope_freq_base);
+            let spans = b.text_spans(&lengths)?;
+            let hidden = b.upload(&gather_rows(&self.token_embd, h, 1.0, texts)?)?;
+            let (cos, sin) = rope_tables(hd, &lengths, cfg.rope_freq_base);
             let (cos, sin) = (b.upload(&cos)?, b.upload(&sin)?);
 
-            let norm = b.alloc(seq * h)?;
-            let q = b.alloc(seq * q_dim)?;
-            let k = b.alloc(seq * kv_dim)?;
-            let v = b.alloc(seq * kv_dim)?;
-            let qn = b.alloc(seq * q_dim)?;
-            let kn = b.alloc(seq * kv_dim)?;
-            let attn = b.alloc(seq * q_dim)?;
-            let o = b.alloc(seq * h)?;
-            let gate = b.alloc(seq * f)?;
-            let up = b.alloc(seq * f)?;
+            let norm = b.alloc(rows * h)?;
+            let q = b.alloc(rows * q_dim)?;
+            let k = b.alloc(rows * kv_dim)?;
+            let v = b.alloc(rows * kv_dim)?;
+            let qn = b.alloc(rows * q_dim)?;
+            let kn = b.alloc(rows * kv_dim)?;
+            let attn = b.alloc(rows * q_dim)?;
+            let o = b.alloc(rows * h)?;
+            let gate = b.alloc(rows * f)?;
+            let up = b.alloc(rows * f)?;
 
             for layer in &self.layers {
                 // Attention.
@@ -444,7 +448,7 @@ mod gpu {
                 b.rmsnorm_rows_d(&k, hd, &layer.attn_k_norm, eps, &kn)?;
                 b.rope_tables_d(&qn, &cos, &sin, hd, nq)?;
                 b.rope_tables_d(&kn, &cos, &sin, hd, nkv)?;
-                b.attention_full_d(&qn, &kn, &v, shape, &attn)?;
+                b.attention_full_d(&qn, &kn, &v, &spans, shape, &attn)?;
                 b.linear_rows_d(&attn, q_dim, &layer.attn_output, h, &o)?;
                 b.add_inplace_d(&hidden, &o)?;
                 // SwiGLU.
@@ -458,9 +462,7 @@ mod gpu {
             }
 
             b.rmsnorm_rows_d(&hidden, h, &self.output_norm, eps, &norm)?;
-            let normed = norm.to_host_owned()?;
-            cfg.pooling
-                .finish(&normed[cfg.pooling.first_row(seq) * h..], h)
+            pool_texts(cfg.pooling, &norm.to_host_owned()?, h, &lengths)
         }
     }
 }
@@ -481,10 +483,10 @@ mod tests {
         #[cfg(feature = "_gpu")]
         if std::env::var("OCELOTL_EMBED_GPU").is_ok() {
             let model = PplxEmbedGpu::load_from_gguf(path).expect("GPU load");
-            return crate::embedding::dump_for_parity(|t| model.embed(t));
+            return crate::embedding::dump_for_parity(|t| model.embed_batch(t));
         }
         let model = PplxEmbedModel::load_from_gguf(path).expect("load");
-        crate::embedding::dump_for_parity(|t| model.embed(t));
+        crate::embedding::dump_for_parity(|t| model.embed_batch(t));
     }
 
     #[test]
@@ -512,60 +514,22 @@ mod tests {
         );
     }
 
-    /// GPU counterpart of the bench below.
+    /// Every text of the file as one call.
     #[cfg(feature = "_gpu")]
     #[test]
     #[ignore = "requires OCELOTL_PPLX_GGUF + OCELOTL_BENCH_TOKENS + a GPU"]
     fn pplx_embed_gpu_bench() {
         let gguf = std::env::var("OCELOTL_PPLX_GGUF").expect("set OCELOTL_PPLX_GGUF");
         let model = PplxEmbedGpu::load_from_gguf(std::path::Path::new(&gguf)).expect("GPU load");
-        crate::embedding::time_embeds("PPLX_GPU_BENCH", |t| model.embed(t));
+        crate::embedding::time_embeds("PPLX_GPU_BENCH", |t| model.embed_batch(t));
     }
 
-    /// Load-once, time-many CPU throughput bench. `OCELOTL_BENCH_TOKENS` points
-    /// at a file with one space-separated token-id line per prompt; the corpus
-    /// is repeated to `OCELOTL_BENCH_ITERS` (default 200) embeds.
+    /// Every text of the file as one call.
     #[test]
-    #[ignore = "requires OCELOTL_PPLX_GGUF + OCELOTL_BENCH_TOKENS; CPU throughput bench"]
+    #[ignore = "requires OCELOTL_PPLX_GGUF + OCELOTL_BENCH_TOKENS"]
     fn pplx_embed_bench() {
         let gguf = std::env::var("OCELOTL_PPLX_GGUF").expect("set OCELOTL_PPLX_GGUF");
-        let tokens_path = std::env::var("OCELOTL_BENCH_TOKENS").expect("set OCELOTL_BENCH_TOKENS");
-        let iters: usize = std::env::var("OCELOTL_BENCH_ITERS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(200);
-        let prompts: Vec<Vec<TokenId>> = std::fs::read_to_string(&tokens_path)
-            .expect("read tokens file")
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| {
-                l.split_whitespace()
-                    .map(|x| TokenId(x.parse().unwrap()))
-                    .collect()
-            })
-            .collect();
-        let parallel = std::env::var("OCELOTL_BENCH_PARALLEL").is_ok();
-        let model =
-            PplxEmbedModel::load_from_gguf(std::path::Path::new(&gguf)).expect("model must load");
-        let _ = model.embed(&prompts[0]).unwrap();
-        let total_tokens: usize = (0..iters).map(|i| prompts[i % prompts.len()].len()).sum();
-        let start = std::time::Instant::now();
-        if parallel {
-            use rayon::prelude::*;
-            (0..iters).into_par_iter().for_each(|i| {
-                let _ = model.embed(&prompts[i % prompts.len()]).expect("embed");
-            });
-        } else {
-            for i in 0..iters {
-                let _ = model.embed(&prompts[i % prompts.len()]).expect("embed");
-            }
-        }
-        let elapsed = start.elapsed().as_secs_f64();
-        eprintln!(
-            "PPLX_BENCH parallel={parallel} embeds={iters} elapsed_s={elapsed:.3} ms_per_embed={:.3} embeds_per_s={:.1} tokens_per_s={:.1}",
-            elapsed / iters as f64 * 1000.0,
-            iters as f64 / elapsed,
-            total_tokens as f64 / elapsed,
-        );
+        let model = PplxEmbedModel::load_from_gguf(std::path::Path::new(&gguf)).expect("load");
+        crate::embedding::time_embeds("PPLX_BENCH", |t| model.embed_batch(t));
     }
 }

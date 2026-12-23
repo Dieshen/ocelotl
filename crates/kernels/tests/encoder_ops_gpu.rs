@@ -60,8 +60,18 @@ fn rmsnorm_rows_matches_the_cpu() {
 #[ignore = "needs a GPU"]
 fn linear_rows_matches_the_cpu() {
     let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
-    // Rows, outputs and the inner dimension each on and off their tile.
-    for (rows, inp, out) in [(1, 4, 1), (64, 640, 64), (77, 644, 131), (130, 36, 257)] {
+    // Rows, outputs and the inner dimension on and off their tile, and rows on
+    // both sides of each change of tile.
+    for (rows, inp, out) in [
+        (1, 4, 1),
+        (16, 644, 33),
+        (17, 132, 32),
+        (32, 68, 31),
+        (33, 640, 64),
+        (77, 644, 131),
+        (256, 36, 257),
+        (257, 100, 130),
+    ] {
         let (x, w) = (data(rows * inp, 3), data(out * inp, 4));
         let mut want = vec![0.0; rows * out];
         cpu.linear_out_by_in(&x, rows, inp, &w, out, None, &mut want)
@@ -79,18 +89,21 @@ fn linear_rows_matches_the_cpu() {
 #[ignore = "needs a GPU"]
 fn attention_full_matches_the_cpu() {
     let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
-    // Rows on and off the block and the stage, shared and unshared heads, a
-    // head wider than one workgroup's block of vectors.
-    for (rows, q_heads, kv_heads, head_dim) in [
-        (1, 4, 1, 256),
-        (3, 2, 2, 12),
-        (64, 3, 3, 256),
-        (77, 16, 8, 128),
-        (139, 4, 1, 256),
-        (70, 2, 1, 516),
-    ] {
+    // One text and several of mixed lengths, on and off the block and the
+    // stage; shared and unshared heads; a head wider than one workgroup.
+    let cases: [(&[usize], usize, usize, usize); 7] = [
+        (&[1], 4, 1, 256),
+        (&[3], 2, 2, 12),
+        (&[64], 3, 3, 256),
+        (&[77], 16, 8, 128),
+        (&[70], 2, 1, 516),
+        (&[5, 139, 64, 1, 65], 4, 1, 256),
+        (&[130, 7, 129], 16, 8, 128),
+    ];
+    for (lengths, q_heads, kv_heads, head_dim) in cases {
         for causal in [true, false] {
-            let shape = FullAttentionShape {
+            let rows: usize = lengths.iter().sum();
+            let shape = |rows| FullAttentionShape {
                 rows,
                 q_heads,
                 kv_heads,
@@ -98,23 +111,32 @@ fn attention_full_matches_the_cpu() {
                 causal,
                 scale: 1.0 / (head_dim as f32).sqrt(),
             };
-            let q = data(rows * q_heads * head_dim, 9);
-            let k = data(rows * kv_heads * head_dim, 10);
-            let v = data(rows * kv_heads * head_dim, 11);
+            let (qd, kd) = (q_heads * head_dim, kv_heads * head_dim);
+            let (q, k, v) = (data(rows * qd, 9), data(rows * kd, 10), data(rows * kd, 11));
+            // The CPU runs the texts one at a time.
             let mut want = vec![0.0; q.len()];
-            cpu.attention_full(&q, &k, &v, shape, &mut want).unwrap();
+            let mut at = 0;
+            for &n in lengths {
+                let (a, b) = (at * qd..(at + n) * qd, at * kd..(at + n) * kd);
+                let out = &mut want[a.clone()];
+                cpu.attention_full(&q[a], &k[b.clone()], &v[b], shape(n), out)
+                    .unwrap();
+                at += n;
+            }
             let out = gpu.alloc(q.len()).unwrap();
             let up = |x: &[f32]| gpu.upload(x).unwrap();
             let (q, k, v) = (up(&q), up(&k), up(&v));
-            gpu.attention_full_d(&q, &k, &v, shape, &out).unwrap();
-            assert_close(&format!("{shape:?}"), &out.to_host_owned().unwrap(), &want);
-            let odd = FullAttentionShape {
-                rows: rows + 1,
-                ..shape
-            };
-            assert!(gpu.attention_full_d(&q, &k, &v, odd, &out).is_err());
+            let spans = gpu.text_spans(lengths).unwrap();
+            gpu.attention_full_d(&q, &k, &v, &spans, shape(rows), &out)
+                .unwrap();
+            let what = format!("{lengths:?} {:?}", shape(rows));
+            assert_close(&what, &out.to_host_owned().unwrap(), &want);
+            let odd = shape(rows + 1);
+            assert!(gpu.attention_full_d(&q, &k, &v, &spans, odd, &out).is_err());
         }
     }
+    assert!(gpu.text_spans(&[]).is_err());
+    assert!(gpu.text_spans(&[3, 0]).is_err());
 }
 
 /// Queued microseconds per call at Harrier 270m's shapes.
