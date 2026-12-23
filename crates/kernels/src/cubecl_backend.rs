@@ -1530,9 +1530,9 @@ fn run_linear_d_wgpu(
 //
 // Weights are uploaded once as f16 in the `[out][in]` layout and read as a
 // column-major B operand. Each call casts the f32 activations to f16 into a
-// buffer padded to whole blocks of rows (padding zeroed), then one plane per
-// block of 16x16 output tiles accumulates in f32, stages the tiles through
-// shared memory and writes only the real rows, adding the bias on the way out.
+// buffer padded to a multiple of 16 rows (padding zeroed), then one plane per
+// 16x16 output tile accumulates in f32, stages the tile through shared memory
+// and writes only the real rows, adding the bias on the way out.
 // ---------------------------------------------------------------------------
 
 /// `DeviceLinear::kind` for an f16 weight run on tensor cores.
@@ -1585,36 +1585,8 @@ fn cast_pad_f16(x: &Array<f32>, out: &mut Array<half::f16>, valid: usize) {
     }
 }
 
-/// Output tiles one plane computes along each axis. The tiles of a block share
-/// their loads of `x` and `w`, and those loads are most of the time: on an RTX
-/// 4080 SUPER, 4x4 halves it, and 24 tiles or more are no faster than 1.
-#[cfg(feature = "_gpu")]
-const CMMA_BLOCK: usize = 4;
-
-/// The 16x16 operand at `at`, its lines `stride` values apart.
-#[cfg(feature = "_gpu")]
-#[cube]
-fn cmma_operand(
-    data: &Array<half::f16>,
-    at: usize,
-    stride: usize,
-    #[comptime] ident: cmma::MatrixIdent,
-    #[comptime] layout: cmma::MatrixLayout,
-) -> cmma::Matrix<half::f16> {
-    cmma::Matrix::<half::f16>::from_slice(
-        ident,
-        16usize,
-        16usize,
-        16usize,
-        layout,
-        &data.slice(at, data.len()),
-        stride as u32,
-    )
-}
-
-/// `out[rows][n] = x[rows_p][k] · w[n][k]ᵀ (+ bias)`. One plane per block of
-/// `row_tiles x CMMA_BLOCK` 16x16 output tiles; `x` is padded to whole blocks,
-/// `out` holds only `rows`. Each tile sums over `k` in order whatever the block.
+/// `out[rows][n] = x[rows_p][k] · w[n][k]ᵀ (+ bias)`. One plane per 16x16
+/// output tile; `x` is padded to `rows_p`, `out` holds only `rows`.
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
 fn gemm_f16_cmma(
@@ -1625,83 +1597,57 @@ fn gemm_f16_cmma(
     rows: usize,
     k: usize,
     n: usize,
-    #[comptime] row_tiles: usize,
     #[comptime] has_bias: bool,
 ) {
-    let row0 = CUBE_POS_Y as usize * row_tiles * 16;
-    let col0 = CUBE_POS_X as usize * CMMA_BLOCK * 16;
-    let mut accs = Sequence::<cmma::Matrix<f32>>::new();
-    #[unroll]
-    for _ in 0..row_tiles * CMMA_BLOCK {
-        accs.push(cmma::Matrix::<f32>::from_value(
-            cmma::MatrixIdent::Accumulator,
-            16usize,
-            16usize,
-            16usize,
-            cmma::MatrixLayout::Undefined,
-            0.0,
-        ));
-    }
+    let col0 = CUBE_POS_X as usize * 16;
+    let row0 = CUBE_POS_Y as usize * 16;
+    let acc = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        cmma::MatrixLayout::Undefined,
+        0.0,
+    );
     for step in 0..k / 16 {
         let kk = step * 16;
-        let mut a = Sequence::<cmma::Matrix<half::f16>>::new();
-        let mut b = Sequence::<cmma::Matrix<half::f16>>::new();
-        #[unroll]
-        for i in 0..row_tiles {
-            a.push(cmma_operand(
-                x,
-                (row0 + i * 16) * k + kk,
-                k,
-                cmma::MatrixIdent::A,
-                cmma::MatrixLayout::RowMajor,
-            ));
-        }
-        #[unroll]
-        for j in 0..CMMA_BLOCK {
-            // The last block may be short of columns: read the last tile again
-            // and drop the result below.
-            b.push(cmma_operand(
-                w,
-                usize::min(col0 + j * 16, n - 16) * k + kk,
-                k,
-                cmma::MatrixIdent::B,
-                cmma::MatrixLayout::ColMajor,
-            ));
-        }
-        #[unroll]
-        for i in 0..row_tiles {
-            #[unroll]
-            for j in 0..CMMA_BLOCK {
-                let acc = accs.index(i * CMMA_BLOCK + j);
-                cmma::execute::<half::f16, half::f16, f32, f32>(a.index(i), b.index(j), acc, acc);
-            }
-        }
-    }
-    let mut tiles = SharedMemory::<f32>::new(256 * row_tiles * CMMA_BLOCK);
-    #[unroll]
-    for t in 0..row_tiles * CMMA_BLOCK {
-        cmma::store(
-            &mut tiles.slice_mut(t * 256, (t + 1) * 256),
-            accs.index(t),
-            16u32,
+        let a = cmma::Matrix::<half::f16>::from_slice(
+            cmma::MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
             cmma::MatrixLayout::RowMajor,
+            &x.slice(row0 * k + kk, x.len()),
+            k as u32,
         );
+        let b = cmma::Matrix::<half::f16>::from_slice(
+            cmma::MatrixIdent::B,
+            16usize,
+            16usize,
+            16usize,
+            cmma::MatrixLayout::ColMajor,
+            &w.slice(col0 * k + kk, w.len()),
+            k as u32,
+        );
+        cmma::execute::<half::f16, half::f16, f32, f32>(&a, &b, &acc, &acc);
     }
+    let mut tile = SharedMemory::<f32>::new(256usize);
+    cmma::store(
+        &mut tile.to_slice_mut(),
+        &acc,
+        16u32,
+        cmma::MatrixLayout::RowMajor,
+    );
     sync_cube();
-    for e in range_stepped(
-        UNIT_POS as usize,
-        256 * row_tiles * CMMA_BLOCK,
-        CUBE_DIM as usize,
-    ) {
-        let t = e / 256;
-        let row = row0 + t / CMMA_BLOCK * 16 + e % 256 / 16;
-        let col = col0 + t % CMMA_BLOCK * 16 + e % 16;
-        if row < rows && col < n {
-            let mut v = tiles[e];
+    for i in range_stepped(UNIT_POS as usize, 256usize, CUBE_DIM as usize) {
+        let r = i / 16;
+        let c = i % 16;
+        if row0 + r < rows {
+            let mut v = tile[i];
             if has_bias {
-                v += bias[col];
+                v += bias[col0 + c];
             }
-            out[row * n + col] = v;
+            out[(row0 + r) * n + col0 + c] = v;
         }
     }
 }
@@ -1717,9 +1663,7 @@ fn run_linear_cmma_f16(
     out_buf: &WgpuDeviceBuffer,
 ) -> Result<()> {
     let client = &weight.client;
-    // One, two or a full block of row tiles, so a short input pads little.
-    let row_tiles = rows.div_ceil(CMMA_TILE).next_power_of_two().min(CMMA_BLOCK);
-    let rows_p = rows.next_multiple_of(CMMA_TILE * row_tiles);
+    let rows_p = rows.div_ceil(CMMA_TILE) * CMMA_TILE;
     let padded = rows_p
         .checked_mul(in_features)
         .ok_or_else(|| cubecl_wgpu_err("linear_placed_d padded rows*in overflowed usize"))?;
@@ -1747,8 +1691,8 @@ fn run_linear_cmma_f16(
         gemm_f16_cmma::launch_unchecked::<GpuRuntime>(
             client,
             CubeCount::Static(
-                out_features.div_ceil(CMMA_TILE * CMMA_BLOCK) as u32,
-                (rows_p / (CMMA_TILE * row_tiles)) as u32,
+                (out_features / CMMA_TILE) as u32,
+                (rows_p / CMMA_TILE) as u32,
                 1,
             ),
             CubeDim::new_1d(plane),
@@ -1759,7 +1703,6 @@ fn run_linear_cmma_f16(
             rows,
             in_features,
             out_features,
-            row_tiles,
             has_bias,
         );
     }

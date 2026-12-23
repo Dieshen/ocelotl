@@ -124,11 +124,11 @@ fn placed_linear_matches_cpu_at_parakeet_shapes_and_odd_row_counts() {
     }
 }
 
-/// Tensor-core planes compute blocks of 4x4 tiles. Cover blocks short of
-/// columns, and rows that end inside a tile, inside a block and just past one.
+/// Row counts and widths around multiples of 16x16 tiles: rows ending inside
+/// a tile, and tile counts that do not divide evenly into larger groups.
 #[test]
 #[ignore = "needs a GPU"]
-fn placed_linear_matches_cpu_when_tiles_do_not_fill_a_block() {
+fn placed_linear_matches_cpu_at_uneven_tile_counts() {
     let gpu = CubeClKernelBackend::new_gpu(0);
     let (kind, tol) = if cmma_available() {
         (CMMA_F16_KIND, 1e-4)

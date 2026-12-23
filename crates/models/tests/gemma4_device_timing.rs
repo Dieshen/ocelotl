@@ -45,6 +45,13 @@ fn gemma4_device_prefill_timing() {
             TOKENS as f64 / seconds
         })
         .collect();
+    println!(
+        "each run, ms: {:.0?}",
+        rates
+            .iter()
+            .map(|r| TOKENS as f64 / r * 1e3)
+            .collect::<Vec<_>>()
+    );
     let mean = rates.iter().sum::<f64>() / RUNS as f64;
     let sd = (rates.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (RUNS - 1) as f64).sqrt();
     let (min, max) = rates
