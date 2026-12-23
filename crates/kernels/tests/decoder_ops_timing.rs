@@ -9,7 +9,8 @@
 
 use std::time::Instant;
 
-use ocelotl_kernels::cubecl_backend::{CausalAttentionShape, PackedFormat};
+use ocelotl_kernels::cubecl_backend::PackedFormat;
+use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::{CubeClKernelBackend, KernelBackend, LinearWeight};
 
 const ROWS: usize = 1024;
@@ -70,18 +71,23 @@ fn decoder_ops_timing() {
     for (head_dim, window) in [(256, Some(512)), (512, None)] {
         let (q, k) = (ones(ROWS * 8 * head_dim), ones(ROWS * 2 * head_dim));
         let out = ones(ROWS * 8 * head_dim);
-        let shape = CausalAttentionShape {
+        let spans = gpu.text_spans(&[ROWS]).unwrap();
+        let shape = FullAttentionShape {
             rows: ROWS,
             q_heads: 8,
             kv_heads: 2,
             head_dim,
+            causal: true,
             window,
             scale: 1.0,
         };
         per_call(
             &gpu,
             &format!("attention, head {head_dim}, {window:?}"),
-            || gpu.attention_causal_d(&q, &k, &k, shape, &out).unwrap(),
+            || {
+                gpu.attention_full_d(&q, &k, &k, &spans, shape, &out)
+                    .unwrap()
+            },
         );
     }
 }

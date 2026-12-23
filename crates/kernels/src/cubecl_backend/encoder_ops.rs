@@ -379,15 +379,10 @@ impl CubeClKernelBackend {
             kv_heads,
             head_dim,
             causal,
+            window,
             scale,
         } = shape;
-        if rows != spans.rows
-            || q_heads == 0
-            || kv_heads == 0
-            || q_heads % kv_heads != 0
-            || head_dim == 0
-            || head_dim % LANES != 0
-        {
+        if rows != spans.rows || !shape.is_valid() || head_dim % LANES != 0 {
             return Err(cubecl_wgpu_err(format!("{OP}: invalid shape {shape:?}")));
         }
         let q_len = rows.checked_mul(q_heads * head_dim);
@@ -397,6 +392,8 @@ impl CubeClKernelBackend {
         check_len(OP, "v", v, kv_len)?;
         check_len(OP, "out", out, q_len)?;
         let (longest, grids) = (spans.longest, spans.texts * q_heads);
+        // No window is one that holds every row.
+        let window = window.unwrap_or(longest).min(longest);
         let cells = longest
             .checked_mul(longest)
             .and_then(|n| n.checked_mul(grids))
@@ -432,6 +429,7 @@ impl CubeClKernelBackend {
                 ArrayArg::from_raw_parts(scores.clone(), cells),
                 spans_arg(),
                 longest,
+                window,
                 vectors,
                 q_heads,
                 kv_heads,
@@ -446,6 +444,7 @@ impl CubeClKernelBackend {
                 ArrayArg::from_raw_parts(probs.clone(), cells),
                 spans_arg(),
                 longest,
+                window,
                 q_heads,
                 causal,
             );
@@ -459,6 +458,7 @@ impl CubeClKernelBackend {
                 ArrayArg::from_raw_parts(output.clone(), out.len_f32),
                 spans_arg(),
                 longest,
+                window,
                 vectors,
                 q_heads,
                 kv_heads,
@@ -642,7 +642,7 @@ fn gate_kernel<N: Size>(
 }
 
 /// `scores[text, h][i][j] = q_i . k_j * scale`, blocked like [`linear_rows_kernel`].
-/// Blocks a causal model never reads are skipped.
+/// Blocks no row of which is seen are skipped.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn attention_scores_kernel<N: Size>(
@@ -651,6 +651,7 @@ fn attention_scores_kernel<N: Size>(
     scores: &mut Array<f32>,
     spans: &Array<u32>,
     longest: usize,
+    window: usize,
     #[comptime] vectors: usize,
     #[comptime] q_heads: usize,
     #[comptime] kv_heads: usize,
@@ -666,7 +667,11 @@ fn attention_scores_kernel<N: Size>(
     let first = spans[grid / q_heads * 2] as usize;
     let rows = spans[grid / q_heads * 2 + 1] as usize;
     let kh = h / (q_heads / kv_heads);
-    if row0 >= rows || col0 >= rows || (causal && col0 > row0) {
+    if row0 >= rows || col0 >= rows {
+        terminate!();
+    }
+    // After every row of the block, or before all that its first row sees.
+    if causal && (col0 > row0 || col0 + BLOCK <= first_seen(row0, window, causal)) {
         terminate!();
     }
     let mut qs = SharedMemory::<Vector<f32, N>>::new(BLOCK * STAGE);
@@ -735,6 +740,23 @@ fn attention_scores_kernel<N: Size>(
     }
 }
 
+/// The first column `row` sees.
+#[cube]
+fn first_seen(row: usize, window: usize, causal: bool) -> usize {
+    let mut first = 0;
+    if causal {
+        first = usize::saturating_sub(row + 1, window);
+    }
+    first
+}
+
+/// The first stage of columns [`attention_values_kernel`] reads for the block
+/// of `row`: the one its first row starts to see in.
+#[cube]
+fn first_stage(row: usize, window: usize, causal: bool) -> usize {
+    first_seen(row / BLOCK * BLOCK, window, causal) / STAGE
+}
+
 /// One past the last column [`attention_values_kernel`] reads for `row`: the
 /// end of its block when causal, otherwise every row.
 #[cube]
@@ -757,6 +779,7 @@ fn attention_softmax_kernel(
     probs: &mut Array<f32>,
     spans: &Array<u32>,
     longest: usize,
+    window: usize,
     #[comptime] q_heads: usize,
     #[comptime] causal: bool,
 ) {
@@ -769,13 +792,14 @@ fn attention_softmax_kernel(
     let base = (grid * longest + row) * longest;
     let tid = UNIT_POS as usize;
     let threads = CUBE_DIM as usize;
+    let start = first_seen(row, window, causal);
     let mut seen = rows;
     if causal {
         seen = row + 1;
     }
     let mut red = SharedMemory::<f32>::new(64usize);
     let mut max = f32::new(-3.0e38);
-    for j in range_stepped(tid, seen, threads) {
+    for j in range_stepped(start + tid, seen, threads) {
         max = f32::max(max, scores[base + j]);
     }
     red[tid] = max;
@@ -784,16 +808,17 @@ fn attention_softmax_kernel(
     let max = red[0];
     sync_cube();
     let mut sum = f32::new(0.0);
-    for j in range_stepped(tid, seen, threads) {
+    for j in range_stepped(start + tid, seen, threads) {
         sum += f32::exp(scores[base + j] - max);
     }
     red[tid] = sum;
     sync_cube();
     tree_sum_shared(&mut red, tid, threads);
     let inv = f32::new(1.0) / red[0];
-    for j in range_stepped(tid, columns_read(row, rows, causal), threads) {
+    let read_from = first_stage(row, window, causal) * STAGE;
+    for j in range_stepped(read_from + tid, columns_read(row, rows, causal), threads) {
         let mut p = f32::new(0.0);
-        if j < seen {
+        if j >= start && j < seen {
             p = f32::exp(scores[base + j] - max) * inv;
         }
         probs[base + j] = p;
@@ -810,6 +835,7 @@ fn attention_values_kernel<N: Size>(
     out: &mut Array<Vector<f32, N>>,
     spans: &Array<u32>,
     longest: usize,
+    window: usize,
     #[comptime] vectors: usize,
     #[comptime] q_heads: usize,
     #[comptime] kv_heads: usize,
@@ -836,7 +862,7 @@ fn attention_values_kernel<N: Size>(
         acc[i] = zero;
     }
     let end = columns_read(row0, rows, causal);
-    for stage in 0..end.div_ceil(STAGE) {
+    for stage in first_stage(row0, window, causal)..end.div_ceil(STAGE) {
         #[unroll]
         for l in 0..BLOCK * STAGE / 256 {
             let e = tid + l * 256;

@@ -10,7 +10,7 @@
 
 #![cfg(feature = "_gpu")]
 
-use ocelotl_kernels::cubecl_backend::CausalAttentionShape;
+use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend, KernelBackend, mlp};
 
 const NMSE_DEFAULT: f64 = 1e-7;
@@ -58,11 +58,12 @@ fn causal_attention_matches_the_cpu() {
         (600, 256, Some(512)),
         (20, 256, Some(512)),
     ] {
-        let shape = CausalAttentionShape {
+        let shape = FullAttentionShape {
             rows,
             q_heads: 8,
             kv_heads: 2,
             head_dim,
+            causal: true,
             window,
             scale: 1.0,
         };
@@ -85,7 +86,8 @@ fn causal_attention_matches_the_cpu() {
         }
         let up = |x: &[f32]| gpu.upload(x).unwrap();
         let out = gpu.alloc(q.len()).unwrap();
-        gpu.attention_causal_d(&up(&q), &up(&k), &up(&v), shape, &out)
+        let spans = gpu.text_spans(&[rows]).unwrap();
+        gpu.attention_full_d(&up(&q), &up(&k), &up(&v), &spans, shape, &out)
             .unwrap();
         let got = out.to_host_owned().unwrap();
         assert_nmse(

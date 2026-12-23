@@ -11,7 +11,8 @@
 //! whole by the llama.cpp gate (docs/validation/parity.md).
 
 use ocelotl_core::RuntimeError;
-use ocelotl_kernels::cubecl_backend::{CausalAttentionShape, PackedFormat};
+use ocelotl_kernels::cubecl_backend::{PackedFormat, TextSpans};
+use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::rope::rope_tables_ggml;
 use ocelotl_kernels::{CubeClKernelBackend, DeviceLinear, DeviceTensor, LinearWeight};
 use rayon::prelude::*;
@@ -76,6 +77,8 @@ struct RopeTables {
 #[doc(hidden)]
 pub struct DevicePrompt {
     rows: usize,
+    /// The prompt as attention wants it: one text.
+    spans: TextSpans,
     /// `[rows][block_count * embedding_length_per_layer_input]`.
     per_layer_inputs: DeviceTensor,
     global_rope: RopeTables,
@@ -372,6 +375,7 @@ impl Gemma4DeviceModel {
             hidden,
             DevicePrompt {
                 rows,
+                spans: b.text_spans(&[rows])?,
                 per_layer_inputs,
                 global_rope,
                 window_rope,
@@ -439,15 +443,17 @@ impl Gemma4DeviceModel {
             )
         })?;
         let attn = b.alloc(q.len())?;
-        b.attention_causal_d(
+        b.attention_full_d(
             &q,
             &kv.k,
             &kv.v,
-            CausalAttentionShape {
+            &prompt.spans,
+            FullAttentionShape {
                 rows,
                 q_heads,
                 kv_heads,
                 head_dim,
+                causal: true,
                 window: layer.window,
                 scale: GEMMA4_TEXT_ATTENTION_SCALE,
             },
