@@ -16,12 +16,17 @@ versions may make breaking changes.
 - `tools/embedding-parity.py`: checks any of the four against `llama-embedding`.
 - `ocelotl_kernels::encoder`: whole-sequence CPU stages, with device counterparts
   `rmsnorm_rows_d`, `linear_rows_d` and `attention_full_d`.
+- `cubecl-cuda` feature: the GPU kernels and the Gemma4 GPU model on CUDA. It
+  needs the CUDA toolkit. Checked with Gemma4 and the kernel tests; Parakeet and
+  the embedders have not been checked on it.
 
 ### Performance
 
 - Text embeddings, one 128-token text through Harrier 270m: 271 to 49 ms on the
   CPU and 94 to 18 ms on the GPU. A new text length no longer builds new GPU
   pipelines. See `docs/benchmarks/embeddings.md`.
+- Gemma4 E4B Q4_K_M, 1,024-token prompt on an RTX 4080 SUPER: 2,513 tokens/s on
+  CUDA against 1,599 on Vulkan. See `docs/benchmarks/gemma4-gpu.md`.
 
 ### Changed
 
