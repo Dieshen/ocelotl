@@ -6,6 +6,7 @@
 //! it builds a new pipeline for every text length: Harrier 270m took 251 ms a
 //! text over 40 different lengths and 59 ms over 40 of the same.
 
+use cubecl::__private::Runtime;
 use cubecl::frontend::FloatOps;
 use cubecl::prelude::*;
 use half::f16;
@@ -19,7 +20,7 @@ use crate::DeviceTensor;
 use crate::encoder::FullAttentionShape;
 
 const NORM_THREADS: u32 = 64;
-/// Values per vector load. An `ArrayArg` still takes its length in values:
+/// Values per vector load. An `BufferArg` still takes its length in values:
 /// CubeCL divides by this, and a kernel's `len()` is in vectors.
 const LANES: usize = 4;
 /// Attention's output block for one workgroup, and the tile each thread holds.
@@ -76,7 +77,7 @@ impl LinearTiles {
     }
 }
 
-fn has_f16(client: &ComputeClient<GpuRuntime>) -> bool {
+fn has_f16(client: &Client) -> bool {
     use cubecl::ir::features::TypeUsage;
     use cubecl::ir::{ElemType, FloatKind};
     let f16 = ElemType::Float(FloatKind::F16).into();
@@ -176,13 +177,13 @@ impl CubeClKernelBackend {
         let output = x.client.empty(size_of::<f32>() * out.len_f32);
         // SAFETY: lengths were checked above and the kernel stops past `rows`.
         unsafe {
-            rmsnorm_rows_kernel::launch_unchecked::<GpuRuntime>(
+            rmsnorm_rows_kernel::launch_unchecked(
                 &x.client,
                 group_count(OP, rows)?,
                 CubeDim::new_1d(NORM_THREADS),
-                ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32),
-                ArrayArg::from_raw_parts(weight.clone_handle(), hidden),
-                ArrayArg::from_raw_parts(output.clone(), out.len_f32),
+                BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(weight.clone_handle(), hidden),
+                BufferArg::from_raw_parts(output.clone(), out.len_f32),
                 rows,
                 hidden,
                 eps,
@@ -258,14 +259,14 @@ impl CubeClKernelBackend {
         let output = gate.client.empty(size_of::<f32>() * gate.len_f32);
         // SAFETY: the lengths are equal and the kernel stops past them.
         unsafe {
-            gate_kernel::launch_unchecked::<GpuRuntime>(
+            gate_kernel::launch_unchecked(
                 &gate.client,
                 cell_count(vectors)?,
                 cell_dim(),
                 LANES,
-                ArrayArg::from_raw_parts(gate.clone_handle(), gate.len_f32),
-                ArrayArg::from_raw_parts(up.clone_handle(), gate.len_f32),
-                ArrayArg::from_raw_parts(output.clone(), gate.len_f32),
+                BufferArg::from_raw_parts(gate.clone_handle(), gate.len_f32),
+                BufferArg::from_raw_parts(up.clone_handle(), gate.len_f32),
+                BufferArg::from_raw_parts(output.clone(), gate.len_f32),
                 gelu,
             );
         }
@@ -306,17 +307,17 @@ impl CubeClKernelBackend {
         // and output it reads or writes.
         unsafe {
             match weight.precision {
-                Precision::F32 => linear_rows_kernel::launch_unchecked::<f32, GpuRuntime>(
+                Precision::F32 => linear_rows_kernel::launch_unchecked::<f32>(
                     &x.client,
                     CubeCount::Static(groups(out_features, block.1)?, groups(rows, block.0)?, 1),
                     CubeDim::new_2d(across as u32, down as u32),
                     LANES,
-                    ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32),
-                    ArrayArg::from_raw_parts(
+                    BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                    BufferArg::from_raw_parts(
                         weight.handle.clone(),
                         in_features * out_features / LANES,
                     ),
-                    ArrayArg::from_raw_parts(output.clone(), out.len_f32),
+                    BufferArg::from_raw_parts(output.clone(), out.len_f32),
                     rows,
                     in_features / LANES,
                     out_features,
@@ -327,17 +328,17 @@ impl CubeClKernelBackend {
                     down * across,
                     stage,
                 ),
-                Precision::F16 => linear_rows_kernel::launch_unchecked::<f16, GpuRuntime>(
+                Precision::F16 => linear_rows_kernel::launch_unchecked::<f16>(
                     &x.client,
                     CubeCount::Static(groups(out_features, block.1)?, groups(rows, block.0)?, 1),
                     CubeDim::new_2d(across as u32, down as u32),
                     LANES,
-                    ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32),
-                    ArrayArg::from_raw_parts(
+                    BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                    BufferArg::from_raw_parts(
                         weight.handle.clone(),
                         in_features * out_features / LANES,
                     ),
-                    ArrayArg::from_raw_parts(output.clone(), out.len_f32),
+                    BufferArg::from_raw_parts(output.clone(), out.len_f32),
                     rows,
                     in_features / LANES,
                     out_features,
@@ -416,20 +417,20 @@ impl CubeClKernelBackend {
         let (blocks, grids) = (longest.div_ceil(BLOCK) as u32, grids as u32);
         // SAFETY: `text_spans` wrote exactly two values per text.
         let spans_arg =
-            || unsafe { ArrayArg::from_raw_parts(spans.handle.clone(), spans.texts * 2) };
+            || unsafe { BufferArg::from_raw_parts(spans.handle.clone(), spans.texts * 2) };
         let side = (BLOCK / TILE) as u32;
         let vectors = head_dim / LANES;
         // SAFETY: lengths were checked above, and every kernel bounds the rows
         // and columns it touches by `rows` and `head_dim`.
         unsafe {
-            attention_scores_kernel::launch_unchecked::<GpuRuntime>(
+            attention_scores_kernel::launch_unchecked(
                 client,
                 CubeCount::Static(blocks, blocks, grids),
                 CubeDim::new_2d(side, side),
                 LANES,
-                ArrayArg::from_raw_parts(q.clone_handle(), q.len_f32),
-                ArrayArg::from_raw_parts(k.clone_handle(), k.len_f32),
-                ArrayArg::from_raw_parts(scores.clone(), cells),
+                BufferArg::from_raw_parts(q.clone_handle(), q.len_f32),
+                BufferArg::from_raw_parts(k.clone_handle(), k.len_f32),
+                BufferArg::from_raw_parts(scores.clone(), cells),
                 spans_arg(),
                 longest,
                 vectors,
@@ -438,25 +439,25 @@ impl CubeClKernelBackend {
                 causal,
                 scale,
             );
-            attention_softmax_kernel::launch_unchecked::<GpuRuntime>(
+            attention_softmax_kernel::launch_unchecked(
                 client,
                 CubeCount::Static(longest as u32, grids, 1),
                 CubeDim::new_1d(NORM_THREADS),
-                ArrayArg::from_raw_parts(scores, cells),
-                ArrayArg::from_raw_parts(probs.clone(), cells),
+                BufferArg::from_raw_parts(scores, cells),
+                BufferArg::from_raw_parts(probs.clone(), cells),
                 spans_arg(),
                 longest,
                 q_heads,
                 causal,
             );
-            attention_values_kernel::launch_unchecked::<GpuRuntime>(
+            attention_values_kernel::launch_unchecked(
                 client,
                 CubeCount::Static(vectors.div_ceil(BLOCK) as u32, blocks, grids),
                 CubeDim::new_2d(side, side),
                 LANES,
-                ArrayArg::from_raw_parts(probs, cells),
-                ArrayArg::from_raw_parts(v.clone_handle(), v.len_f32),
-                ArrayArg::from_raw_parts(output.clone(), out.len_f32),
+                BufferArg::from_raw_parts(probs, cells),
+                BufferArg::from_raw_parts(v.clone_handle(), v.len_f32),
+                BufferArg::from_raw_parts(output.clone(), out.len_f32),
                 spans_arg(),
                 longest,
                 vectors,
@@ -474,9 +475,9 @@ impl CubeClKernelBackend {
 /// the partials are summed by halving, as in `layer_norm_row_f32`.
 #[cube(launch_unchecked)]
 fn rmsnorm_rows_kernel(
-    x: &Array<f32>,
-    weight: &Array<f32>,
-    output: &mut Array<f32>,
+    x: &[f32],
+    weight: &[f32],
+    output: &mut [f32],
     rows: usize,
     #[comptime] hidden: usize,
     eps: f32,
@@ -488,7 +489,7 @@ fn rmsnorm_rows_kernel(
     let start = row * hidden;
     let tid = UNIT_POS as usize;
     let threads = CUBE_DIM as usize;
-    let mut sums = SharedMemory::<f32>::new(64usize);
+    let mut sums = Shared::<[f32]>::new_slice(64usize);
     let mut sum = f32::new(0.0);
     for c in range_stepped(tid, hidden, threads) {
         let v = x[start + c];
@@ -524,9 +525,9 @@ fn staged(k: usize, line: usize, #[comptime] block: usize, #[comptime] tile: usi
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn linear_rows_kernel<W: Float, N: Size>(
-    x: &Array<Vector<f32, N>>,
-    weight: &Array<Vector<W, N>>,
-    output: &mut Array<f32>,
+    x: &[Vector<f32, N>],
+    weight: &[Vector<W, N>],
+    output: &mut [f32],
     rows: usize,
     #[comptime] in_vectors: usize,
     #[comptime] out_features: usize,
@@ -543,8 +544,8 @@ fn linear_rows_kernel<W: Float, N: Size>(
     // This thread's first row and column within the block.
     let my_row = UNIT_POS_Y as usize * tile_rows;
     let my_col = UNIT_POS_X as usize * tile_cols;
-    let mut xs = SharedMemory::<Vector<W, N>>::new(block_rows * stage);
-    let mut ws = SharedMemory::<Vector<W, N>>::new(block_cols * stage);
+    let mut xs = Shared::<[Vector<W, N>]>::new_slice(block_rows * stage);
+    let mut ws = Shared::<[Vector<W, N>]>::new_slice(block_cols * stage);
     let mut acc = Array::<f32>::new(tile_rows * tile_cols);
     #[unroll]
     for i in 0..tile_rows * tile_cols {
@@ -588,7 +589,10 @@ fn linear_rows_kernel<W: Float, N: Size>(
                     let at = i * tile_cols + j;
                     #[unroll]
                     for lane in 0..N::value() {
-                        let (a, b) = (f32::cast_from(xr[lane]), f32::cast_from(w[lane]));
+                        let (a, b) = (
+                            f32::cast_from(xr.extract(lane)),
+                            f32::cast_from(w.extract(lane)),
+                        );
                         acc[at] = fma(a, b, acc[at]);
                     }
                 }
@@ -612,9 +616,9 @@ fn linear_rows_kernel<W: Float, N: Size>(
 /// `gate[i] = activation(gate[i]) * up[i]`.
 #[cube(launch_unchecked)]
 fn gate_kernel<N: Size>(
-    gate: &Array<Vector<f32, N>>,
-    up: &Array<Vector<f32, N>>,
-    out: &mut Array<Vector<f32, N>>,
+    gate: &[Vector<f32, N>],
+    up: &[Vector<f32, N>],
+    out: &mut [Vector<f32, N>],
     #[comptime] gelu: bool,
 ) {
     let i = ABSOLUTE_POS;
@@ -646,10 +650,10 @@ fn gate_kernel<N: Size>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn attention_scores_kernel<N: Size>(
-    q: &Array<Vector<f32, N>>,
-    k: &Array<Vector<f32, N>>,
-    scores: &mut Array<f32>,
-    spans: &Array<u32>,
+    q: &[Vector<f32, N>],
+    k: &[Vector<f32, N>],
+    scores: &mut [f32],
+    spans: &[u32],
     longest: usize,
     #[comptime] vectors: usize,
     #[comptime] q_heads: usize,
@@ -669,8 +673,8 @@ fn attention_scores_kernel<N: Size>(
     if row0 >= rows || col0 >= rows || (causal && col0 > row0) {
         terminate!();
     }
-    let mut qs = SharedMemory::<Vector<f32, N>>::new(BLOCK * STAGE);
-    let mut ks = SharedMemory::<Vector<f32, N>>::new(BLOCK * STAGE);
+    let mut qs = Shared::<[Vector<f32, N>]>::new_slice(BLOCK * STAGE);
+    let mut ks = Shared::<[Vector<f32, N>]>::new_slice(BLOCK * STAGE);
     let mut acc = Array::<Vector<f32, N>>::new(TILE * TILE);
     let zero = Vector::new(0.0);
     #[unroll]
@@ -727,7 +731,7 @@ fn attention_scores_kernel<N: Size>(
                 let mut sum = f32::new(0.0);
                 #[unroll]
                 for l in 0..N::value() {
-                    sum += a[l];
+                    sum += a.extract(l);
                 }
                 scores[(grid * longest + row) * longest + col] = sum * scale;
             }
@@ -753,9 +757,9 @@ fn columns_read(row: usize, rows: usize, causal: bool) -> usize {
 /// Hidden columns that the next kernel reads are written as zero.
 #[cube(launch_unchecked)]
 fn attention_softmax_kernel(
-    scores: &Array<f32>,
-    probs: &mut Array<f32>,
-    spans: &Array<u32>,
+    scores: &[f32],
+    probs: &mut [f32],
+    spans: &[u32],
     longest: usize,
     #[comptime] q_heads: usize,
     #[comptime] causal: bool,
@@ -773,7 +777,7 @@ fn attention_softmax_kernel(
     if causal {
         seen = row + 1;
     }
-    let mut red = SharedMemory::<f32>::new(64usize);
+    let mut red = Shared::<[f32]>::new_slice(64usize);
     let mut max = f32::new(-3.0e38);
     for j in range_stepped(tid, seen, threads) {
         max = f32::max(max, scores[base + j]);
@@ -805,10 +809,10 @@ fn attention_softmax_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn attention_values_kernel<N: Size>(
-    probs: &Array<f32>,
-    v: &Array<Vector<f32, N>>,
-    out: &mut Array<Vector<f32, N>>,
-    spans: &Array<u32>,
+    probs: &[f32],
+    v: &[Vector<f32, N>],
+    out: &mut [Vector<f32, N>],
+    spans: &[u32],
     longest: usize,
     #[comptime] vectors: usize,
     #[comptime] q_heads: usize,
@@ -827,8 +831,8 @@ fn attention_values_kernel<N: Size>(
     if row0 >= rows {
         terminate!();
     }
-    let mut ps = SharedMemory::<f32>::new(BLOCK * STAGE);
-    let mut vs = SharedMemory::<Vector<f32, N>>::new(BLOCK * STAGE);
+    let mut ps = Shared::<[f32]>::new_slice(BLOCK * STAGE);
+    let mut vs = Shared::<[Vector<f32, N>]>::new_slice(BLOCK * STAGE);
     let mut acc = Array::<Vector<f32, N>>::new(TILE * TILE);
     let zero = Vector::new(0.0);
     #[unroll]

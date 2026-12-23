@@ -9,6 +9,7 @@ use std::mem::size_of_val;
 #[cfg(feature = "_gpu")]
 use std::sync::Mutex;
 
+use cubecl::__private::Runtime;
 use cubecl::prelude::*;
 use ocelotl_core::{DType, Device, KernelError, OcelotlError, Result};
 
@@ -24,7 +25,9 @@ use crate::{DeviceLinear, KernelBackend, KernelContext, LinearWeight};
 #[cfg(feature = "cubecl-hip")]
 use cubecl::hip::{AmdDevice as GpuDevice, HipRuntime as GpuRuntime};
 #[cfg(all(feature = "cubecl-wgpu", not(feature = "cubecl-hip")))]
-use cubecl::wgpu::{WgpuDevice as GpuDevice, WgpuRuntime as GpuRuntime};
+use cubecl::wgpu::WgpuDevice as GpuDevice;
+#[cfg(all(feature = "cubecl-wgpu", not(feature = "cubecl-hip")))]
+type GpuRuntime = cubecl::wgpu::WgpuRuntime;
 
 const CUBECL_BACKEND: &str = "cubecl";
 
@@ -1550,18 +1553,14 @@ const CMMA_TILE: usize = 16;
 /// An f16 `[out][in]` weight resident on the device.
 #[cfg(feature = "_gpu")]
 struct CmmaF16Weight {
-    client: ComputeClient<GpuRuntime>,
+    client: Client,
     handle: cubecl::server::Handle,
 }
 
 /// True when the device runs f16 x f16 -> f32 16x16x16 CMMA and the matrix
 /// tiles exactly into it.
 #[cfg(feature = "_gpu")]
-fn cmma_f16_fits(
-    client: &ComputeClient<GpuRuntime>,
-    out_features: usize,
-    in_features: usize,
-) -> bool {
+fn cmma_f16_fits(client: &Client, out_features: usize, in_features: usize) -> bool {
     use cubecl::ir::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
     out_features % CMMA_TILE == 0
@@ -1579,7 +1578,7 @@ fn cmma_f16_fits(
 /// `out[i] = f16(x[i])` for `i < valid`, zero for the padding after it.
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
-fn cast_pad_f16(x: &Array<f32>, out: &mut Array<half::f16>, valid: usize) {
+fn cast_pad_f16(x: &[f32], out: &mut [half::f16], valid: usize) {
     if ABSOLUTE_POS < out.len() {
         if ABSOLUTE_POS < valid {
             out[ABSOLUTE_POS] = half::f16::cast_from(x[ABSOLUTE_POS]);
@@ -1594,10 +1593,10 @@ fn cast_pad_f16(x: &Array<f32>, out: &mut Array<half::f16>, valid: usize) {
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
 fn gemm_f16_cmma(
-    x: &Array<half::f16>,
-    w: &Array<half::f16>,
-    bias: &Array<f32>,
-    out: &mut Array<f32>,
+    x: &[half::f16],
+    w: &[half::f16],
+    bias: &[f32],
+    out: &mut [f32],
     rows: usize,
     k: usize,
     n: usize,
@@ -1633,15 +1632,10 @@ fn gemm_f16_cmma(
             &w.slice(col0 * k + kk, w.len()),
             k as u32,
         );
-        cmma::execute::<half::f16, half::f16, f32, f32>(&a, &b, &acc, &acc);
+        cmma::execute::<half::f16, half::f16, f32, f32, _>(&a, &b, &acc, &acc);
     }
-    let mut tile = SharedMemory::<f32>::new(256usize);
-    cmma::store(
-        &mut tile.to_slice_mut(),
-        &acc,
-        16u32,
-        cmma::MatrixLayout::RowMajor,
-    );
+    let mut tile = Shared::<[f32]>::new_slice(256usize);
+    cmma::store(&mut tile, &acc, 16u32, cmma::MatrixLayout::RowMajor);
     sync_cube();
     for i in range_stepped(UNIT_POS as usize, 256usize, CUBE_DIM as usize) {
         let r = i / 16;
@@ -1684,15 +1678,15 @@ fn run_linear_cmma_f16(
     };
     let output = client.empty(rows * out_features * size_of::<f32>());
     unsafe {
-        cast_pad_f16::launch_unchecked::<GpuRuntime>(
+        cast_pad_f16::launch_unchecked(
             client,
             CubeCount::Static((padded as u32).div_ceil(256), 1, 1),
             CubeDim::new_1d(256),
-            ArrayArg::from_raw_parts(x_buf.clone_handle(), valid),
-            ArrayArg::from_raw_parts(x16.clone(), padded),
+            BufferArg::from_raw_parts(x_buf.clone_handle(), valid),
+            BufferArg::from_raw_parts(x16.clone(), padded),
             valid,
         );
-        gemm_f16_cmma::launch_unchecked::<GpuRuntime>(
+        gemm_f16_cmma::launch_unchecked(
             client,
             CubeCount::Static(
                 (out_features / CMMA_TILE) as u32,
@@ -1700,10 +1694,10 @@ fn run_linear_cmma_f16(
                 1,
             ),
             CubeDim::new_1d(plane),
-            ArrayArg::from_raw_parts(x16, padded),
-            ArrayArg::from_raw_parts(weight.handle.clone(), out_features * in_features),
-            ArrayArg::from_raw_parts(bias_handle, bias_len),
-            ArrayArg::from_raw_parts(output.clone(), rows * out_features),
+            BufferArg::from_raw_parts(x16, padded),
+            BufferArg::from_raw_parts(weight.handle.clone(), out_features * in_features),
+            BufferArg::from_raw_parts(bias_handle, bias_len),
+            BufferArg::from_raw_parts(output.clone(), rows * out_features),
             rows,
             in_features,
             out_features,
@@ -1750,7 +1744,7 @@ fn elementwise_count(n: usize) -> CubeCount {
 
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
-fn add_scaled_kernel(x: &Array<f32>, y: &Array<f32>, out: &mut Array<f32>, alpha: f32) {
+fn add_scaled_kernel(x: &[f32], y: &[f32], out: &mut [f32], alpha: f32) {
     if ABSOLUTE_POS < out.len() {
         out[ABSOLUTE_POS] = x[ABSOLUTE_POS] + alpha * y[ABSOLUTE_POS];
     }
@@ -1758,7 +1752,7 @@ fn add_scaled_kernel(x: &Array<f32>, y: &Array<f32>, out: &mut Array<f32>, alpha
 
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
-fn glu_kernel(x: &Array<f32>, out: &mut Array<f32>, half: usize) {
+fn glu_kernel(x: &[f32], out: &mut [f32], half: usize) {
     if ABSOLUTE_POS < out.len() {
         let r = ABSOLUTE_POS / half;
         let c = ABSOLUTE_POS % half;
@@ -1771,11 +1765,11 @@ fn glu_kernel(x: &Array<f32>, out: &mut Array<f32>, half: usize) {
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
 fn depthwise_affine_silu_kernel(
-    x: &Array<f32>,
-    w: &Array<f32>,
-    scale: &Array<f32>,
-    shift: &Array<f32>,
-    out: &mut Array<f32>,
+    x: &[f32],
+    w: &[f32],
+    scale: &[f32],
+    shift: &[f32],
+    out: &mut [f32],
     time: usize,
     channels: usize,
     kernel: usize,
@@ -1804,10 +1798,10 @@ fn depthwise_affine_silu_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn conv2d_single_channel_cl_kernel(
-    x: &Array<f32>,
-    w: &Array<f32>,
-    b: &Array<f32>,
-    out: &mut Array<f32>,
+    x: &[f32],
+    w: &[f32],
+    b: &[f32],
+    out: &mut [f32],
     row_stride: usize,
     col_stride: usize,
     in_h: usize,
@@ -1852,10 +1846,10 @@ fn conv2d_single_channel_cl_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn depthwise_conv2d_cl_kernel(
-    x: &Array<f32>,
-    w: &Array<f32>,
-    b: &Array<f32>,
-    out: &mut Array<f32>,
+    x: &[f32],
+    w: &[f32],
+    b: &[f32],
+    out: &mut [f32],
     in_h: usize,
     in_w: usize,
     out_w: usize,
@@ -1888,7 +1882,7 @@ fn depthwise_conv2d_cl_kernel(
 
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
-fn relu_kernel(x: &Array<f32>, out: &mut Array<f32>) {
+fn relu_kernel(x: &[f32], out: &mut [f32]) {
     if ABSOLUTE_POS < out.len() {
         out[ABSOLUTE_POS] = f32::max(x[ABSOLUTE_POS], f32::new(0.0));
     }
@@ -1911,14 +1905,14 @@ fn run_conv2d_single_channel_cl_d(
     let n = out.len_f32();
     let output = client.empty(n * size_of::<f32>());
     unsafe {
-        conv2d_single_channel_cl_kernel::launch_unchecked::<GpuRuntime>(
+        conv2d_single_channel_cl_kernel::launch_unchecked(
             client,
             elementwise_count(n),
             CubeDim::new_1d(256),
-            ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32()),
-            ArrayArg::from_raw_parts(w.clone_handle(), w.len_f32()),
-            ArrayArg::from_raw_parts(b.clone_handle(), b.len_f32()),
-            ArrayArg::from_raw_parts(output.clone(), n),
+            BufferArg::from_raw_parts(x.clone_handle(), x.len_f32()),
+            BufferArg::from_raw_parts(w.clone_handle(), w.len_f32()),
+            BufferArg::from_raw_parts(b.clone_handle(), b.len_f32()),
+            BufferArg::from_raw_parts(output.clone(), n),
             row_stride,
             col_stride,
             geom.in_h,
@@ -1950,14 +1944,14 @@ fn run_depthwise_conv2d_cl_d(
     let n = out.len_f32();
     let output = client.empty(n * size_of::<f32>());
     unsafe {
-        depthwise_conv2d_cl_kernel::launch_unchecked::<GpuRuntime>(
+        depthwise_conv2d_cl_kernel::launch_unchecked(
             client,
             elementwise_count(n),
             CubeDim::new_1d(256),
-            ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32()),
-            ArrayArg::from_raw_parts(w.clone_handle(), w.len_f32()),
-            ArrayArg::from_raw_parts(b.clone_handle(), b.len_f32()),
-            ArrayArg::from_raw_parts(output.clone(), n),
+            BufferArg::from_raw_parts(x.clone_handle(), x.len_f32()),
+            BufferArg::from_raw_parts(w.clone_handle(), w.len_f32()),
+            BufferArg::from_raw_parts(b.clone_handle(), b.len_f32()),
+            BufferArg::from_raw_parts(output.clone(), n),
             geom.in_h,
             geom.in_w,
             geom.out_w(),
@@ -1979,12 +1973,12 @@ fn run_relu_d(x: &WgpuDeviceBuffer) -> Result<()> {
     let n = x.len_f32();
     let output = client.empty(n * size_of::<f32>());
     unsafe {
-        relu_kernel::launch_unchecked::<GpuRuntime>(
+        relu_kernel::launch_unchecked(
             client,
             elementwise_count(n),
             CubeDim::new_1d(256),
-            ArrayArg::from_raw_parts(x.clone_handle(), n),
-            ArrayArg::from_raw_parts(output.clone(), n),
+            BufferArg::from_raw_parts(x.clone_handle(), n),
+            BufferArg::from_raw_parts(output.clone(), n),
         );
     }
     *x.handle
@@ -2010,12 +2004,12 @@ fn run_relu_d(x: &WgpuDeviceBuffer) -> Result<()> {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn relpos_scores_kernel(
-    q: &Array<f32>,
-    k: &Array<f32>,
-    p: &Array<f32>,
-    bias_u: &Array<f32>,
-    bias_v: &Array<f32>,
-    scores: &mut Array<f32>,
+    q: &[f32],
+    k: &[f32],
+    p: &[f32],
+    bias_u: &[f32],
+    bias_v: &[f32],
+    scores: &mut [f32],
     rows: usize,
     head_dim: usize,
     d_model: usize,
@@ -2028,10 +2022,10 @@ fn relpos_scores_kernel(
     let tid = UNIT_POS as usize;
     let ty = tid / 16;
     let tx = tid % 16;
-    let mut qu = SharedMemory::<f32>::new(16usize * 33);
-    let mut qv = SharedMemory::<f32>::new(16usize * 33);
-    let mut kt = SharedMemory::<f32>::new(16usize * 33);
-    let mut pb = SharedMemory::<f32>::new(31usize * 33);
+    let mut qu = Shared::<[f32]>::new_slice(16usize * 33);
+    let mut qv = Shared::<[f32]>::new_slice(16usize * 33);
+    let mut kt = Shared::<[f32]>::new_slice(16usize * 33);
+    let mut pb = Shared::<[f32]>::new_slice(31usize * 33);
     let mut ac = f32::new(0.0);
     let mut bd = f32::new(0.0);
     // Band row 0 is position row `rows - 1 + j0 - (i0 + 15)`, kept unsigned.
@@ -2088,7 +2082,7 @@ fn relpos_scores_kernel(
 /// Every thread of the cube must call it; it ends synchronized.
 #[cfg(feature = "_gpu")]
 #[cube]
-fn tree_sum_shared(buf: &mut SharedMemory<f32>, tid: usize, threads: usize) {
+fn tree_sum_shared(buf: &mut Shared<[f32]>, tid: usize, threads: usize) {
     let mut half = threads / 2;
     while half > 0 {
         if tid < half {
@@ -2102,7 +2096,7 @@ fn tree_sum_shared(buf: &mut SharedMemory<f32>, tid: usize, threads: usize) {
 /// [`tree_sum_shared`] for the maximum.
 #[cfg(feature = "_gpu")]
 #[cube]
-fn tree_max_shared(buf: &mut SharedMemory<f32>, tid: usize, threads: usize) {
+fn tree_max_shared(buf: &mut Shared<[f32]>, tid: usize, threads: usize) {
     let mut half = threads / 2;
     while half > 0 {
         if tid < half {
@@ -2122,9 +2116,9 @@ fn tree_max_shared(buf: &mut SharedMemory<f32>, tid: usize, threads: usize) {
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
 fn relpos_softmax_v_kernel(
-    scores: &Array<f32>,
-    v: &Array<f32>,
-    out: &mut Array<f32>,
+    scores: &[f32],
+    v: &[f32],
+    out: &mut [f32],
     rows: usize,
     head_dim: usize,
     d_model: usize,
@@ -2134,9 +2128,9 @@ fn relpos_softmax_v_kernel(
     let off = h * head_dim;
     let tid = UNIT_POS as usize;
     let threads = CUBE_DIM as usize;
-    let mut red = SharedMemory::<f32>::new(128usize);
+    let mut red = Shared::<[f32]>::new_slice(128usize);
     // [0..8): row max, [8..16): 1 / row sum.
-    let mut stats = SharedMemory::<f32>::new(16usize);
+    let mut stats = Shared::<[f32]>::new_slice(16usize);
 
     for qq in 0..8usize {
         let i = q0 + qq;
@@ -2196,13 +2190,13 @@ fn run_add_scaled_d(x: &WgpuDeviceBuffer, y: &WgpuDeviceBuffer, alpha: f32) -> R
     let n = x.len_f32();
     let output = client.empty(n * size_of::<f32>());
     unsafe {
-        add_scaled_kernel::launch_unchecked::<GpuRuntime>(
+        add_scaled_kernel::launch_unchecked(
             client,
             elementwise_count(n),
             CubeDim::new_1d(256),
-            ArrayArg::from_raw_parts(x.clone_handle(), n),
-            ArrayArg::from_raw_parts(y.clone_handle(), n),
-            ArrayArg::from_raw_parts(output.clone(), n),
+            BufferArg::from_raw_parts(x.clone_handle(), n),
+            BufferArg::from_raw_parts(y.clone_handle(), n),
+            BufferArg::from_raw_parts(output.clone(), n),
             alpha,
         );
     }
@@ -2218,12 +2212,12 @@ fn run_glu_d(x: &WgpuDeviceBuffer, rows: usize, half: usize, out: &WgpuDeviceBuf
     let n = rows * half;
     let output = client.empty(n * size_of::<f32>());
     unsafe {
-        glu_kernel::launch_unchecked::<GpuRuntime>(
+        glu_kernel::launch_unchecked(
             client,
             elementwise_count(n),
             CubeDim::new_1d(256),
-            ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32()),
-            ArrayArg::from_raw_parts(output.clone(), n),
+            BufferArg::from_raw_parts(x.clone_handle(), x.len_f32()),
+            BufferArg::from_raw_parts(output.clone(), n),
             half,
         );
     }
@@ -2249,15 +2243,15 @@ fn run_depthwise_affine_silu_d(
     let n = time * channels;
     let output = client.empty(n * size_of::<f32>());
     unsafe {
-        depthwise_affine_silu_kernel::launch_unchecked::<GpuRuntime>(
+        depthwise_affine_silu_kernel::launch_unchecked(
             client,
             elementwise_count(n),
             CubeDim::new_1d(256),
-            ArrayArg::from_raw_parts(x.clone_handle(), n),
-            ArrayArg::from_raw_parts(w.clone_handle(), w.len_f32()),
-            ArrayArg::from_raw_parts(scale.clone_handle(), channels),
-            ArrayArg::from_raw_parts(shift.clone_handle(), channels),
-            ArrayArg::from_raw_parts(output.clone(), n),
+            BufferArg::from_raw_parts(x.clone_handle(), n),
+            BufferArg::from_raw_parts(w.clone_handle(), w.len_f32()),
+            BufferArg::from_raw_parts(scale.clone_handle(), channels),
+            BufferArg::from_raw_parts(shift.clone_handle(), channels),
+            BufferArg::from_raw_parts(output.clone(), n),
             time,
             channels,
             kernel,
@@ -2284,7 +2278,7 @@ fn run_relpos_attention_d(
     let score_len = shape.heads * shape.rows * shape.rows;
     let scores = client.empty(score_len * size_of::<f32>());
     unsafe {
-        relpos_scores_kernel::launch_unchecked::<GpuRuntime>(
+        relpos_scores_kernel::launch_unchecked(
             client,
             CubeCount::Static(
                 rows.div_ceil(RELPOS_TILE),
@@ -2292,24 +2286,24 @@ fn run_relpos_attention_d(
                 heads,
             ),
             CubeDim::new_1d(RELPOS_TILE * RELPOS_TILE),
-            ArrayArg::from_raw_parts(q.clone_handle(), q.len_f32()),
-            ArrayArg::from_raw_parts(k.clone_handle(), k.len_f32()),
-            ArrayArg::from_raw_parts(p.clone_handle(), p.len_f32()),
-            ArrayArg::from_raw_parts(bu.clone_handle(), bu.len_f32()),
-            ArrayArg::from_raw_parts(bv.clone_handle(), bv.len_f32()),
-            ArrayArg::from_raw_parts(scores.clone(), score_len),
+            BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
+            BufferArg::from_raw_parts(k.clone_handle(), k.len_f32()),
+            BufferArg::from_raw_parts(p.clone_handle(), p.len_f32()),
+            BufferArg::from_raw_parts(bu.clone_handle(), bu.len_f32()),
+            BufferArg::from_raw_parts(bv.clone_handle(), bv.len_f32()),
+            BufferArg::from_raw_parts(scores.clone(), score_len),
             shape.rows,
             shape.head_dim,
             shape.d_model(),
             shape.scale,
         );
-        relpos_softmax_v_kernel::launch_unchecked::<GpuRuntime>(
+        relpos_softmax_v_kernel::launch_unchecked(
             client,
             CubeCount::Static(rows.div_ceil(RELPOS_QUERIES), heads, 1),
             CubeDim::new_1d(RELPOS_THREADS),
-            ArrayArg::from_raw_parts(scores, score_len),
-            ArrayArg::from_raw_parts(v.clone_handle(), v.len_f32()),
-            ArrayArg::from_raw_parts(output.clone(), n),
+            BufferArg::from_raw_parts(scores, score_len),
+            BufferArg::from_raw_parts(v.clone_handle(), v.len_f32()),
+            BufferArg::from_raw_parts(output.clone(), n),
             shape.rows,
             shape.head_dim,
             shape.d_model(),
@@ -2349,18 +2343,18 @@ const LAYER_NORM_THREADS: u32 = 256;
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
 fn layer_norm_row_f32(
-    x: &Array<f32>,
-    weight: &Array<f32>,
-    bias: &Array<f32>,
-    output: &mut Array<f32>,
+    x: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    output: &mut [f32],
     #[comptime] hidden: usize,
     eps: f32,
 ) {
     let row_start = CUBE_POS_X as usize * hidden;
     let tid = UNIT_POS as usize;
     let threads = CUBE_DIM as usize;
-    let mut sums = SharedMemory::<f32>::new(256usize);
-    let mut sq = SharedMemory::<f32>::new(256usize);
+    let mut sums = Shared::<[f32]>::new_slice(256usize);
+    let mut sq = Shared::<[f32]>::new_slice(256usize);
 
     let mut s = f32::new(0.0);
     for c in range_stepped(tid, hidden, threads) {
@@ -2397,9 +2391,9 @@ fn layer_norm_row_f32(
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
 fn rmsnorm_naive_f32(
-    x: &Array<f32>,
-    weight: &Array<f32>,
-    output: &mut Array<f32>,
+    x: &[f32],
+    weight: &[f32],
+    output: &mut [f32],
     #[comptime] hidden: usize,
     eps: f32,
 ) {
@@ -2476,13 +2470,13 @@ fn run_add_inplace_d_wgpu(lhs: &WgpuDeviceBuffer, rhs: &WgpuDeviceBuffer) -> Res
     let out_handle = client.empty(len * std::mem::size_of::<f32>());
 
     unsafe {
-        add_out_f32::launch_unchecked::<GpuRuntime>(
+        add_out_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(workgroup_size),
-            ArrayArg::from_raw_parts(lhs_handle, len),
-            ArrayArg::from_raw_parts(rhs_handle, len),
-            ArrayArg::from_raw_parts(out_handle.clone(), len),
+            BufferArg::from_raw_parts(lhs_handle, len),
+            BufferArg::from_raw_parts(rhs_handle, len),
+            BufferArg::from_raw_parts(out_handle.clone(), len),
         );
     }
 
@@ -2497,7 +2491,7 @@ fn run_add_inplace_d_wgpu(lhs: &WgpuDeviceBuffer, rhs: &WgpuDeviceBuffer) -> Res
 /// (lhs's handle is swapped to a buffer that holds lhs+rhs), not the
 /// kernel itself.
 #[cube(launch_unchecked)]
-fn add_out_f32(lhs: &Array<f32>, rhs: &Array<f32>, output: &mut Array<f32>) {
+fn add_out_f32(lhs: &[f32], rhs: &[f32], output: &mut [f32]) {
     let i = ABSOLUTE_POS;
     if i >= output.len() {
         terminate!();
@@ -2510,7 +2504,7 @@ fn add_out_f32(lhs: &Array<f32>, rhs: &Array<f32>, output: &mut Array<f32>) {
 /// place" naming as `add_out_f32`.
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
-fn mul_out_f32(lhs: &Array<f32>, rhs: &Array<f32>, output: &mut Array<f32>) {
+fn mul_out_f32(lhs: &[f32], rhs: &[f32], output: &mut [f32]) {
     let i = ABSOLUTE_POS;
     if i >= output.len() {
         terminate!();
@@ -2523,7 +2517,7 @@ fn mul_out_f32(lhs: &Array<f32>, rhs: &Array<f32>, output: &mut Array<f32>) {
 /// softmax uses.
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
-fn silu_out_f32(input: &Array<f32>, output: &mut Array<f32>) {
+fn silu_out_f32(input: &[f32], output: &mut [f32]) {
     let i = ABSOLUTE_POS;
     if i >= output.len() {
         terminate!();
@@ -2558,12 +2552,12 @@ fn run_copy_into_d_wgpu(
     let (workgroup_count, workgroup_size) = prepare_elementwise_launch(len)?;
 
     unsafe {
-        copy_into_f32::launch_unchecked::<GpuRuntime>(
+        copy_into_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(workgroup_size),
-            ArrayArg::from_raw_parts(src.clone_handle(), src.len_f32()),
-            ArrayArg::from_raw_parts(dst.clone_handle(), dst.len_f32()),
+            BufferArg::from_raw_parts(src.clone_handle(), src.len_f32()),
+            BufferArg::from_raw_parts(dst.clone_handle(), dst.len_f32()),
             dst_offset_u32,
         );
     }
@@ -2571,7 +2565,7 @@ fn run_copy_into_d_wgpu(
 }
 
 #[cube(launch_unchecked)]
-fn copy_into_f32(src: &Array<f32>, dst: &mut Array<f32>, dst_offset: u32) {
+fn copy_into_f32(src: &[f32], dst: &mut [f32], dst_offset: u32) {
     let i = ABSOLUTE_POS;
     if i >= src.len() {
         terminate!();
@@ -2590,12 +2584,12 @@ fn run_gelu_inplace_d_wgpu(x: &WgpuDeviceBuffer) -> Result<()> {
     let out_handle = client.empty(len * std::mem::size_of::<f32>());
 
     unsafe {
-        gelu_out_f32::launch_unchecked::<GpuRuntime>(
+        gelu_out_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(workgroup_size),
-            ArrayArg::from_raw_parts(in_handle, len),
-            ArrayArg::from_raw_parts(out_handle.clone(), len),
+            BufferArg::from_raw_parts(in_handle, len),
+            BufferArg::from_raw_parts(out_handle.clone(), len),
         );
     }
 
@@ -2622,13 +2616,13 @@ fn run_mul_inplace_d_wgpu(lhs: &WgpuDeviceBuffer, rhs: &WgpuDeviceBuffer) -> Res
     let out_handle = client.empty(len * std::mem::size_of::<f32>());
 
     unsafe {
-        mul_out_f32::launch_unchecked::<GpuRuntime>(
+        mul_out_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(workgroup_size),
-            ArrayArg::from_raw_parts(lhs_handle, len),
-            ArrayArg::from_raw_parts(rhs_handle, len),
-            ArrayArg::from_raw_parts(out_handle.clone(), len),
+            BufferArg::from_raw_parts(lhs_handle, len),
+            BufferArg::from_raw_parts(rhs_handle, len),
+            BufferArg::from_raw_parts(out_handle.clone(), len),
         );
     }
 
@@ -2647,12 +2641,12 @@ fn run_silu_inplace_d_wgpu(x: &WgpuDeviceBuffer) -> Result<()> {
     let out_handle = client.empty(len * std::mem::size_of::<f32>());
 
     unsafe {
-        silu_out_f32::launch_unchecked::<GpuRuntime>(
+        silu_out_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(workgroup_size),
-            ArrayArg::from_raw_parts(in_handle, len),
-            ArrayArg::from_raw_parts(out_handle.clone(), len),
+            BufferArg::from_raw_parts(in_handle, len),
+            BufferArg::from_raw_parts(out_handle.clone(), len),
         );
     }
 
@@ -2665,7 +2659,7 @@ fn run_silu_inplace_d_wgpu(x: &WgpuDeviceBuffer) -> Result<()> {
 /// Out-of-place GELU. See `add_out_f32` for the rationale on the
 /// kernel-vs-caller "in place" naming.
 #[cube(launch_unchecked)]
-fn gelu_out_f32(input: &Array<f32>, output: &mut Array<f32>) {
+fn gelu_out_f32(input: &[f32], output: &mut [f32]) {
     let i = ABSOLUTE_POS;
     if i >= output.len() {
         terminate!();
@@ -2692,14 +2686,14 @@ fn run_layer_norm_d_wgpu(
     let out_handle = client.empty(out.len_f32() * std::mem::size_of::<f32>());
 
     unsafe {
-        layer_norm_row_f32::launch_unchecked::<GpuRuntime>(
+        layer_norm_row_f32::launch_unchecked(
             client,
             CubeCount::Static(rows.max(1), 1, 1),
             CubeDim::new_1d(LAYER_NORM_THREADS),
-            ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32()),
-            ArrayArg::from_raw_parts(weight.clone_handle(), weight.len_f32()),
-            ArrayArg::from_raw_parts(bias.clone_handle(), bias.len_f32()),
-            ArrayArg::from_raw_parts(out_handle.clone(), out.len_f32()),
+            BufferArg::from_raw_parts(x.clone_handle(), x.len_f32()),
+            BufferArg::from_raw_parts(weight.clone_handle(), weight.len_f32()),
+            BufferArg::from_raw_parts(bias.clone_handle(), bias.len_f32()),
+            BufferArg::from_raw_parts(out_handle.clone(), out.len_f32()),
             hidden,
             eps,
         );
@@ -2725,13 +2719,13 @@ fn run_rmsnorm_d_wgpu(
     let out_handle = client.empty(out.len_f32() * std::mem::size_of::<f32>());
 
     unsafe {
-        rmsnorm_naive_f32::launch_unchecked::<GpuRuntime>(
+        rmsnorm_naive_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(workgroup_size),
-            ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32()),
-            ArrayArg::from_raw_parts(weight.clone_handle(), weight.len_f32()),
-            ArrayArg::from_raw_parts(out_handle.clone(), out.len_f32()),
+            BufferArg::from_raw_parts(x.clone_handle(), x.len_f32()),
+            BufferArg::from_raw_parts(weight.clone_handle(), weight.len_f32()),
+            BufferArg::from_raw_parts(out_handle.clone(), out.len_f32()),
             hidden,
             eps,
         );
@@ -2760,14 +2754,14 @@ fn run_rope_tables_d_wgpu(
     let out_handle = client.empty(len * std::mem::size_of::<f32>());
 
     unsafe {
-        rope_tables_rows_f32::launch_unchecked::<GpuRuntime>(
+        rope_tables_rows_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(workgroup_size),
-            ArrayArg::from_raw_parts(in_handle, len),
-            ArrayArg::from_raw_parts(cos.clone_handle(), cos.len_f32()),
-            ArrayArg::from_raw_parts(sin.clone_handle(), sin.len_f32()),
-            ArrayArg::from_raw_parts(out_handle.clone(), len),
+            BufferArg::from_raw_parts(in_handle, len),
+            BufferArg::from_raw_parts(cos.clone_handle(), cos.len_f32()),
+            BufferArg::from_raw_parts(sin.clone_handle(), sin.len_f32()),
+            BufferArg::from_raw_parts(out_handle.clone(), len),
             head_dim,
             n_heads,
         );
@@ -2793,12 +2787,12 @@ fn run_expand_kv_heads_d_wgpu(
     let out_handle = client.empty(len * std::mem::size_of::<f32>());
 
     unsafe {
-        expand_kv_heads_f32::launch_unchecked::<GpuRuntime>(
+        expand_kv_heads_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(workgroup_size),
-            ArrayArg::from_raw_parts(src.clone_handle(), src.len_f32()),
-            ArrayArg::from_raw_parts(out_handle.clone(), len),
+            BufferArg::from_raw_parts(src.clone_handle(), src.len_f32()),
+            BufferArg::from_raw_parts(out_handle.clone(), len),
             head_dim,
             nq,
             nkv,
@@ -2845,13 +2839,13 @@ fn run_add_positional_embedding_d_wgpu(
     let out_handle = client.empty(len * std::mem::size_of::<f32>());
 
     unsafe {
-        add_positional_embedding_out_f32::launch_unchecked::<GpuRuntime>(
+        add_positional_embedding_out_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(workgroup_size),
-            ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32()),
-            ArrayArg::from_raw_parts(pe.clone_handle(), pe.len_f32()),
-            ArrayArg::from_raw_parts(out_handle.clone(), len),
+            BufferArg::from_raw_parts(x.clone_handle(), x.len_f32()),
+            BufferArg::from_raw_parts(pe.clone_handle(), pe.len_f32()),
+            BufferArg::from_raw_parts(out_handle.clone(), len),
             offset_elems,
         );
     }
@@ -2868,9 +2862,9 @@ fn run_add_positional_embedding_d_wgpu(
 /// row.
 #[cube(launch_unchecked)]
 fn add_positional_embedding_out_f32(
-    x_in: &Array<f32>,
-    pe: &Array<f32>,
-    output: &mut Array<f32>,
+    x_in: &[f32],
+    pe: &[f32],
+    output: &mut [f32],
     #[comptime] pe_offset_elems: usize,
 ) {
     let i = ABSOLUTE_POS;
@@ -2930,10 +2924,10 @@ const _: () = assert!(
 /// No shared memory is used; shared-memory budget is O(1) per workgroup.
 #[cube(launch_unchecked)]
 fn attention_encoder_f32(
-    q: &Array<f32>,
-    k: &Array<f32>,
-    v: &Array<f32>,
-    output: &mut Array<f32>,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    output: &mut [f32],
     #[comptime] seq: usize,
     #[comptime] n_head: usize,
     #[comptime] head_dim: usize,
@@ -2997,7 +2991,7 @@ fn attention_encoder_f32(
     // the 16 KiB WebGPU floor.
     #[allow(clippy::unnecessary_cast)]
     let lane = UNIT_POS as usize;
-    let mut acc = SharedMemory::<f32>::new(ENC_ATTN_WG as usize * head_dim);
+    let mut acc = Shared::<[f32]>::new_slice(ENC_ATTN_WG as usize * head_dim);
     let acc_base = lane * head_dim;
 
     for d in 0..head_dim {
@@ -3042,10 +3036,10 @@ fn attention_encoder_f32(
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
 fn attention_encoder_batched_f32(
-    q: &Array<f32>,
-    k: &Array<f32>,
-    v: &Array<f32>,
-    output: &mut Array<f32>,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    output: &mut [f32],
     #[comptime] seq_len: usize,
     #[comptime] n_head: usize,
     #[comptime] head_dim: usize,
@@ -3078,7 +3072,7 @@ fn attention_encoder_batched_f32(
     let mut l = p0;
     #[allow(clippy::unnecessary_cast)]
     let lane = UNIT_POS as usize;
-    let mut acc = SharedMemory::<f32>::new(ENC_ATTN_WG as usize * head_dim);
+    let mut acc = Shared::<[f32]>::new_slice(ENC_ATTN_WG as usize * head_dim);
     let acc_base = lane * head_dim;
     for d in 0..head_dim {
         acc[acc_base + d] = p0 * v[k_base_0 + d];
@@ -3155,14 +3149,14 @@ fn run_attention_encoder_d_wgpu(
     let out_handle = client.empty(expected * std::mem::size_of::<f32>());
 
     unsafe {
-        attention_encoder_f32::launch_unchecked::<GpuRuntime>(
+        attention_encoder_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(ENC_ATTN_WG),
-            ArrayArg::from_raw_parts(q.clone_handle(), q.len_f32()),
-            ArrayArg::from_raw_parts(k.clone_handle(), k.len_f32()),
-            ArrayArg::from_raw_parts(v.clone_handle(), v.len_f32()),
-            ArrayArg::from_raw_parts(out_handle.clone(), expected),
+            BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
+            BufferArg::from_raw_parts(k.clone_handle(), k.len_f32()),
+            BufferArg::from_raw_parts(v.clone_handle(), v.len_f32()),
+            BufferArg::from_raw_parts(out_handle.clone(), expected),
             seq,
             n_head,
             head_dim,
@@ -3222,14 +3216,14 @@ fn run_attention_encoder_batched_d_wgpu(
     let out_handle = client.empty(expected * std::mem::size_of::<f32>());
 
     unsafe {
-        attention_encoder_batched_f32::launch_unchecked::<GpuRuntime>(
+        attention_encoder_batched_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(ENC_ATTN_WG),
-            ArrayArg::from_raw_parts(q.clone_handle(), q.len_f32()),
-            ArrayArg::from_raw_parts(k.clone_handle(), k.len_f32()),
-            ArrayArg::from_raw_parts(v.clone_handle(), v.len_f32()),
-            ArrayArg::from_raw_parts(out_handle.clone(), expected),
+            BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
+            BufferArg::from_raw_parts(k.clone_handle(), k.len_f32()),
+            BufferArg::from_raw_parts(v.clone_handle(), v.len_f32()),
+            BufferArg::from_raw_parts(out_handle.clone(), expected),
             seq_len,
             n_head,
             head_dim,
@@ -3271,10 +3265,10 @@ fn run_attention_encoder_batched_d_wgpu(
 /// of seq). No shared-memory budget grows with runtime `seq`.
 #[cube(launch_unchecked)]
 fn attention_decoder_causal_f32(
-    q: &Array<f32>,
-    k: &Array<f32>,
-    v: &Array<f32>,
-    output: &mut Array<f32>,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    output: &mut [f32],
     #[comptime] seq: usize,
     #[comptime] n_head: usize,
     #[comptime] head_dim: usize,
@@ -3310,7 +3304,7 @@ fn attention_decoder_causal_f32(
     // Per-thread accumulator stored in O(head_dim) shared memory.
     #[allow(clippy::unnecessary_cast)]
     let lane = UNIT_POS as usize;
-    let mut acc = SharedMemory::<f32>::new(ENC_ATTN_WG as usize * head_dim);
+    let mut acc = Shared::<[f32]>::new_slice(ENC_ATTN_WG as usize * head_dim);
     let acc_base = lane * head_dim;
 
     for d in 0..head_dim {
@@ -3392,14 +3386,14 @@ fn run_attention_decoder_causal_d_wgpu(
     let out_handle = client.empty(expected * std::mem::size_of::<f32>());
 
     unsafe {
-        attention_decoder_causal_f32::launch_unchecked::<GpuRuntime>(
+        attention_decoder_causal_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(ENC_ATTN_WG),
-            ArrayArg::from_raw_parts(q.clone_handle(), q.len_f32()),
-            ArrayArg::from_raw_parts(k.clone_handle(), k.len_f32()),
-            ArrayArg::from_raw_parts(v.clone_handle(), v.len_f32()),
-            ArrayArg::from_raw_parts(out_handle.clone(), expected),
+            BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
+            BufferArg::from_raw_parts(k.clone_handle(), k.len_f32()),
+            BufferArg::from_raw_parts(v.clone_handle(), v.len_f32()),
+            BufferArg::from_raw_parts(out_handle.clone(), expected),
             seq,
             n_head,
             head_dim,
@@ -3427,13 +3421,13 @@ fn run_attention_decoder_causal_d_wgpu(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn attention_decoder_incremental_f32(
-    q: &Array<f32>,
-    past_k: &Array<f32>,
-    past_v: &Array<f32>,
-    new_k: &Array<f32>,
-    new_v: &Array<f32>,
-    scores_scratch: &mut Array<f32>,
-    output: &mut Array<f32>,
+    q: &[f32],
+    past_k: &[f32],
+    past_v: &[f32],
+    new_k: &[f32],
+    new_v: &[f32],
+    scores_scratch: &mut [f32],
+    output: &mut [f32],
     #[comptime] n_head: usize,
     #[comptime] head_dim: usize,
     visible: u32,
@@ -3553,17 +3547,17 @@ fn run_attention_decoder_incremental_d_wgpu(
     let out_handle = client.empty(state * std::mem::size_of::<f32>());
 
     unsafe {
-        attention_decoder_incremental_f32::launch_unchecked::<GpuRuntime>(
+        attention_decoder_incremental_f32::launch_unchecked(
             client,
             CubeCount::Static(n_head_u32, 1, 1),
             CubeDim::new_1d(1),
-            ArrayArg::from_raw_parts(q.clone_handle(), q.len_f32()),
-            ArrayArg::from_raw_parts(past_k.clone_handle(), past_k.len_f32().max(1)),
-            ArrayArg::from_raw_parts(past_v.clone_handle(), past_v.len_f32().max(1)),
-            ArrayArg::from_raw_parts(new_k.clone_handle(), new_k.len_f32()),
-            ArrayArg::from_raw_parts(new_v.clone_handle(), new_v.len_f32()),
-            ArrayArg::from_raw_parts(scores_handle.clone(), scores_len),
-            ArrayArg::from_raw_parts(out_handle.clone(), state),
+            BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
+            BufferArg::from_raw_parts(past_k.clone_handle(), past_k.len_f32().max(1)),
+            BufferArg::from_raw_parts(past_v.clone_handle(), past_v.len_f32().max(1)),
+            BufferArg::from_raw_parts(new_k.clone_handle(), new_k.len_f32()),
+            BufferArg::from_raw_parts(new_v.clone_handle(), new_v.len_f32()),
+            BufferArg::from_raw_parts(scores_handle.clone(), scores_len),
+            BufferArg::from_raw_parts(out_handle.clone(), state),
             n_head,
             head_dim,
             visible_u32,
@@ -3587,10 +3581,10 @@ fn run_attention_decoder_incremental_d_wgpu(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn attention_decoder_incremental_cache_f32(
-    q: &Array<f32>,
-    key_cache: &Array<f32>,
-    value_cache: &Array<f32>,
-    output: &mut Array<f32>,
+    q: &[f32],
+    key_cache: &[f32],
+    value_cache: &[f32],
+    output: &mut [f32],
     #[comptime] n_head: usize,
     #[comptime] head_dim: usize,
     visible: u32,
@@ -3619,7 +3613,7 @@ fn attention_decoder_incremental_cache_f32(
 
     #[allow(clippy::unnecessary_cast)]
     let lane = UNIT_POS as usize;
-    let mut acc = SharedMemory::<f32>::new(ENC_ATTN_WG as usize * head_dim);
+    let mut acc = Shared::<[f32]>::new_slice(ENC_ATTN_WG as usize * head_dim);
     let acc_base = lane * head_dim;
     for d in 0..head_dim {
         acc[acc_base + d] = p0 * value_cache[k_base_0 + d];
@@ -3704,14 +3698,14 @@ fn run_attention_decoder_incremental_cache_d_wgpu(
     let out_handle = client.empty(state * std::mem::size_of::<f32>());
 
     unsafe {
-        attention_decoder_incremental_cache_f32::launch_unchecked::<GpuRuntime>(
+        attention_decoder_incremental_cache_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(ENC_ATTN_WG),
-            ArrayArg::from_raw_parts(q.clone_handle(), q.len_f32()),
-            ArrayArg::from_raw_parts(key_cache.clone_handle(), key_cache.len_f32()),
-            ArrayArg::from_raw_parts(value_cache.clone_handle(), value_cache.len_f32()),
-            ArrayArg::from_raw_parts(out_handle.clone(), state),
+            BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
+            BufferArg::from_raw_parts(key_cache.clone_handle(), key_cache.len_f32()),
+            BufferArg::from_raw_parts(value_cache.clone_handle(), value_cache.len_f32()),
+            BufferArg::from_raw_parts(out_handle.clone(), state),
             n_head,
             head_dim,
             visible_u32,
@@ -3728,12 +3722,12 @@ fn run_attention_decoder_incremental_cache_d_wgpu(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn attention_decoder_incremental_cache_append_f32(
-    q: &Array<f32>,
-    key_cache: &mut Array<f32>,
-    value_cache: &mut Array<f32>,
-    new_k: &Array<f32>,
-    new_v: &Array<f32>,
-    output: &mut Array<f32>,
+    q: &[f32],
+    key_cache: &mut [f32],
+    value_cache: &mut [f32],
+    new_k: &[f32],
+    new_v: &[f32],
+    output: &mut [f32],
     #[comptime] n_head: usize,
     #[comptime] head_dim: usize,
     past_seq: u32,
@@ -3770,7 +3764,7 @@ fn attention_decoder_incremental_cache_append_f32(
 
     #[allow(clippy::unnecessary_cast)]
     let lane = UNIT_POS as usize;
-    let mut acc = SharedMemory::<f32>::new(ENC_ATTN_WG as usize * head_dim);
+    let mut acc = Shared::<[f32]>::new_slice(ENC_ATTN_WG as usize * head_dim);
     let acc_base = lane * head_dim;
     for d in 0..head_dim {
         acc[acc_base + d] = p0 * value_cache[k_base_0 + d];
@@ -3869,16 +3863,16 @@ fn run_attention_decoder_incremental_cache_append_d_wgpu(
     let out_handle = client.empty(state * std::mem::size_of::<f32>());
 
     unsafe {
-        attention_decoder_incremental_cache_append_f32::launch_unchecked::<GpuRuntime>(
+        attention_decoder_incremental_cache_append_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(ENC_ATTN_WG),
-            ArrayArg::from_raw_parts(q.clone_handle(), q.len_f32()),
-            ArrayArg::from_raw_parts(key_cache.clone_handle(), key_cache.len_f32()),
-            ArrayArg::from_raw_parts(value_cache.clone_handle(), value_cache.len_f32()),
-            ArrayArg::from_raw_parts(new_k.clone_handle(), new_k.len_f32()),
-            ArrayArg::from_raw_parts(new_v.clone_handle(), new_v.len_f32()),
-            ArrayArg::from_raw_parts(out_handle.clone(), state),
+            BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
+            BufferArg::from_raw_parts(key_cache.clone_handle(), key_cache.len_f32()),
+            BufferArg::from_raw_parts(value_cache.clone_handle(), value_cache.len_f32()),
+            BufferArg::from_raw_parts(new_k.clone_handle(), new_k.len_f32()),
+            BufferArg::from_raw_parts(new_v.clone_handle(), new_v.len_f32()),
+            BufferArg::from_raw_parts(out_handle.clone(), state),
             n_head,
             head_dim,
             past_seq_u32,
@@ -3922,10 +3916,10 @@ fn run_attention_decoder_incremental_cache_append_d_wgpu(
 /// slab is constant (e.g. 1 KiB at head_dim=64, ENC_ATTN_WG=4).
 #[cube(launch_unchecked)]
 fn attention_decoder_cross_f32(
-    q: &Array<f32>,
-    k: &Array<f32>,
-    v: &Array<f32>,
-    output: &mut Array<f32>,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    output: &mut [f32],
     #[comptime] q_seq: usize,
     #[comptime] kv_seq: usize,
     #[comptime] n_head: usize,
@@ -3958,7 +3952,7 @@ fn attention_decoder_cross_f32(
     // Per-thread O(head_dim) accumulator in shared memory.
     #[allow(clippy::unnecessary_cast)]
     let lane = UNIT_POS as usize;
-    let mut acc = SharedMemory::<f32>::new(ENC_ATTN_WG as usize * head_dim);
+    let mut acc = Shared::<[f32]>::new_slice(ENC_ATTN_WG as usize * head_dim);
     let acc_base = lane * head_dim;
 
     let v_base_0 = head * head_dim; // j=0: row 0, head slice in V
@@ -4048,14 +4042,14 @@ fn run_attention_decoder_cross_d_wgpu(
     let out_handle = client.empty(q_expected * std::mem::size_of::<f32>());
 
     unsafe {
-        attention_decoder_cross_f32::launch_unchecked::<GpuRuntime>(
+        attention_decoder_cross_f32::launch_unchecked(
             client,
             CubeCount::Static(workgroup_count, 1, 1),
             CubeDim::new_1d(ENC_ATTN_WG),
-            ArrayArg::from_raw_parts(q.clone_handle(), q.len_f32()),
-            ArrayArg::from_raw_parts(k.clone_handle(), k.len_f32()),
-            ArrayArg::from_raw_parts(v.clone_handle(), v.len_f32()),
-            ArrayArg::from_raw_parts(out_handle.clone(), q_expected),
+            BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
+            BufferArg::from_raw_parts(k.clone_handle(), k.len_f32()),
+            BufferArg::from_raw_parts(v.clone_handle(), v.len_f32()),
+            BufferArg::from_raw_parts(out_handle.clone(), q_expected),
             q_seq,
             kv_seq,
             n_head,
@@ -4139,14 +4133,14 @@ pub fn rope_apply_inplace_cubecl_with_layout<R: Runtime>(
     let output = client.empty(size_of_val(x));
 
     unsafe {
-        rope_apply_f32::launch_unchecked::<R>(
+        rope_apply_f32::launch_unchecked(
             &client,
             CubeCount::Static(1, 1, 1),
             CubeDim::new_1d(pair_count),
-            ArrayArg::from_raw_parts(input, x.len()),
-            ArrayArg::from_raw_parts(cos, head_dim / 2),
-            ArrayArg::from_raw_parts(sin, head_dim / 2),
-            ArrayArg::from_raw_parts(output.clone(), x.len()),
+            BufferArg::from_raw_parts(input, x.len()),
+            BufferArg::from_raw_parts(cos, head_dim / 2),
+            BufferArg::from_raw_parts(sin, head_dim / 2),
+            BufferArg::from_raw_parts(output.clone(), x.len()),
             head_dim,
         );
     }
@@ -4179,10 +4173,10 @@ pub fn rope_apply_inplace_wgpu(
 
 #[cube(launch_unchecked)]
 fn rope_apply_f32(
-    input: &Array<f32>,
-    cos: &Array<f32>,
-    sin: &Array<f32>,
-    output: &mut Array<f32>,
+    input: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    output: &mut [f32],
     #[comptime] head_dim: usize,
 ) {
     let half = head_dim / 2;
@@ -4211,10 +4205,10 @@ fn rope_apply_f32(
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
 fn rope_tables_rows_f32(
-    input: &Array<f32>,
-    cos: &Array<f32>,
-    sin: &Array<f32>,
-    output: &mut Array<f32>,
+    input: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    output: &mut [f32],
     #[comptime] head_dim: usize,
     #[comptime] n_heads: usize,
 ) {
@@ -4247,8 +4241,8 @@ fn rope_tables_rows_f32(
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
 fn expand_kv_heads_f32(
-    src: &Array<f32>,
-    dst: &mut Array<f32>,
+    src: &[f32],
+    dst: &mut [f32],
     #[comptime] head_dim: usize,
     #[comptime] nq: usize,
     #[comptime] nkv: usize,
@@ -4280,10 +4274,10 @@ fn expand_kv_heads_f32(
 #[cube(launch_unchecked)]
 #[allow(dead_code)]
 fn linear_out_by_in_f32(
-    x: &Array<f32>,
-    weight: &Array<f32>,
-    bias: &Array<f32>,
-    output: &mut Array<f32>,
+    x: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    output: &mut [f32],
     #[comptime] in_features: usize,
     #[comptime] out_features: usize,
     #[comptime] has_bias: bool,
@@ -4342,10 +4336,10 @@ const LINEAR_TILE_K: usize = 16;
 /// final store so non-multiple-of-tile shapes work without a tail kernel.
 #[cube(launch_unchecked)]
 fn linear_out_by_in_tiled_f32(
-    x: &Array<f32>,
-    weight: &Array<f32>,
-    bias: &Array<f32>,
-    output: &mut Array<f32>,
+    x: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    output: &mut [f32],
     #[comptime] rows: usize,
     #[comptime] in_features: usize,
     #[comptime] out_features: usize,
@@ -4371,8 +4365,8 @@ fn linear_out_by_in_tiled_f32(
     let row = tile_row * tile_m + ty;
     let out_dim = tile_col * tile_n + tx;
 
-    let mut x_tile = SharedMemory::<f32>::new(tile_m * tile_k);
-    let mut w_tile = SharedMemory::<f32>::new(tile_n * tile_k);
+    let mut x_tile = Shared::<[f32]>::new_slice(tile_m * tile_k);
+    let mut w_tile = Shared::<[f32]>::new_slice(tile_n * tile_k);
 
     let mut acc = f32::new(0.0);
     if has_bias && out_dim < out_features {
@@ -4442,10 +4436,10 @@ fn linear_out_by_in_tiled_f32(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn linear_out_by_in_regtiled_f32(
-    x: &Array<f32>,
-    weight: &Array<f32>,
-    bias: &Array<f32>,
-    output: &mut Array<f32>,
+    x: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    output: &mut [f32],
     #[comptime] rows: usize,
     #[comptime] in_features: usize,
     #[comptime] out_features: usize,
@@ -4466,8 +4460,8 @@ fn linear_out_by_in_regtiled_f32(
     let row_block = tile_row * bm;
     let col_block = tile_col * bn;
 
-    let mut x_tile = SharedMemory::<f32>::new(bm * bk); // [row_in_block][k]
-    let mut w_tile = SharedMemory::<f32>::new(bn * bk); // [col_in_block][k]
+    let mut x_tile = Shared::<[f32]>::new_slice(bm * bk); // [row_in_block][k]
+    let mut w_tile = Shared::<[f32]>::new_slice(bn * bk); // [col_in_block][k]
 
     // Register accumulators for this thread's TM×TN micro-tile.
     let mut acc = Array::<f32>::new(tm * tn);
@@ -4617,7 +4611,7 @@ fn prepare_linear_launch(
 /// point of dispatch.
 #[allow(clippy::too_many_arguments)]
 fn launch_linear_out_by_in_kernel<R: Runtime>(
-    client: &ComputeClient<R>,
+    client: &Client,
     x_handle: cubecl::server::Handle,
     x_len: usize,
     weight_handle: cubecl::server::Handle,
@@ -4638,16 +4632,16 @@ fn launch_linear_out_by_in_kernel<R: Runtime>(
     let cube_count_y = (rows as u32).div_ceil(RT_BM as u32).max(1);
 
     unsafe {
-        linear_out_by_in_regtiled_f32::launch_unchecked::<R>(
+        linear_out_by_in_regtiled_f32::launch_unchecked(
             client,
             CubeCount::Static(cube_count_x, cube_count_y, 1),
             // CubeDim x = out-tile axis (tx, RT_BN/RT_TN), y = row-tile axis
             // (ty, RT_BM/RT_TM).
             CubeDim::new_2d((RT_BN / RT_TN) as u32, (RT_BM / RT_TM) as u32),
-            ArrayArg::from_raw_parts(x_handle, x_len),
-            ArrayArg::from_raw_parts(weight_handle, weight_len),
-            ArrayArg::from_raw_parts(bias_handle, bias_len),
-            ArrayArg::from_raw_parts(output_handle, out_len),
+            BufferArg::from_raw_parts(x_handle, x_len),
+            BufferArg::from_raw_parts(weight_handle, weight_len),
+            BufferArg::from_raw_parts(bias_handle, bias_len),
+            BufferArg::from_raw_parts(output_handle, out_len),
             rows,
             in_features,
             out_features,
@@ -4791,7 +4785,7 @@ pub const CUBECL_WGPU_BACKEND: &str = "cubecl-wgpu";
 /// `ComputeClient`, so we recreate the handle via `create_from_slice`).
 #[cfg(feature = "_gpu")]
 pub struct WgpuDeviceBuffer {
-    client: ComputeClient<GpuRuntime>,
+    client: Client,
     handle: Mutex<cubecl::server::Handle>,
     len_f32: usize,
 }
@@ -4847,7 +4841,7 @@ impl WgpuDeviceBuffer {
             .clone()
     }
 
-    fn client(&self) -> &ComputeClient<GpuRuntime> {
+    fn client(&self) -> &Client {
         &self.client
     }
 }

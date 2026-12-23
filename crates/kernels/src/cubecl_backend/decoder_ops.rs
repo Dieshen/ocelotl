@@ -82,12 +82,12 @@ impl CubeClKernelBackend {
         let out = x.client.empty(n * size_of::<f32>());
         // SAFETY: both lengths are the allocated ones; cells past them end early.
         unsafe {
-            gelu_tanh_kernel::launch_unchecked::<GpuRuntime>(
+            gelu_tanh_kernel::launch_unchecked(
                 &x.client,
                 cell_count(n)?,
                 cell_dim(),
-                ArrayArg::from_raw_parts(x.clone_handle(), n),
-                ArrayArg::from_raw_parts(out.clone(), n),
+                BufferArg::from_raw_parts(x.clone_handle(), n),
+                BufferArg::from_raw_parts(out.clone(), n),
             );
         }
         swap(x, out);
@@ -101,12 +101,12 @@ impl CubeClKernelBackend {
         let out = x.client.empty(n * size_of::<f32>());
         // SAFETY: as in `gelu_tanh_inplace_d`.
         unsafe {
-            scale_kernel::launch_unchecked::<GpuRuntime>(
+            scale_kernel::launch_unchecked(
                 &x.client,
                 cell_count(n)?,
                 cell_dim(),
-                ArrayArg::from_raw_parts(x.clone_handle(), n),
-                ArrayArg::from_raw_parts(out.clone(), n),
+                BufferArg::from_raw_parts(x.clone_handle(), n),
+                BufferArg::from_raw_parts(out.clone(), n),
                 alpha,
             );
         }
@@ -136,13 +136,13 @@ impl CubeClKernelBackend {
         let out = x.client.empty(n * size_of::<f32>());
         // SAFETY: the column window was checked to lie inside each table row.
         unsafe {
-            mul_columns_kernel::launch_unchecked::<GpuRuntime>(
+            mul_columns_kernel::launch_unchecked(
                 &x.client,
                 cell_count(n)?,
                 cell_dim(),
-                ArrayArg::from_raw_parts(x.clone_handle(), n),
-                ArrayArg::from_raw_parts(table.clone_handle(), table.len_f32),
-                ArrayArg::from_raw_parts(out.clone(), n),
+                BufferArg::from_raw_parts(x.clone_handle(), n),
+                BufferArg::from_raw_parts(table.clone_handle(), table.len_f32),
+                BufferArg::from_raw_parts(out.clone(), n),
                 n / rows,
                 stride,
                 offset,
@@ -202,13 +202,13 @@ impl CubeClKernelBackend {
         // SAFETY: every length above was checked against the shape, and both
         // kernels bound rows and columns by it.
         unsafe {
-            causal_scores_kernel::launch_unchecked::<GpuRuntime>(
+            causal_scores_kernel::launch_unchecked(
                 client,
                 CubeCount::Static(tiles, tiles, heads_u),
                 CubeDim::new_1d(SCORE_TILE * SCORE_TILE),
-                ArrayArg::from_raw_parts(q.clone_handle(), q.len_f32),
-                ArrayArg::from_raw_parts(k.clone_handle(), k.len_f32),
-                ArrayArg::from_raw_parts(scores.clone(), score_len),
+                BufferArg::from_raw_parts(q.clone_handle(), q.len_f32),
+                BufferArg::from_raw_parts(k.clone_handle(), k.len_f32),
+                BufferArg::from_raw_parts(scores.clone(), score_len),
                 rows,
                 head_dim,
                 q_heads,
@@ -216,13 +216,13 @@ impl CubeClKernelBackend {
                 window,
                 scale,
             );
-            causal_softmax_v_kernel::launch_unchecked::<GpuRuntime>(
+            causal_softmax_v_kernel::launch_unchecked(
                 client,
                 CubeCount::Static(rows_u.div_ceil(SOFTMAX_QUERIES), heads_u, 1),
                 CubeDim::new_1d(SOFTMAX_THREADS),
-                ArrayArg::from_raw_parts(scores, score_len),
-                ArrayArg::from_raw_parts(v.clone_handle(), v.len_f32),
-                ArrayArg::from_raw_parts(output.clone(), out.len_f32),
+                BufferArg::from_raw_parts(scores, score_len),
+                BufferArg::from_raw_parts(v.clone_handle(), v.len_f32),
+                BufferArg::from_raw_parts(output.clone(), out.len_f32),
                 rows,
                 head_dim,
                 q_heads,
@@ -236,7 +236,7 @@ impl CubeClKernelBackend {
 }
 
 #[cube(launch_unchecked)]
-fn gelu_tanh_kernel(x: &Array<f32>, out: &mut Array<f32>) {
+fn gelu_tanh_kernel(x: &[f32], out: &mut [f32]) {
     let i = ABSOLUTE_POS;
     if i >= out.len() {
         terminate!();
@@ -249,7 +249,7 @@ fn gelu_tanh_kernel(x: &Array<f32>, out: &mut Array<f32>) {
 }
 
 #[cube(launch_unchecked)]
-fn scale_kernel(x: &Array<f32>, out: &mut Array<f32>, alpha: f32) {
+fn scale_kernel(x: &[f32], out: &mut [f32], alpha: f32) {
     let i = ABSOLUTE_POS;
     if i >= out.len() {
         terminate!();
@@ -259,9 +259,9 @@ fn scale_kernel(x: &Array<f32>, out: &mut Array<f32>, alpha: f32) {
 
 #[cube(launch_unchecked)]
 fn mul_columns_kernel(
-    x: &Array<f32>,
-    table: &Array<f32>,
-    out: &mut Array<f32>,
+    x: &[f32],
+    table: &[f32],
+    out: &mut [f32],
     width: usize,
     stride: usize,
     offset: usize,
@@ -280,9 +280,9 @@ fn mul_columns_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn causal_scores_kernel(
-    q: &Array<f32>,
-    k: &Array<f32>,
-    scores: &mut Array<f32>,
+    q: &[f32],
+    k: &[f32],
+    scores: &mut [f32],
     rows: usize,
     head_dim: usize,
     q_heads: usize,
@@ -301,8 +301,8 @@ fn causal_scores_kernel(
     let tid = UNIT_POS as usize;
     let ty = tid / 16;
     let tx = tid % 16;
-    let mut qt = SharedMemory::<f32>::new(16usize * 33);
-    let mut kt = SharedMemory::<f32>::new(16usize * 33);
+    let mut qt = Shared::<[f32]>::new_slice(16usize * 33);
+    let mut kt = Shared::<[f32]>::new_slice(16usize * 33);
     let mut acc = f32::new(0.0);
     for c0 in range_stepped(0usize, head_dim, 32usize) {
         for e in range_stepped(tid, 512usize, 256usize) {
@@ -346,9 +346,9 @@ fn first_visible(i: usize, window: usize) -> usize {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn causal_softmax_v_kernel(
-    scores: &Array<f32>,
-    v: &Array<f32>,
-    out: &mut Array<f32>,
+    scores: &[f32],
+    v: &[f32],
+    out: &mut [f32],
     rows: usize,
     head_dim: usize,
     q_heads: usize,
@@ -360,9 +360,9 @@ fn causal_softmax_v_kernel(
     let kh = h / (q_heads / kv_heads);
     let tid = UNIT_POS as usize;
     let threads = CUBE_DIM as usize;
-    let mut red = SharedMemory::<f32>::new(128usize);
+    let mut red = Shared::<[f32]>::new_slice(128usize);
     // [0..8): row max, [8..16): 1 / row sum.
-    let mut stats = SharedMemory::<f32>::new(16usize);
+    let mut stats = Shared::<[f32]>::new_slice(16usize);
 
     for qq in 0..8usize {
         let i = q0 + qq;

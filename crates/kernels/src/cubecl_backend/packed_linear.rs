@@ -10,6 +10,7 @@
 
 use std::sync::Mutex;
 
+use cubecl::__private::Runtime;
 use cubecl::prelude::*;
 use ocelotl_core::Result;
 
@@ -55,7 +56,7 @@ impl PackedFormat {
 }
 
 pub(super) struct PackedWeight {
-    client: ComputeClient<GpuRuntime>,
+    client: Client,
     handle: cubecl::server::Handle,
     words: usize,
     format: PackedFormat,
@@ -110,7 +111,7 @@ impl CubeClKernelBackend {
 }
 
 #[cube]
-fn byte_at(data: &Array<u32>, index: usize) -> u32 {
+fn byte_at(data: &[u32], index: usize) -> u32 {
     (data[index / 4] >> ((index as u32 % 4) * 8)) & 0xff
 }
 
@@ -122,7 +123,7 @@ fn signed_byte(value: u32) -> f32 {
 
 /// The IEEE half at byte `index`, as f32. Block scales are finite.
 #[cube]
-fn half_at(data: &Array<u32>, index: usize) -> f32 {
+fn half_at(data: &[u32], index: usize) -> f32 {
     let bits = byte_at(data, index) | (byte_at(data, index + 1) << 8);
     let sign = (bits & 0x8000) << 16;
     let magnitude = bits & 0x7fff;
@@ -136,7 +137,7 @@ fn half_at(data: &Array<u32>, index: usize) -> f32 {
 }
 
 #[cube(launch_unchecked)]
-fn unpack_q4_k<F: Float>(data: &Array<u32>, out: &mut Array<F>) {
+fn unpack_q4_k<F: Float>(data: &[u32], out: &mut [F]) {
     let pos = ABSOLUTE_POS;
     if pos >= out.len() {
         terminate!();
@@ -162,7 +163,7 @@ fn unpack_q4_k<F: Float>(data: &Array<u32>, out: &mut Array<F>) {
 }
 
 #[cube(launch_unchecked)]
-fn unpack_q6_k<F: Float>(data: &Array<u32>, out: &mut Array<F>) {
+fn unpack_q6_k<F: Float>(data: &[u32], out: &mut [F]) {
     let pos = ABSOLUTE_POS;
     if pos >= out.len() {
         terminate!();
@@ -183,7 +184,7 @@ fn unpack_q6_k<F: Float>(data: &Array<u32>, out: &mut Array<F>) {
 }
 
 #[cube(launch_unchecked)]
-fn unpack_q8_0<F: Float>(data: &Array<u32>, out: &mut Array<F>) {
+fn unpack_q8_0<F: Float>(data: &[u32], out: &mut [F]) {
     let pos = ABSOLUTE_POS;
     if pos >= out.len() {
         terminate!();
@@ -204,17 +205,17 @@ fn unpack<F: Float + CubeElement>(
     // SAFETY: both lengths are the allocated lengths, and every kernel
     // terminates past `out.len()`; the block count was checked at placement.
     unsafe {
-        let packed = ArrayArg::from_raw_parts(weight.handle.clone(), weight.words);
-        let out = ArrayArg::from_raw_parts(dense.clone(), elements);
+        let packed = BufferArg::from_raw_parts(weight.handle.clone(), weight.words);
+        let out = BufferArg::from_raw_parts(dense.clone(), elements);
         match weight.format {
             PackedFormat::Q4K => {
-                unpack_q4_k::launch_unchecked::<F, GpuRuntime>(client, count, dim, packed, out)
+                unpack_q4_k::launch_unchecked::<F>(client, count, dim, packed, out)
             }
             PackedFormat::Q6K => {
-                unpack_q6_k::launch_unchecked::<F, GpuRuntime>(client, count, dim, packed, out)
+                unpack_q6_k::launch_unchecked::<F>(client, count, dim, packed, out)
             }
             PackedFormat::Q8_0 => {
-                unpack_q8_0::launch_unchecked::<F, GpuRuntime>(client, count, dim, packed, out)
+                unpack_q8_0::launch_unchecked::<F>(client, count, dim, packed, out)
             }
         }
     }
