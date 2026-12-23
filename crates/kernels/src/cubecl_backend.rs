@@ -39,6 +39,8 @@ mod decoder_ops;
 mod encoder_ops;
 #[cfg(feature = "_gpu")]
 mod packed_linear;
+#[cfg(feature = "_gpu")]
+mod packed_rows;
 #[cfg(feature = "cubecl-cuda")]
 mod staged_linear;
 #[cfg(feature = "cubecl-cuda")]
