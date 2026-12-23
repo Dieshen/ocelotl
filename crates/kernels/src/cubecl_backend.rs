@@ -46,7 +46,6 @@ use staged_linear::run_linear_cmma_f16;
 #[cfg(feature = "_gpu")]
 mod transducer_gpu;
 #[cfg(feature = "_gpu")]
-pub use decoder_ops::CausalAttentionShape;
 #[cfg(feature = "_gpu")]
 pub use encoder_ops::{Precision, RowsWeight, TextSpans};
 #[cfg(feature = "_gpu")]

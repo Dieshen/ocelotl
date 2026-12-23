@@ -30,11 +30,13 @@ versions may make breaking changes.
   pipelines. In bulk,
   256 short texts take 4.4 ms each on the CPU and 0.96 on the GPU.
   See `docs/benchmarks/embeddings.md`.
-- Gemma4 E4B Q4_K_M, 1,024-token prompt on an RTX 4080 SUPER: 2,513 tokens/s on
-  CUDA against 1,599 on Vulkan. See `docs/benchmarks/gemma4-gpu.md`.
+- Gemma4 E4B Q4_K_M, 1,024-token prompt on an RTX 4080 SUPER: 3,658 tokens/s on
+  CUDA and 1,832 on Vulkan. See `docs/benchmarks/gemma4-gpu.md`.
 
 ### Changed
 
+- `FullAttentionShape` gains `window`, a sliding window for causal attention on
+  the CPU and the GPU. Gemma4's GPU path uses it.
 - An embedding that is not finite is an error. It was returned before.
 - `EmbeddingGemmaConfig` and `PplxEmbedConfig` gain `causal` and `pooling`, and
   `EmbeddingGemmaConfig::sliding_window` is now an `Option`.
