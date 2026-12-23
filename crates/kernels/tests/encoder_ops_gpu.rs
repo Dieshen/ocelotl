@@ -4,7 +4,7 @@
 //! `cargo test --release -p ocelotl-kernels --features cubecl-vulkan
 //! --test encoder_ops_gpu -- --ignored --nocapture --test-threads 1`
 
-#![cfg(any(feature = "cubecl-wgpu", feature = "cubecl-hip"))]
+#![cfg(feature = "_gpu")]
 
 use std::time::Instant;
 

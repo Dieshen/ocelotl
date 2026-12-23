@@ -25,6 +25,7 @@ pwsh -NoProfile -File ci/check-offline.ps1
 cargo test --workspace --locked
 cargo check --workspace --all-targets --all-features --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy --workspace --all-targets --features ocelotl/cubecl-vulkan --locked -- -D warnings
 ```
 
 The all-feature commands compile the CubeCL/WGPU surface without launching a

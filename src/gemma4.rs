@@ -1674,7 +1674,7 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
     /// The same gate, limits included, on the GPU model. The layer check
     /// (`crates/models/tests/gemma4_device_layers.rs`) must pass first: this
     /// gate let a 10% error in one layer's attention through.
-    #[cfg(feature = "cubecl-wgpu")]
+    #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
     #[test]
     #[ignore = "requires a GPU, a pinned Gemma4 GGUF and its OCELOTL_GEMMA4_KLD_BASE_PATH; see docs/artifact-preparation.md"]
     fn local_gemma4_gpu_kld_against_llama_cpp_cpu_is_within_the_cuda_noise_floor() {

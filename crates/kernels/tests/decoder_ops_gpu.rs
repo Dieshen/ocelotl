@@ -8,7 +8,7 @@
 //! (`tests/test-backend-ops.cpp`, b11606): NMSE `5e-4` for a matrix product,
 //! `5e-7` for a GELU, `1e-7` for everything else.
 
-#![cfg(feature = "cubecl-wgpu")]
+#![cfg(feature = "_gpu")]
 
 use ocelotl_kernels::cubecl_backend::CausalAttentionShape;
 use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend, KernelBackend, mlp};
