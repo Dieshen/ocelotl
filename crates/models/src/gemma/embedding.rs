@@ -39,13 +39,13 @@ use std::collections::BTreeMap;
 
 use ocelotl_core::{OcelotlError, Result, RuntimeError, TokenId};
 use ocelotl_kernels::CpuKernelBackend;
-use ocelotl_kernels::encoder::{FullAttentionShape, RopeTables};
+use ocelotl_kernels::encoder::{FullAttentionShape, PackedLinear, RopeTables};
 use ocelotl_loader::{
     GgufManifest, GgufMetadataValue, LoadedTensor, inspect_gguf, load_gguf_tensors_f32,
 };
 
 use crate::cpu_embedding_backend;
-use crate::embedding::{Pooling, is_causal};
+use crate::embedding::{Pooling, embed_on_cpu, gather_rows, is_causal, pool_texts};
 
 fn rt<S: Into<String>>(message: S) -> OcelotlError {
     OcelotlError::Runtime(RuntimeError {
@@ -152,17 +152,17 @@ impl EmbeddingGemmaConfig {
 
 struct Layer {
     attn_norm: Vec<f32>,
-    attn_q: Vec<f32>,
-    attn_k: Vec<f32>,
-    attn_v: Vec<f32>,
+    attn_q: PackedLinear,
+    attn_k: PackedLinear,
+    attn_v: PackedLinear,
     attn_q_norm: Vec<f32>,
     attn_k_norm: Vec<f32>,
-    attn_output: Vec<f32>,
+    attn_output: PackedLinear,
     post_attention_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
-    ffn_gate: Vec<f32>,
-    ffn_up: Vec<f32>,
-    ffn_down: Vec<f32>,
+    ffn_gate: PackedLinear,
+    ffn_up: PackedLinear,
+    ffn_down: PackedLinear,
     post_ffw_norm: Vec<f32>,
 }
 
@@ -185,16 +185,13 @@ fn take(map: &mut BTreeMap<String, LoadedTensor>, name: &str) -> Result<Vec<f32>
         .ok_or_else(|| rt(format!("EmbeddingGemma GGUF missing tensor `{name}`")))
 }
 
-/// Take a 2D linear weight in the raw GGUF `[out_features][in_features]` layout,
-/// validating its length. This is exactly the layout `linear_out_by_in` (and
-/// its AVX2 microkernel) consume — `out[o] = Σ_i x[i]·W[o,i]` — so no transpose
-/// is needed (unlike the `matmul` path, which wants `[in][out]`).
+/// Take a `[out_features][in_features]` weight, check its length and pack it.
 fn take_linear(
     map: &mut BTreeMap<String, LoadedTensor>,
     name: &str,
     out_dim: usize,
     in_dim: usize,
-) -> Result<Vec<f32>> {
+) -> Result<PackedLinear> {
     let raw = take(map, name)?;
     if raw.len() != out_dim * in_dim {
         return Err(rt(format!(
@@ -202,7 +199,7 @@ fn take_linear(
             raw.len()
         )));
     }
-    Ok(raw)
+    PackedLinear::new(&raw, in_dim, out_dim)
 }
 
 impl EmbeddingGemmaModel {
@@ -283,14 +280,24 @@ impl EmbeddingGemmaModel {
     /// `tokens` must already include BOS/EOS and any task prefix. With last-token
     /// pooling the EOS is not a detail: it is the token the vector is read from.
     pub fn embed(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
-        self.kernels.install(|| self.forward(tokens))
+        Ok(self.embed_batch(&[tokens])?.remove(0))
     }
 
-    fn forward(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
-        let kern = &self.kernels;
+    /// Embed texts of any lengths, returned in the order given. Short ones run
+    /// together, so the weights are read from memory once for all of them.
+    pub fn embed_batch(&self, texts: &[&[TokenId]]) -> Result<Vec<Vec<f32>>> {
+        for text in texts {
+            self.config.check_sequence(text)?;
+        }
+        embed_on_cpu(&self.kernels, texts, |kern, batch| {
+            self.forward(kern, batch)
+        })
+    }
+
+    fn forward(&self, kern: &CpuKernelBackend, texts: &[&[TokenId]]) -> Result<Vec<Vec<f32>>> {
         let cfg = &self.config;
-        let seq = tokens.len();
-        cfg.check_sequence(tokens)?;
+        let lengths: Vec<usize> = texts.iter().map(|t| t.len()).collect();
+        let rows: usize = lengths.iter().sum();
         let h = cfg.embedding_length;
         let hd = cfg.head_dim;
         let nq = cfg.head_count;
@@ -300,7 +307,7 @@ impl EmbeddingGemmaModel {
         let f = cfg.feed_forward_length;
         let eps = cfg.rms_norm_eps;
         let shape = FullAttentionShape {
-            rows: seq,
+            rows,
             q_heads: nq,
             kv_heads: nkv,
             head_dim: hd,
@@ -308,41 +315,30 @@ impl EmbeddingGemmaModel {
             scale: 1.0 / (hd as f32).sqrt(),
         };
 
-        // Token embedding + Gemma sqrt(n_embd) scaling.
-        let mut hidden = vec![0.0_f32; seq * h];
-        for (pos, tok) in tokens.iter().enumerate() {
-            let src = (tok.0 as usize) * h;
-            if src + h > self.token_embd.len() {
-                return Err(rt(format!("token id {} out of vocab range", tok.0)));
-            }
-            hidden[pos * h..pos * h + h].copy_from_slice(&self.token_embd[src..src + h]);
-        }
-        let embed_scale = (h as f32).sqrt();
-        for x in &mut hidden {
-            *x *= embed_scale;
-        }
+        let scale = (h as f32).sqrt(); // Gemma scales its embeddings
+        let mut hidden = gather_rows(&self.token_embd, h, scale, texts)?;
 
         // One table per RoPE base; a model without windowed layers needs only one.
-        let global = RopeTables::new(hd, seq, cfg.rope_freq_base)?;
+        let global = RopeTables::new(hd, &lengths, cfg.rope_freq_base)?;
         let windowed = match cfg.sliding_window {
-            Some(_) => Some(RopeTables::new(hd, seq, cfg.rope_freq_base_swa)?),
+            Some(_) => Some(RopeTables::new(hd, &lengths, cfg.rope_freq_base_swa)?),
             None => None,
         };
 
         // Reused scratch buffers.
-        let mut norm = vec![0.0_f32; seq * h];
-        let mut q = vec![0.0_f32; seq * q_dim];
-        let mut k = vec![0.0_f32; seq * kv_dim];
-        let mut v = vec![0.0_f32; seq * kv_dim];
-        let mut qn = vec![0.0_f32; seq * q_dim];
-        let mut kn = vec![0.0_f32; seq * kv_dim];
-        let mut attn = vec![0.0_f32; seq * q_dim];
-        let mut o = vec![0.0_f32; seq * h];
-        let mut post = vec![0.0_f32; seq * h];
-        let mut ffn_in = vec![0.0_f32; seq * h];
-        let mut gate_buf = vec![0.0_f32; seq * f];
-        let mut up_buf = vec![0.0_f32; seq * f];
-        let mut mlp_out = vec![0.0_f32; seq * h];
+        let mut norm = vec![0.0_f32; rows * h];
+        let mut q = vec![0.0_f32; rows * q_dim];
+        let mut k = vec![0.0_f32; rows * kv_dim];
+        let mut v = vec![0.0_f32; rows * kv_dim];
+        let mut qn = vec![0.0_f32; rows * q_dim];
+        let mut kn = vec![0.0_f32; rows * kv_dim];
+        let mut attn = vec![0.0_f32; rows * q_dim];
+        let mut o = vec![0.0_f32; rows * h];
+        let mut post = vec![0.0_f32; rows * h];
+        let mut ffn_in = vec![0.0_f32; rows * h];
+        let mut gate_buf = vec![0.0_f32; rows * f];
+        let mut up_buf = vec![0.0_f32; rows * f];
+        let mut mlp_out = vec![0.0_f32; rows * h];
 
         for (il, layer) in self.layers.iter().enumerate() {
             let rope = match &windowed {
@@ -354,39 +350,36 @@ impl EmbeddingGemmaModel {
             // Projections use `linear_out_by_in` on the raw GGUF [out][in]
             // weights so the AVX2 microkernel (contiguous dot products) applies.
             kern.rmsnorm_rows(&hidden, h, &layer.attn_norm, eps, &mut norm)?;
-            kern.linear_out_by_in(&norm, seq, h, &layer.attn_q, q_dim, None, &mut q)?;
-            kern.linear_out_by_in(&norm, seq, h, &layer.attn_k, kv_dim, None, &mut k)?;
-            kern.linear_out_by_in(&norm, seq, h, &layer.attn_v, kv_dim, None, &mut v)?;
+            kern.linear_packed(&norm, &layer.attn_q, &mut q)?;
+            kern.linear_packed(&norm, &layer.attn_k, &mut k)?;
+            kern.linear_packed(&norm, &layer.attn_v, &mut v)?;
             // QK-norm: per-head RMSNorm over head_dim, weight shared across heads.
             kern.rmsnorm_rows(&q, hd, &layer.attn_q_norm, eps, &mut qn)?;
             kern.rmsnorm_rows(&k, hd, &layer.attn_k_norm, eps, &mut kn)?;
             // RoPE (NEOX) per (position, head).
             kern.rope_rows(&mut qn, nq, rope)?;
             kern.rope_rows(&mut kn, nkv, rope)?;
-            kern.attention_full(&qn, &kn, &v, shape, &mut attn)?;
-            kern.linear_out_by_in(&attn, seq, q_dim, &layer.attn_output, h, None, &mut o)?;
+            kern.attention_texts(&qn, &kn, &v, &lengths, shape, &mut attn)?;
+            kern.linear_packed(&attn, &layer.attn_output, &mut o)?;
             kern.rmsnorm_rows(&o, h, &layer.post_attention_norm, eps, &mut post)?;
-            for i in 0..seq * h {
+            for i in 0..rows * h {
                 hidden[i] += post[i];
             }
 
             // --- FFN sublayer (gated-tanh-GELU, [out][in] projections) ---
             kern.rmsnorm_rows(&hidden, h, &layer.ffn_norm, eps, &mut ffn_in)?;
-            kern.linear_out_by_in(&ffn_in, seq, h, &layer.ffn_gate, f, None, &mut gate_buf)?;
-            kern.linear_out_by_in(&ffn_in, seq, h, &layer.ffn_up, f, None, &mut up_buf)?;
+            kern.linear_packed(&ffn_in, &layer.ffn_gate, &mut gate_buf)?;
+            kern.linear_packed(&ffn_in, &layer.ffn_up, &mut up_buf)?;
             kern.gelu_gate(&mut gate_buf, &up_buf)?;
-            kern.linear_out_by_in(&gate_buf, seq, f, &layer.ffn_down, h, None, &mut mlp_out)?;
+            kern.linear_packed(&gate_buf, &layer.ffn_down, &mut mlp_out)?;
             kern.rmsnorm_rows(&mlp_out, h, &layer.post_ffw_norm, eps, &mut post)?;
-            for i in 0..seq * h {
+            for i in 0..rows * h {
                 hidden[i] += post[i];
             }
         }
 
-        // Final norm over the rows the pooling reads → pool → L2.
-        let from = cfg.pooling.first_row(seq);
-        let out = &mut norm[from * h..];
-        kern.rmsnorm_rows(&hidden[from * h..], h, &self.output_norm, eps, out)?;
-        cfg.pooling.finish(out, h)
+        kern.rmsnorm_rows(&hidden, h, &self.output_norm, eps, &mut norm)?;
+        pool_texts(cfg.pooling, &norm, h, &lengths)
     }
 }
 
@@ -400,7 +393,7 @@ impl EmbeddingGemmaModel {
 #[cfg(feature = "_gpu")]
 mod gpu {
     use super::*;
-    use crate::embedding::{embed_in_batches, gather_rows, pool_texts, rope_tables};
+    use crate::embedding::{embed_in_batches, rope_tables};
     use ocelotl_kernels::{CubeClKernelBackend, DeviceTensor, KernelBackend};
 
     struct GpuLayer {
@@ -439,17 +432,17 @@ mod gpu {
             for l in &cpu.layers {
                 layers.push(GpuLayer {
                     attn_norm: up(&l.attn_norm)?,
-                    attn_q: up(&l.attn_q)?,
-                    attn_k: up(&l.attn_k)?,
-                    attn_v: up(&l.attn_v)?,
+                    attn_q: up(&l.attn_q.to_out_by_in())?,
+                    attn_k: up(&l.attn_k.to_out_by_in())?,
+                    attn_v: up(&l.attn_v.to_out_by_in())?,
                     attn_q_norm: up(&l.attn_q_norm)?,
                     attn_k_norm: up(&l.attn_k_norm)?,
-                    attn_output: up(&l.attn_output)?,
+                    attn_output: up(&l.attn_output.to_out_by_in())?,
                     post_attention_norm: up(&l.post_attention_norm)?,
                     ffn_norm: up(&l.ffn_norm)?,
-                    ffn_gate: up(&l.ffn_gate)?,
-                    ffn_up: up(&l.ffn_up)?,
-                    ffn_down: up(&l.ffn_down)?,
+                    ffn_gate: up(&l.ffn_gate.to_out_by_in())?,
+                    ffn_up: up(&l.ffn_up.to_out_by_in())?,
+                    ffn_down: up(&l.ffn_down.to_out_by_in())?,
                     post_ffw_norm: up(&l.post_ffw_norm)?,
                 });
             }
@@ -640,55 +633,16 @@ mod tests {
             return crate::embedding::dump_for_parity(|t| model.embed_batch(t));
         }
         let model = EmbeddingGemmaModel::load_from_gguf(path).expect("load");
-        crate::embedding::dump_for_parity(|texts| texts.iter().map(|t| model.embed(t)).collect());
+        crate::embedding::dump_for_parity(|t| model.embed_batch(t));
     }
 
-    /// Load-once, time-many CPU throughput bench. `OCELOTL_BENCH_TOKENS` points
-    /// at a file with one space-separated token-id line per prompt; the corpus
-    /// is repeated to `OCELOTL_BENCH_ITERS` (default 200) embeds.
+    /// Every text of the file as one call.
     #[test]
-    #[ignore = "requires OCELOTL_EMBGEMMA_GGUF + OCELOTL_BENCH_TOKENS; CPU throughput bench"]
+    #[ignore = "requires OCELOTL_EMBGEMMA_GGUF + OCELOTL_BENCH_TOKENS"]
     fn embeddinggemma_bench() {
         let gguf = std::env::var("OCELOTL_EMBGEMMA_GGUF").expect("set OCELOTL_EMBGEMMA_GGUF");
-        let tokens_path = std::env::var("OCELOTL_BENCH_TOKENS").expect("set OCELOTL_BENCH_TOKENS");
-        let iters: usize = std::env::var("OCELOTL_BENCH_ITERS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(200);
-        let prompts: Vec<Vec<TokenId>> = std::fs::read_to_string(&tokens_path)
-            .expect("read tokens file")
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| {
-                l.split_whitespace()
-                    .map(|x| TokenId(x.parse().unwrap()))
-                    .collect()
-            })
-            .collect();
-        let parallel = std::env::var("OCELOTL_BENCH_PARALLEL").is_ok();
-        let model = EmbeddingGemmaModel::load_from_gguf(std::path::Path::new(&gguf))
-            .expect("model must load");
-        // Warm up.
-        let _ = model.embed(&prompts[0]).unwrap();
-        let total_tokens: usize = (0..iters).map(|i| prompts[i % prompts.len()].len()).sum();
-        let start = std::time::Instant::now();
-        if parallel {
-            use rayon::prelude::*;
-            (0..iters).into_par_iter().for_each(|i| {
-                let _ = model.embed(&prompts[i % prompts.len()]).expect("embed");
-            });
-        } else {
-            for i in 0..iters {
-                let _ = model.embed(&prompts[i % prompts.len()]).expect("embed");
-            }
-        }
-        let elapsed = start.elapsed().as_secs_f64();
-        eprintln!(
-            "EMBGEMMA_BENCH parallel={parallel} embeds={iters} elapsed_s={elapsed:.3} ms_per_embed={:.3} embeds_per_s={:.1} tokens_per_s={:.1}",
-            elapsed / iters as f64 * 1000.0,
-            iters as f64 / elapsed,
-            total_tokens as f64 / elapsed,
-        );
+        let model = EmbeddingGemmaModel::load_from_gguf(std::path::Path::new(&gguf)).expect("load");
+        crate::embedding::time_embeds("EMBGEMMA_BENCH", |t| model.embed_batch(t));
     }
 
     /// GPU device-resident embedding dump, for external cosine vs the reference.

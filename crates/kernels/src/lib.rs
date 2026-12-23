@@ -3033,12 +3033,26 @@ fn split_columns<F>(
 ) where
     F: Fn(usize, usize, &mut [f32]) + Sync,
 {
+    let block = linear_column_block(out_features, pool.current_num_threads());
+    split_columns_by(block, pool, rows, out_features, out, compute);
+}
+
+/// [`split_columns`] with blocks of `block` columns.
+fn split_columns_by<F>(
+    block: usize,
+    pool: &rayon::ThreadPool,
+    rows: usize,
+    out_features: usize,
+    out: &mut [f32],
+    compute: F,
+) where
+    F: Fn(usize, usize, &mut [f32]) + Sync,
+{
     use rayon::prelude::*;
 
     if rows == 0 || out_features == 0 {
         return;
     }
-    let block = linear_column_block(out_features, pool.current_num_threads());
     let blocks = out_features.div_ceil(block);
     let mut owned: Vec<Vec<&mut [f32]>> = (0..blocks).map(|_| Vec::with_capacity(rows)).collect();
     for row in out.chunks_mut(out_features) {

@@ -2,8 +2,10 @@
 //! becomes one vector.
 
 use ocelotl_core::{OcelotlError, Result, RuntimeError, TokenId};
+use ocelotl_kernels::CpuKernelBackend;
 use ocelotl_kernels::pooling::{l2_normalize, mean_pool};
 use ocelotl_loader::{GgufManifest, GgufMetadataValue};
+use rayon::prelude::*;
 
 fn rt(message: String) -> OcelotlError {
     OcelotlError::Runtime(RuntimeError { message })
@@ -89,19 +91,66 @@ pub(crate) fn is_causal(m: &GgufManifest, arch: &str) -> Result<bool> {
     }
 }
 
-/// Most tokens in one device batch. Past it llama.cpp and ocelotl both stop
-/// gaining on the RX 6600, and scores take memory by the square of the length.
+/// Most tokens in one batch on the device: enough rows to be limited by
+/// arithmetic, and scores take memory by the square of the length.
 #[cfg(feature = "_gpu")]
-const MAX_BATCH_TOKENS: usize = 2048;
+const DEVICE_BATCH_TOKENS: usize = 2048;
 
-/// Embed `texts` in batches of similar length, returning them in the order given.
+/// Most tokens in one batch on the CPU. Texts shorter than this share one read
+/// of the weights. 64 and 128 measured the same, and 256 slower.
+const CPU_BATCH_TOKENS: usize = 64;
+
+/// Embed `texts` on the CPU, returning them in the order given.
+///
+/// With enough batches to go round, each thread takes whole ones: splitting
+/// every layer of a text over the pool took 50 ms a text against 35, for Harrier
+/// 270m at 128 tokens. With fewer, they run in turn on the whole pool.
+pub(crate) fn embed_on_cpu(
+    kernels: &CpuKernelBackend,
+    texts: &[&[TokenId]],
+    forward: impl Fn(&CpuKernelBackend, &[&[TokenId]]) -> Result<Vec<Vec<f32>>> + Sync,
+) -> Result<Vec<Vec<f32>>> {
+    let lengths: Vec<usize> = texts.iter().map(|t| t.len()).collect();
+    let mut batches = batches(CPU_BATCH_TOKENS, &lengths);
+    // Longest first, so no thread is left with a long one at the end.
+    batches.reverse();
+    let run = |kernels: &CpuKernelBackend, batch: &Vec<usize>| {
+        forward(
+            kernels,
+            &batch.iter().map(|i| texts[*i]).collect::<Vec<_>>(),
+        )
+    };
+    let done: Vec<Vec<Vec<f32>>> = kernels.install(|| {
+        if batches.len() < kernels.num_threads() {
+            batches
+                .iter()
+                .map(|b| run(kernels, b))
+                .collect::<Result<_>>()
+        } else {
+            let single = kernels.single_threaded();
+            let work = batches.par_iter().with_max_len(1);
+            work.map(|b| run(&single, b)).collect::<Result<_>>()
+        }
+    })?;
+    let mut out = vec![Vec::new(); texts.len()];
+    for (i, v) in batches.iter().flatten().zip(done.into_iter().flatten()) {
+        out[*i] = v;
+    }
+    Ok(out)
+}
+
+/// Embed `texts` on the device in batches of similar length, returning them in
+/// the order given.
 #[cfg(feature = "_gpu")]
 pub(crate) fn embed_in_batches(
     texts: &[&[TokenId]],
     forward: impl Fn(&[&[TokenId]]) -> Result<Vec<Vec<f32>>>,
 ) -> Result<Vec<Vec<f32>>> {
     let mut out = vec![Vec::new(); texts.len()];
-    for batch in batches(&texts.iter().map(|t| t.len()).collect::<Vec<_>>()) {
+    for batch in batches(
+        DEVICE_BATCH_TOKENS,
+        &texts.iter().map(|t| t.len()).collect::<Vec<_>>(),
+    ) {
         let members: Vec<&[TokenId]> = batch.iter().map(|i| texts[*i]).collect();
         for (i, v) in batch.iter().zip(forward(&members)?) {
             out[*i] = v;
@@ -112,14 +161,13 @@ pub(crate) fn embed_in_batches(
 
 /// Group text indices, shortest first. The limit counts every text as long as
 /// its batch's longest, which is what attention pays for.
-#[cfg(feature = "_gpu")]
-fn batches(lengths: &[usize]) -> Vec<Vec<usize>> {
+fn batches(limit: usize, lengths: &[usize]) -> Vec<Vec<usize>> {
     let mut order: Vec<usize> = (0..lengths.len()).collect();
     order.sort_by_key(|i| lengths[*i]);
     let mut out: Vec<Vec<usize>> = Vec::new();
     for i in order {
         match out.last_mut() {
-            Some(batch) if (batch.len() + 1) * lengths[i] <= MAX_BATCH_TOKENS => batch.push(i),
+            Some(batch) if (batch.len() + 1) * lengths[i] <= limit => batch.push(i),
             _ => out.push(vec![i]),
         }
     }
@@ -127,7 +175,6 @@ fn batches(lengths: &[usize]) -> Vec<Vec<usize>> {
 }
 
 /// The embedding rows of every text, end to end, times `scale`.
-#[cfg(feature = "_gpu")]
 pub(crate) fn gather_rows(
     table: &[f32],
     dim: usize,
@@ -164,7 +211,6 @@ pub(crate) fn rope_tables(head_dim: usize, lengths: &[usize], theta: f32) -> (Ve
 }
 
 /// Pool each text out of the normalized rows of a batch.
-#[cfg(feature = "_gpu")]
 pub(crate) fn pool_texts(
     pooling: Pooling,
     rows: &[f32],
@@ -209,7 +255,7 @@ fn bench_texts() -> Vec<Vec<TokenId>> {
 
 /// Time every text of `OCELOTL_BENCH_TOKENS` as one call, after a warm-up:
 /// the median of `OCELOTL_BENCH_ITERS` calls (default 5).
-#[cfg(all(test, feature = "_gpu"))]
+#[cfg(test)]
 pub(crate) fn time_embeds(label: &str, embed: impl Fn(&[&[TokenId]]) -> Result<Vec<Vec<f32>>>) {
     let iters = std::env::var("OCELOTL_BENCH_ITERS").map_or(5, |s| s.parse().expect("a count"));
     let texts = bench_texts();
@@ -246,22 +292,27 @@ mod tests {
         assert!(Pooling::Mean.check(&[]).is_err() && last.check(&[]).is_err());
     }
 
-    #[cfg(feature = "_gpu")]
     #[test]
     fn batches_hold_every_text_once_within_the_limit() {
         let lengths = [700, 3, 2048, 700, 5000, 3, 650, 1];
-        let got = batches(&lengths);
+        let got = batches(2048, &lengths);
         assert_eq!(got, [vec![7, 1, 5], vec![6, 0], vec![3], vec![2], vec![4]]);
         let texts: Vec<Vec<TokenId>> = lengths
             .iter()
             .map(|n| vec![TokenId(*n as u32); *n])
             .collect();
         let refs: Vec<&[TokenId]> = texts.iter().map(Vec::as_slice).collect();
-        let out = embed_in_batches(&refs, |b| {
-            Ok(b.iter().map(|t| vec![t[0].0 as f32]).collect())
-        });
         let want: Vec<Vec<f32>> = lengths.iter().map(|n| vec![*n as f32]).collect();
-        assert_eq!(out.unwrap(), want, "answers come back in the order asked");
+        let first = |b: &[&[TokenId]]| Ok(b.iter().map(|t| vec![t[0].0 as f32]).collect());
+        // Fewer batches than threads, and more.
+        for threads in [1, 2, 64] {
+            let mode = ocelotl_kernels::CpuKernelMode::Optimized;
+            let kernels = CpuKernelBackend::with_mode_and_threads(mode, threads).unwrap();
+            let out = embed_on_cpu(&kernels, &refs, |_, b| first(b)).unwrap();
+            assert_eq!(out, want, "answers come back in the order asked");
+        }
+        #[cfg(feature = "_gpu")]
+        assert_eq!(embed_in_batches(&refs, first).unwrap(), want);
     }
 
     #[cfg(feature = "_gpu")]

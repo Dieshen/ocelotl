@@ -82,6 +82,15 @@ impl CpuKernelBackend {
         })
     }
 
+    /// This backend without its thread pool, for work already running on one
+    /// thread of it.
+    pub fn single_threaded(&self) -> Self {
+        Self {
+            pool: None,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn pool(&self) -> Option<&rayon::ThreadPool> {
         self.pool.as_deref()
     }
