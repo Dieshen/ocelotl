@@ -5,7 +5,7 @@
 //! -p ocelotl-models --features cubecl-vulkan --test parakeet_device_encoder_gpu
 //! -- --ignored --nocapture`
 
-#![cfg(feature = "cubecl-wgpu")]
+#![cfg(feature = "_gpu")]
 
 mod common;
 

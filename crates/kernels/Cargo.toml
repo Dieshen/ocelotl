@@ -23,7 +23,9 @@ cubecl-vulkan = ["cubecl-wgpu", "cubecl/vulkan"]
 # backend's stream imports require (the wgpu path pulls std transitively).
 cubecl-hip = ["cubecl", "cubecl/hip", "cubecl/std", "_gpu"]
 # Needs the CUDA toolkit to build and, for its runtime compiler, to run.
-cubecl-cuda = ["cubecl", "cubecl/cuda", "cubecl/std", "_gpu"]
+# `cuda-cpp` keeps CubeCL's C++ code generator: the LLVM one that 0.11 made the
+# default runs our tensor-core product at about half the speed.
+cubecl-cuda = ["cubecl", "cubecl/cuda", "cubecl/cuda-cpp", "cubecl/std", "_gpu"]
 
 [dependencies]
 cubecl = { version = "0.11.4", default-features = false, optional = true }
