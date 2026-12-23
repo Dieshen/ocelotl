@@ -36,19 +36,37 @@ cosine was 0.40 at worst with nothing wrong in the model.
 
 ## Speed
 
-One 128-token text, F32, milliseconds per text. CPU rows use 8 threads. ocelotl
-rows are the median of three runs, llama.cpp rows the mean of `llama-bench -embd 1`.
+One text, F32, milliseconds. ocelotl rows are the median of three runs and
+llama.cpp rows the mean of `llama-bench -embd 1`, on an idle machine. Both CPU
+columns use 8 threads, one per core. ocelotl's GPU column is Vulkan, llama.cpp's
+is ROCm.
 
-| Model | ocelotl, one text | ocelotl, 8 at once | llama.cpp CPU | ocelotl Vulkan | llama.cpp ROCm |
+| Model | Tokens | ocelotl CPU | llama.cpp CPU | ocelotl GPU | llama.cpp GPU |
 |---|---:|---:|---:|---:|---:|
-| Harrier 270m | 273.5 | 79.5 | 43.8 | 93.6 | 13.0 |
-| Harrier 0.6b | 721.7 | 275.2 | 175.4 | 207.1 | 47.0 |
-| EmbeddingGemma 300m | 354.8 | 91.1 | 48.6 | 203.6 | not run |
+| Harrier 270m | 16 | 12.0 | 10.0 | 13.1 | 9.0 |
+| Harrier 270m | 128 | 49.0 | 43.7 | 17.6 | 13.6 |
+| Harrier 270m | 1024 | 467 | 424 | 99.4 | 52.4 |
+| Harrier 0.6b | 16 | 47.0 | 34.9 | 39.0 | 24.3 |
+| Harrier 0.6b | 128 | 208 | 177 | 60.1 | 47.4 |
+| Harrier 0.6b | 1024 | 2061 | 1733 | 394 | 188 |
+| EmbeddingGemma 300m | 16 | 13.2 | 9.9 | 15.8 | 9.4 |
+| EmbeddingGemma 300m | 128 | 51.7 | 48.1 | 19.5 | 16.0 |
 
-llama.cpp is faster in every column measured here. EmbeddingGemma shows the same
-gap, so it belongs to the shared path and not to Harrier. The "2.4x faster on
-bulk" figure in the 0.1.0 notes was measured on short sentences against an older
-llama.cpp, and does not carry over to texts of this length.
+llama.cpp is still faster everywhere. It uses AVX-512 on this CPU; ocelotl uses
+AVX2, because Rust's AVX-512 intrinsics need 1.89 and the MSRV is 1.85.
+
+### Where the time was
+
+Harrier 270m, 128 tokens, before and after:
+
+| | Before | After | What changed |
+|---|---:|---:|---|
+| CPU | 271 | 49 | Attention, GELU, RoPE and norms ran on one thread and were 205 of the 271 ms. The linear microkernel needed 24 registers of 16. |
+| GPU | 94 | 17.6 | RMSNorm ran one thread per row: 53 ms. In the linear, the threads of a row all read one shared-memory bank. |
+| GPU, 40 texts of different lengths | 251 | 14 | The row count was compiled into the kernels, so each new length built new pipelines. The benchmarks use one length and never showed it. |
+
+The figures first published here labelled ocelotl's CPU rows "8 threads". They
+ran on 16: `RAYON_NUM_THREADS` does not reach the backend's own pool.
 
 ## ROCm
 

@@ -44,12 +44,21 @@ pub(super) fn cell_dim() -> CubeDim {
     CubeDim::new_1d(ELEMENT_THREADS)
 }
 
-fn resident<'a>(op: &str, name: &str, t: &'a DeviceTensor) -> Result<&'a WgpuDeviceBuffer> {
+pub(super) fn resident<'a>(
+    op: &str,
+    name: &str,
+    t: &'a DeviceTensor,
+) -> Result<&'a WgpuDeviceBuffer> {
     extract_wgpu_buf(t)
         .ok_or_else(|| cubecl_wgpu_err(format!("{op}: {name} is not device-resident")))
 }
 
-fn check_len(op: &str, name: &str, buf: &WgpuDeviceBuffer, expected: Option<usize>) -> Result<()> {
+pub(super) fn check_len(
+    op: &str,
+    name: &str,
+    buf: &WgpuDeviceBuffer,
+    expected: Option<usize>,
+) -> Result<()> {
     if expected != Some(buf.len_f32) {
         return Err(cubecl_wgpu_err(format!(
             "{op}: {name} has {} values, expected {expected:?}",
@@ -59,7 +68,7 @@ fn check_len(op: &str, name: &str, buf: &WgpuDeviceBuffer, expected: Option<usiz
     Ok(())
 }
 
-fn swap(buf: &WgpuDeviceBuffer, handle: cubecl::server::Handle) {
+pub(super) fn swap(buf: &WgpuDeviceBuffer, handle: cubecl::server::Handle) {
     *buf.handle
         .lock()
         .expect("WgpuDeviceBuffer handle mutex poisoned") = handle;

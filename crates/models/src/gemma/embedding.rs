@@ -401,7 +401,6 @@ impl EmbeddingGemmaModel {
 mod gpu {
     use super::*;
     use crate::embedding::rope_tables;
-    use ocelotl_kernels::cubecl_backend::CausalAttentionShape;
     use ocelotl_kernels::{CubeClKernelBackend, DeviceTensor, KernelBackend};
 
     struct GpuLayer {
@@ -480,7 +479,14 @@ mod gpu {
             let kv_dim = nkv * hd;
             let f = cfg.feed_forward_length;
             let eps = cfg.rms_norm_eps;
-            let scale = 1.0_f32 / (hd as f32).sqrt();
+            let shape = FullAttentionShape {
+                rows: seq,
+                q_heads: nq,
+                kv_heads: nkv,
+                head_dim: hd,
+                causal: cfg.causal,
+                scale: 1.0 / (hd as f32).sqrt(),
+            };
             let b = &self.backend;
 
             // Token gather + Gemma √h scale on host, then upload.
@@ -511,8 +517,6 @@ mod gpu {
             let v = b.alloc(seq * kv_dim)?;
             let qn = b.alloc(seq * q_dim)?;
             let kn = b.alloc(seq * kv_dim)?;
-            let kn_exp = b.alloc(seq * q_dim)?;
-            let v_exp = b.alloc(seq * q_dim)?;
             let attn = b.alloc(seq * q_dim)?;
             let o = b.alloc(seq * h)?;
             let post = b.alloc(seq * h)?;
@@ -528,44 +532,30 @@ mod gpu {
                     (&cs, &ss)
                 };
                 // Attention.
-                b.rmsnorm_d(&hidden, seq, h, &layer.attn_norm, eps, &norm)?;
-                b.linear_d(&norm, seq, h, &layer.attn_q, q_dim, None, &q)?;
-                b.linear_d(&norm, seq, h, &layer.attn_k, kv_dim, None, &k)?;
-                b.linear_d(&norm, seq, h, &layer.attn_v, kv_dim, None, &v)?;
-                b.rmsnorm_d(&q, seq * nq, hd, &layer.attn_q_norm, eps, &qn)?;
-                b.rmsnorm_d(&k, seq * nkv, hd, &layer.attn_k_norm, eps, &kn)?;
+                b.rmsnorm_rows_d(&hidden, h, &layer.attn_norm, eps, &norm)?;
+                b.linear_rows_d(&norm, h, &layer.attn_q, q_dim, &q)?;
+                b.linear_rows_d(&norm, h, &layer.attn_k, kv_dim, &k)?;
+                b.linear_rows_d(&norm, h, &layer.attn_v, kv_dim, &v)?;
+                b.rmsnorm_rows_d(&q, hd, &layer.attn_q_norm, eps, &qn)?;
+                b.rmsnorm_rows_d(&k, hd, &layer.attn_k_norm, eps, &kn)?;
                 b.rope_tables_d(&qn, cos_d, sin_d, hd, nq)?;
                 b.rope_tables_d(&kn, cos_d, sin_d, hd, nkv)?;
-                if cfg.causal {
-                    let shape = CausalAttentionShape {
-                        rows: seq,
-                        q_heads: nq,
-                        kv_heads: nkv,
-                        head_dim: hd,
-                        window: None,
-                        scale,
-                    };
-                    b.attention_causal_d(&qn, &kn, &v, shape, &attn)?;
-                } else {
-                    b.expand_kv_heads_d(&kn, &kn_exp, hd, nq, nkv)?;
-                    b.expand_kv_heads_d(&v, &v_exp, hd, nq, nkv)?;
-                    b.attention_encoder_d(&qn, &kn_exp, &v_exp, seq, nq, hd, scale, &attn)?;
-                }
-                b.linear_d(&attn, seq, q_dim, &layer.attn_output, h, None, &o)?;
-                b.rmsnorm_d(&o, seq, h, &layer.post_attention_norm, eps, &post)?;
+                b.attention_full_d(&qn, &kn, &v, shape, &attn)?;
+                b.linear_rows_d(&attn, q_dim, &layer.attn_output, h, &o)?;
+                b.rmsnorm_rows_d(&o, h, &layer.post_attention_norm, eps, &post)?;
                 b.add_inplace_d(&hidden, &post)?;
                 // FFN (gated-tanh-GELU).
-                b.rmsnorm_d(&hidden, seq, h, &layer.ffn_norm, eps, &ffn_in)?;
-                b.linear_d(&ffn_in, seq, h, &layer.ffn_gate, f, None, &gate)?;
-                b.linear_d(&ffn_in, seq, h, &layer.ffn_up, f, None, &up)?;
+                b.rmsnorm_rows_d(&hidden, h, &layer.ffn_norm, eps, &ffn_in)?;
+                b.linear_rows_d(&ffn_in, h, &layer.ffn_gate, f, &gate)?;
+                b.linear_rows_d(&ffn_in, h, &layer.ffn_up, f, &up)?;
                 b.gelu_inplace_d(&gate)?;
                 b.mul_inplace_d(&gate, &up)?;
-                b.linear_d(&gate, seq, f, &layer.ffn_down, h, None, &mlp_out)?;
-                b.rmsnorm_d(&mlp_out, seq, h, &layer.post_ffw_norm, eps, &post)?;
+                b.linear_rows_d(&gate, f, &layer.ffn_down, h, &mlp_out)?;
+                b.rmsnorm_rows_d(&mlp_out, h, &layer.post_ffw_norm, eps, &post)?;
                 b.add_inplace_d(&hidden, &post)?;
             }
 
-            b.rmsnorm_d(&hidden, seq, h, &self.output_norm, eps, &norm)?;
+            b.rmsnorm_rows_d(&hidden, h, &self.output_norm, eps, &norm)?;
             let normed = norm.to_host_owned()?;
             cfg.pooling
                 .finish(&normed[cfg.pooling.first_row(seq) * h..], h)
@@ -650,31 +640,31 @@ mod gpu {
                 } else {
                     (&cs, &ss)
                 };
-                b.rmsnorm_d(&hidden, rows, h, &layer.attn_norm, eps, &norm)?;
-                b.linear_d(&norm, rows, h, &layer.attn_q, q_dim, None, &q)?;
-                b.linear_d(&norm, rows, h, &layer.attn_k, kv_dim, None, &k)?;
-                b.linear_d(&norm, rows, h, &layer.attn_v, kv_dim, None, &v)?;
-                b.rmsnorm_d(&q, rows * nq, hd, &layer.attn_q_norm, eps, &qn)?;
-                b.rmsnorm_d(&k, rows * nkv, hd, &layer.attn_k_norm, eps, &kn)?;
+                b.rmsnorm_rows_d(&hidden, h, &layer.attn_norm, eps, &norm)?;
+                b.linear_rows_d(&norm, h, &layer.attn_q, q_dim, &q)?;
+                b.linear_rows_d(&norm, h, &layer.attn_k, kv_dim, &k)?;
+                b.linear_rows_d(&norm, h, &layer.attn_v, kv_dim, &v)?;
+                b.rmsnorm_rows_d(&q, hd, &layer.attn_q_norm, eps, &qn)?;
+                b.rmsnorm_rows_d(&k, hd, &layer.attn_k_norm, eps, &kn)?;
                 b.rope_tables_d(&qn, cos_d, sin_d, hd, nq)?;
                 b.rope_tables_d(&kn, cos_d, sin_d, hd, nkv)?;
                 b.expand_kv_heads_d(&kn, &kn_exp, hd, nq, nkv)?;
                 b.expand_kv_heads_d(&v, &v_exp, hd, nq, nkv)?;
                 b.attention_encoder_batched_d(&qn, &kn_exp, &v_exp, bs, seq, nq, hd, scale, &attn)?;
-                b.linear_d(&attn, rows, q_dim, &layer.attn_output, h, None, &o)?;
-                b.rmsnorm_d(&o, rows, h, &layer.post_attention_norm, eps, &post)?;
+                b.linear_rows_d(&attn, q_dim, &layer.attn_output, h, &o)?;
+                b.rmsnorm_rows_d(&o, h, &layer.post_attention_norm, eps, &post)?;
                 b.add_inplace_d(&hidden, &post)?;
-                b.rmsnorm_d(&hidden, rows, h, &layer.ffn_norm, eps, &ffn_in)?;
-                b.linear_d(&ffn_in, rows, h, &layer.ffn_gate, f, None, &gate)?;
-                b.linear_d(&ffn_in, rows, h, &layer.ffn_up, f, None, &up)?;
+                b.rmsnorm_rows_d(&hidden, h, &layer.ffn_norm, eps, &ffn_in)?;
+                b.linear_rows_d(&ffn_in, h, &layer.ffn_gate, f, &gate)?;
+                b.linear_rows_d(&ffn_in, h, &layer.ffn_up, f, &up)?;
                 b.gelu_inplace_d(&gate)?;
                 b.mul_inplace_d(&gate, &up)?;
-                b.linear_d(&gate, rows, f, &layer.ffn_down, h, None, &mlp_out)?;
-                b.rmsnorm_d(&mlp_out, rows, h, &layer.post_ffw_norm, eps, &post)?;
+                b.linear_rows_d(&gate, f, &layer.ffn_down, h, &mlp_out)?;
+                b.rmsnorm_rows_d(&mlp_out, h, &layer.post_ffw_norm, eps, &post)?;
                 b.add_inplace_d(&hidden, &post)?;
             }
 
-            b.rmsnorm_d(&hidden, rows, h, &self.output_norm, eps, &norm)?;
+            b.rmsnorm_rows_d(&hidden, h, &self.output_norm, eps, &norm)?;
             let normed = norm.to_host_owned()?;
             // Per-sequence mean-pool + L2.
             let mut out = Vec::with_capacity(bs);

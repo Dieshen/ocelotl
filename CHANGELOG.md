@@ -14,6 +14,14 @@ versions may make breaking changes.
   says which, so the existing types load all four models.
 - `qwen::pplx_embed::PplxEmbedGpu`: a device path for pplx-embed and Harrier 0.6b.
 - `tools/embedding-parity.py`: checks any of the four against `llama-embedding`.
+- `ocelotl_kernels::encoder`: whole-sequence CPU stages, with device counterparts
+  `rmsnorm_rows_d`, `linear_rows_d` and `attention_full_d`.
+
+### Performance
+
+- Text embeddings, one 128-token text through Harrier 270m: 271 to 49 ms on the
+  CPU and 94 to 18 ms on the GPU. A new text length no longer builds new GPU
+  pipelines. See `docs/benchmarks/embeddings.md`.
 
 ### Changed
 
