@@ -12,11 +12,13 @@ use half::f16;
 use ocelotl_core::Result;
 
 use super::decoder_ops::{cell_count, cell_dim, check_len, resident, swap};
+use super::packed_linear::signed_byte;
 use super::{
     CubeClKernelBackend, GpuDevice, GpuRuntime, cubecl_wgpu_err, tree_max_shared, tree_sum_shared,
 };
 use crate::DeviceTensor;
 use crate::encoder::FullAttentionShape;
+use crate::q8_0::{Q8_0_BLOCK_BYTES, QK8_0};
 
 const NORM_THREADS: u32 = 64;
 /// Values per vector load. An `ArrayArg` still takes its length in values:
@@ -105,8 +107,12 @@ pub enum Precision {
 /// A linear weight on the device, for [`CubeClKernelBackend::linear_rows_d`].
 pub struct RowsWeight {
     handle: cubecl::server::Handle,
+    /// One f32 for each 32 inputs of each output, when the weight is Q8_0. Then
+    /// `handle` holds the int8 values four to a word.
+    scales: Option<cubecl::server::Handle>,
     in_features: usize,
     out_features: usize,
+    /// Of the values once in shared memory.
     precision: Precision,
 }
 
@@ -229,9 +235,48 @@ impl CubeClKernelBackend {
         };
         Ok(RowsWeight {
             handle,
+            scales: None,
             in_features,
             out_features,
             precision,
+        })
+    }
+
+    /// Upload raw GGUF `block_q8_0` rows, kept in 8 bits on the device.
+    pub fn place_rows_q8_0(
+        &self,
+        rows: &[u8],
+        in_features: usize,
+        out_features: usize,
+    ) -> Result<RowsWeight> {
+        let expected = (in_features / QK8_0)
+            .checked_mul(Q8_0_BLOCK_BYTES)
+            .and_then(|row| row.checked_mul(out_features));
+        if in_features == 0
+            || out_features == 0
+            || in_features % QK8_0 != 0
+            || expected != Some(rows.len())
+        {
+            return Err(cubecl_wgpu_err(format!(
+                "place_rows_q8_0: {} bytes are not {out_features}x{in_features}",
+                rows.len()
+            )));
+        }
+        let blocks = || rows.chunks_exact(Q8_0_BLOCK_BYTES);
+        let scales: Vec<f32> = blocks()
+            .map(|b| f16::from_le_bytes([b[0], b[1]]).to_f32())
+            .collect();
+        let values: Vec<u8> = blocks().flat_map(|b| &b[2..]).copied().collect();
+        let client = GpuRuntime::client(&GpuDevice::default());
+        Ok(RowsWeight {
+            handle: client.create_from_slice(&values),
+            scales: Some(client.create_from_slice(f32::as_bytes(&scales))),
+            in_features,
+            out_features,
+            precision: match has_f16(&client) {
+                true => Precision::F16,
+                false => Precision::F32,
+            },
         })
     }
 
@@ -301,6 +346,19 @@ impl CubeClKernelBackend {
                 .ok_or_else(|| cubecl_wgpu_err(format!("{OP}: {n} is too many for one dispatch")))
         };
         let (down, across) = (block.0 / tile.0, block.1 / tile.1);
+        let (values, blocks) = (
+            in_features * out_features,
+            in_features * out_features / QK8_0,
+        );
+        // The kernel is compiled to read either the first of these or the other
+        // two. What it does not read is bound to a buffer that is there.
+        let array = |handle: &cubecl::server::Handle, len: usize| {
+            // SAFETY: each length below is what that buffer holds, or fewer.
+            unsafe { ArrayArg::from_raw_parts(handle.clone(), len) }
+        };
+        let weights = || array(&weight.handle, values);
+        let words = || array(&weight.handle, values / LANES);
+        let scales = || array(weight.scales.as_ref().unwrap_or(&weight.handle), blocks);
         let output = x.client.empty(size_of::<f32>() * out.len_f32);
         // SAFETY: lengths were checked above, and the kernel bounds every row
         // and output it reads or writes.
@@ -312,10 +370,9 @@ impl CubeClKernelBackend {
                     CubeDim::new_2d(across as u32, down as u32),
                     LANES,
                     ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32),
-                    ArrayArg::from_raw_parts(
-                        weight.handle.clone(),
-                        in_features * out_features / LANES,
-                    ),
+                    weights(),
+                    words(),
+                    scales(),
                     ArrayArg::from_raw_parts(output.clone(), out.len_f32),
                     rows,
                     in_features / LANES,
@@ -326,6 +383,7 @@ impl CubeClKernelBackend {
                     tile.1,
                     down * across,
                     stage,
+                    weight.scales.is_some(),
                 ),
                 Precision::F16 => linear_rows_kernel::launch_unchecked::<f16, GpuRuntime>(
                     &x.client,
@@ -333,10 +391,9 @@ impl CubeClKernelBackend {
                     CubeDim::new_2d(across as u32, down as u32),
                     LANES,
                     ArrayArg::from_raw_parts(x.clone_handle(), x.len_f32),
-                    ArrayArg::from_raw_parts(
-                        weight.handle.clone(),
-                        in_features * out_features / LANES,
-                    ),
+                    weights(),
+                    words(),
+                    scales(),
                     ArrayArg::from_raw_parts(output.clone(), out.len_f32),
                     rows,
                     in_features / LANES,
@@ -347,6 +404,7 @@ impl CubeClKernelBackend {
                     tile.1,
                     down * across,
                     stage,
+                    weight.scales.is_some(),
                 ),
             }
         }
@@ -518,7 +576,7 @@ fn staged(k: usize, line: usize, #[comptime] block: usize, #[comptime] tile: usi
 /// that, held in registers. The inner dimension passes through shared memory
 /// `stage` vectors at a time.
 ///
-/// `W` is the type of the weights and of shared memory. Sums are f32 either
+/// `W` is the type of shared memory, and of the weights unless they are `q8`. Sums are f32 either
 /// way: with f16 the gain is in half the memory traffic, and AMD multiplies f16
 /// into an f32 sum in one instruction.
 #[cube(launch_unchecked)]
@@ -526,6 +584,8 @@ fn staged(k: usize, line: usize, #[comptime] block: usize, #[comptime] tile: usi
 fn linear_rows_kernel<W: Float, N: Size>(
     x: &Array<Vector<f32, N>>,
     weight: &Array<Vector<W, N>>,
+    words: &Array<u32>,
+    scales: &Array<f32>,
     output: &mut Array<f32>,
     rows: usize,
     #[comptime] in_vectors: usize,
@@ -536,6 +596,7 @@ fn linear_rows_kernel<W: Float, N: Size>(
     #[comptime] tile_cols: usize,
     #[comptime] threads: usize,
     #[comptime] stage: usize,
+    #[comptime] q8: bool,
 ) {
     let tid = UNIT_POS as usize;
     let row0 = CUBE_POS_Y as usize * block_rows;
@@ -567,7 +628,18 @@ fn linear_rows_kernel<W: Float, N: Size>(
             let (line, k) = (e / stage, step * stage + e % stage);
             let mut value = Vector::new(W::new(0.0));
             if k < in_vectors && col0 + line < out_features {
-                value = weight[(col0 + line) * in_vectors + k];
+                let at = (col0 + line) * in_vectors + k;
+                if q8 {
+                    let word = words[at];
+                    let scale = scales[at / (QK8_0 / LANES)];
+                    #[unroll]
+                    for lane in 0..LANES {
+                        let q = signed_byte((word >> (lane as u32 * 8)) & 0xff);
+                        value[lane] = W::cast_from(q * scale);
+                    }
+                } else {
+                    value = weight[at];
+                }
             }
             ws[staged(e % stage, line, block_cols, tile_cols)] = value;
         }

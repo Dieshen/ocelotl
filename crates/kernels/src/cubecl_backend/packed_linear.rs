@@ -116,7 +116,7 @@ fn byte_at(data: &Array<u32>, index: usize) -> u32 {
 
 /// Sign-extend the low 8 bits.
 #[cube]
-fn signed_byte(value: u32) -> f32 {
+pub(super) fn signed_byte(value: u32) -> f32 {
     f32::cast_from(value) - f32::cast_from((value >> 7) * 256)
 }
 

@@ -89,6 +89,55 @@ cache, and it chose a tile that made the real model slower at 128 tokens.
 The figures first published here labelled ocelotl's CPU rows "8 threads". They
 ran on 16: `RAYON_NUM_THREADS` does not reach the backend's own pool.
 
+## 8-bit weights
+
+Load a Q8_0 GGUF and its linears and word table stay in 8 bits. Make one from an F32
+file with `llama-quantize model-f32.gguf model-q8_0.gguf Q8_0`.
+
+CPU, milliseconds per text, 2026-12-23, programs taking turns, 8 threads each:
+
+| Model | Texts | F32 | Q8_0 | llama.cpp Q8_0 |
+|---|---|---:|---:|---:|
+| Harrier 270m | one, 16 tokens | 10.3 | 6.4 | 5.5 |
+| Harrier 270m | one, 128 | 39.8 | 25.8 | 34.1 |
+| Harrier 270m | one, 1024 | 401 | 288 | 364 |
+| Harrier 270m | 256 of 16 | 4.33 | 2.00 | 3.94 |
+| Harrier 270m | 64 of 128 | 35.8 | 17.5 | 33.6 |
+| Harrier 270m | 128 mixed | 31.9 | 15.4 | 26.2 |
+| Harrier 0.6b | one, 128 | 158 | 82 | 125 |
+| Harrier 0.6b | 128 of 16 | 17.3 | 7.7 | 14.5 |
+| Harrier 0.6b | 24 mixed | 113 | 53 | 81 |
+
+The process peaked at 304 MB with Harrier 270m, against 1,315 MB in F32.
+
+This needs VNNI: AVX-512 VNNI, tested here, or AVX-VNNI, **not yet tested**. Inputs are
+then rounded to 8 bits too, as llama.cpp does. Without VNNI the weights are widened to
+f32 as they are read, which saves the memory but should run at about the F32 speed.
+
+**On the GPU it saves memory and not time**: within 8% of F16 either way, except one
+128-token text on 0.6b, 45.6 ms against 58.0. llama.cpp's Q8_0 is 1.1 to 2.1 times faster
+than ours there. It multiplies bytes with an integer dot instruction. CubeCL 0.10
+returns that instruction's sum in 8 bits, where it overflows; 0.11.4 has `dp4a`, which
+does not.
+
+**Accuracy** on 400 real paragraphs, against ocelotl's F32 of the same model:
+
+| | Mean cosine | Same best match | Top-10 overlap |
+|---|---:|---:|---:|
+| 270m, ocelotl CPU | 0.99972 | 390 | 0.979 |
+| 270m, llama.cpp CPU | 0.99972 | 388 | 0.977 |
+| 0.6b, ocelotl CPU | 0.99980 | 387 | 0.977 |
+| 0.6b, llama.cpp CPU | 0.99980 | 389 | 0.972 |
+| pplx, ocelotl CPU | 0.99904 | 386 | 0.974 |
+| pplx, llama.cpp CPU | 0.99904 | 388 | 0.975 |
+| pplx, ocelotl GPU | 0.99927 | 391 | 0.983 |
+
+For Harrier the two programs agree with each other to a mean cosine of 0.9999. pplx is
+more sensitive to rounding its inputs: the two differ by up to 0.0022 on single texts, and
+neither is closer to F32. The GPU keeps inputs in floating point and is closer than both.
+EmbeddingGemma was only checked against llama.cpp, on 14 texts: 0.9997 at worst. Do not mix vectors from
+F32 and Q8_0 files in one index without testing it.
+
 ## 16-bit on the GPU
 
 `load_with_precision(path, Precision::F16)` stores the weights as f16. F32 is the

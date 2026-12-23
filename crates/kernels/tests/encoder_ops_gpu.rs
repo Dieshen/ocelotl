@@ -115,6 +115,36 @@ fn linear_rows_matches_the_cpu() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn q8_0_weights_match_their_f32_values() {
+    let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
+    // Rows on every tile, outputs and inputs off them.
+    for (rows, inp, out) in [(1, 32, 1), (17, 96, 33), (77, 640, 131), (300, 1024, 130)] {
+        // Every byte value, with scales of both signs' worth of exponents.
+        let raw: Vec<u8> = (0..out * inp / 32)
+            .flat_map(|b| {
+                let scale = half::f16::from_f32(0.001 * (1 + b % 97) as f32);
+                let q = (0..32).map(move |j| (b * 37 + j * 11) as u8);
+                scale.to_le_bytes().into_iter().chain(q)
+            })
+            .collect();
+        let wide = ocelotl_kernels::q8_0::dequantize_rows(&raw);
+        let x = data(rows * inp, 14);
+        let mut want = vec![0.0; rows * out];
+        cpu.linear_out_by_in(&x, rows, inp, &wide, out, None, &mut want)
+            .unwrap();
+        let w = gpu.place_rows_q8_0(&raw, inp, out).unwrap();
+        let x = gpu.upload(&x).unwrap();
+        soil(&gpu, rows * out);
+        let o = gpu.alloc(rows * out).unwrap();
+        gpu.linear_rows_d(&x, &w, &o).unwrap();
+        let what = format!("q8 {rows}x{inp}->{out}");
+        assert_within(1e-6, &what, &o.to_host_owned().unwrap(), &want);
+        assert!(gpu.place_rows_q8_0(&raw[1..], inp, out).is_err());
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn weights_f16_cannot_hold_stay_f32() {
     let gpu = CubeClKernelBackend::new_gpu(0);
     let place = |w: &[f32]| gpu.place_rows_weight(w, 4, 1, Precision::F16).unwrap();

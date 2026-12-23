@@ -16,6 +16,8 @@ versions may make breaking changes.
 - `tools/embedding-parity.py`: checks any of the four against `llama-embedding`.
 - `embed_batch` on all four embedder types, CPU and GPU: texts of any lengths,
   answered in the order given.
+- Q8_0 files for all four embedders. On a CPU with VNNI they run 1.4 to 2.2 times as
+  fast as F32, in about a quarter of the memory. See `docs/benchmarks/embeddings.md`.
 - `load_with_precision` on the GPU embedders: optional f16 weights, 7 to 20% faster.
 - `ocelotl_kernels::encoder`: whole-sequence CPU stages, with device counterparts
   `rmsnorm_rows_d`, `linear_rows_d` and `attention_full_d`.
