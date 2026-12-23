@@ -128,8 +128,14 @@ does not.
 | 270m, llama.cpp CPU | 0.99972 | 388 | 0.977 |
 | 0.6b, ocelotl CPU | 0.99980 | 387 | 0.977 |
 | 0.6b, llama.cpp CPU | 0.99980 | 389 | 0.972 |
+| pplx, ocelotl CPU | 0.99904 | 386 | 0.974 |
+| pplx, llama.cpp CPU | 0.99904 | 388 | 0.975 |
+| pplx, ocelotl GPU | 0.99927 | 391 | 0.983 |
 
-The two programs agree to a mean cosine of 0.9999 with each other. Do not mix vectors from
+For Harrier the two programs agree with each other to a mean cosine of 0.9999. pplx is
+more sensitive to rounding its inputs: the two differ by up to 0.0022 on single texts, and
+neither is closer to F32. The GPU keeps inputs in floating point and is closer than both.
+EmbeddingGemma was only checked against llama.cpp, on 14 texts: 0.9997 at worst. Do not mix vectors from
 F32 and Q8_0 files in one index without testing it.
 
 ## 16-bit on the GPU
