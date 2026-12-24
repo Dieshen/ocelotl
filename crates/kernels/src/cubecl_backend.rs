@@ -117,6 +117,18 @@ impl CubeClKernelBackend {
         client.memory_persistent_allocation((), |()| place())
     }
 
+    /// Pieces of device memory in use, CubeCL's own among them. For tests: a
+    /// decoder that adds some with every token gets slower with every token.
+    #[cfg(feature = "_gpu")]
+    #[doc(hidden)]
+    pub fn live_allocations(&self) -> u64 {
+        gpu_device()
+            .client()
+            .memory_report(cubecl::MemoryScope::CurrentStream)
+            .usage()
+            .number_allocs
+    }
+
     /// Give device memory that nothing uses back to the driver, such as that of
     /// a model that was dropped.
     #[cfg(feature = "_gpu")]

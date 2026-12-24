@@ -130,21 +130,29 @@ fn a_norm_with_what_follows_it_matches_the_cpu() {
         let (cos, sin) = (up(&cos), up(&sin));
         for (rope, want) in [(None, &normed), (Some((&cos, &sin, heads)), &turned)] {
             // Into the middle of a longer buffer, which keeps the rest.
-            let (from, spare) = (hidden, 2 * hidden);
+            let (from, spare) = (3 * heads * hidden, 2 * hidden);
             let to = from + want.len();
             let around = data(to + spare, 4);
             let out = up(&around);
-            gpu.rmsnorm_into_d(&x, hidden, &w, 1e-6, rope, &out, from)
+            let after = gpu.text_spans_after(positions, 3).unwrap();
+            gpu.rmsnorm_into_d(&x, hidden, &w, 1e-6, rope, &out, Some(&after))
                 .unwrap();
             let got = out.to_host_owned().unwrap();
             assert_close(&what, &got[from..to], want);
             assert!(got[..from] == around[..from], "{what}: wrote before");
             assert!(got[to..] == around[to..], "{what}: wrote after");
-            let result = gpu.rmsnorm_into_d(&x, hidden, &w, 1e-6, rope, &out, from + spare + 1);
+            let after = gpu.text_spans_after(positions, 6).unwrap();
+            let result = gpu.rmsnorm_into_d(&x, hidden, &w, 1e-6, rope, &out, Some(&after));
             assert!(result.is_err(), "{what}: past the end");
+            let out = up(&around);
+            gpu.rmsnorm_into_d(&x, hidden, &w, 1e-6, rope, &out, None)
+                .unwrap();
+            let got = out.to_host_owned().unwrap();
+            assert_close(&what, &got[..want.len()], want);
+            assert!(got[want.len()..] == around[want.len()..], "{what}: start");
         }
         let (rope, out) = (Some((&short, &sin, heads)), up(&normed));
-        let result = gpu.rmsnorm_into_d(&x, hidden, &w, 1e-6, rope, &out, 0);
+        let result = gpu.rmsnorm_into_d(&x, hidden, &w, 1e-6, rope, &out, None);
         assert!(result.is_err(), "{what}: a short table");
     }
 }
@@ -398,12 +406,18 @@ fn attention_after_a_past_matches_the_cpu() {
                 let room = vec![f32::NAN; spare * kd];
                 gpu.upload(&[x, &room].concat()).unwrap()
             };
-            let spans = gpu.text_spans(&[rows]).unwrap();
+            let spans = gpu.text_spans_after(rows, past).unwrap();
             let (q, k, v) = (gpu.upload(&q).unwrap(), cache(&k), cache(&v));
             gpu.attention_full_d(&q, &k, &v, &spans, shape, &out)
                 .unwrap();
             let what = format!("past {past} rows {rows} window {window:?}");
             assert_close(&what, &out.to_host_owned().unwrap(), &want);
+            let other = gpu.text_spans_after(rows, past + 1).unwrap();
+            assert!(
+                gpu.attention_full_d(&q, &k, &v, &other, shape, &out)
+                    .is_err(),
+                "{what}: spans of another past"
+            );
             let short = gpu.alloc((total - 1) * kd).unwrap();
             assert!(
                 gpu.attention_full_d(&q, &short, &v, &spans, shape, &out)

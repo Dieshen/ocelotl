@@ -78,13 +78,21 @@ fn cached_steps_give_the_logits_of_whole_passes() {
         "a prompt into an empty cache is not the pass without one"
     );
     let mut worst = 0.0_f64;
+    let (backend, mut settled) = (CubeClKernelBackend::new_gpu(0), 0);
     for i in 0..steps {
+        if i == 8 {
+            settled = backend.live_allocations();
+        }
         let logits = model
             .extend(&mut cache, &tokens[prompt + i..][..1])
             .unwrap();
         let want = &whole[(i + 1) * vocab..][..vocab];
         worst = worst.max(check(&format!("step {i}"), &logits, want));
     }
+    // Each token added eight or so before, and each one made the next slower.
+    let more = backend.live_allocations().saturating_sub(settled);
+    println!("{settled} allocations after 8 tokens, {more} more at the end");
+    assert!(more < 8, "writing {} tokens left {more} behind", steps - 8);
     assert_eq!(cache.len(), tokens.len());
     println!("{steps} single tokens after {prompt}: worst NMSE {worst:.2e}");
     let full = model.extend(&mut cache, &tokens[..1]);
