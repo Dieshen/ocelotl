@@ -27,7 +27,21 @@ to 4,096 tokens, against 2 to 7%. Before the cache every token was a whole pass 
   up to 8% slower. On Vulkan it slows prompts by about 12% and helps writing by 1 to 4%, so it is off there.
 - A product for one row needs a kernel made for few rows: an unpacked 2,560 by 256 one took 35 us on the
   kernel for prompts and 6 us on its own, on CUDA.
-- Not checked: ROCm.
+
+**On an AMD card** (RX 6600 8 GB, ROCm 7.2.4 and RADV, Linux, 1b7c096, Q4_K_M, one run of only 20 s for
+each number, llama.cpp not measured):
+
+| | after 128 | after 1,024 | after 4,096 |
+|---|---:|---:|---:|
+| ocelotl, Vulkan | 30.1 | 28.3 | 25.0 |
+| ocelotl, ROCm | 21.8 | 15.1 | 15.5 |
+
+- **ROCm slows down as the process runs**, whatever the context: a step goes from about 40 ms to 60 to 72.
+  Calling `release_unused_memory` before each new cache kept every step at 39.5 to 41.9 ms, so the cause is
+  the allocator's state. Which part of it is not known, nor whether one long text slows down by itself.
+- Prompts are slow: 4,096 tokens took 59.5 s on ROCm and 34.6 s on Vulkan, one pass each, which may include
+  compiling the kernels. This card has no tensor cores, so the products run in f32.
+- At most 5.26 GB of the card's memory was in use.
 
 ## Prompts
 

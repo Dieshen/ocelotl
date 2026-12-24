@@ -751,6 +751,13 @@ kernels compute it, so it has its own checks, run on Vulkan and CUDA:
 
 Neither side is better here: four prompts part for each, all at near ties.
 
+**On an AMD card** (2026-12-24, commit 1b7c096, RX 6600, ROCm 7.2.4 and Vulkan,
+Q4_K_M). The layer check and the cached steps pass on both. The worst cached step
+is 3.2e-10 on ROCm and 4.3e-10 on Vulkan. That is far below the 1.6e-5 above,
+most likely because this card has no tensor cores: whole passes and single rows both multiply
+in f32, where the RTX 4080 SUPER's whole passes use f16. The logit gate, the
+written text and Q8_0 were not run there.
+
 **Layer check.** The gate cannot see a 10% error in one layer, so
 `gemma4_device_layers.rs` compares each of the 42 GPU layers with the CPU's on
 the CPU layer's own inputs (576 tokens). The limit is a normalized mean squared

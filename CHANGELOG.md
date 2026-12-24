@@ -23,7 +23,8 @@ versions may make breaking changes.
   `rmsnorm_rows_d`, `linear_rows_d` and `attention_full_d`.
 - Gemma4 on the GPU keeps keys and values between tokens: `Gemma4DeviceModel::new_cache`
   and `extend`, `Gemma4DeviceCache::truncate`. On an RTX 4080 SUPER, Q4_K_M writes 93
-  tokens/s on CUDA and 76 on Vulkan, Q8_0 73 and 61. Not checked on ROCm.
+  tokens/s on CUDA and 76 on Vulkan, Q8_0 73 and 61. On an RX 6600, Q4_K_M writes 22 on
+  ROCm and 30 on Vulkan, and ROCm slows to about 15 as the process runs.
 - `cubecl-cuda` feature: the GPU kernels and the Gemma4 GPU model on CUDA. It
   needs the CUDA toolkit. Checked with Gemma4, Parakeet and the kernel tests; the
   embedders have not been checked on it.
