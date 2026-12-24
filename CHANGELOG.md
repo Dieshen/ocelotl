@@ -21,6 +21,9 @@ versions may make breaking changes.
 - `load_with_precision` on the GPU embedders: optional f16 weights, 7 to 20% faster.
 - `ocelotl_kernels::encoder`: whole-sequence CPU stages, with device counterparts
   `rmsnorm_rows_d`, `linear_rows_d` and `attention_full_d`.
+- Gemma4 on the GPU keeps keys and values between tokens: `Gemma4DeviceModel::new_cache`
+  and `extend`, `Gemma4DeviceCache::truncate`. On an RTX 4080 SUPER, Q4_K_M writes 93
+  tokens/s on CUDA and 76 on Vulkan, Q8_0 73 and 61. Not checked on ROCm.
 - `cubecl-cuda` feature: the GPU kernels and the Gemma4 GPU model on CUDA. It
   needs the CUDA toolkit. Checked with Gemma4, Parakeet and the kernel tests; the
   embedders have not been checked on it.
@@ -35,14 +38,15 @@ versions may make breaking changes.
 - Q8_0 embedders on the GPU multiply bytes: 1.5 to 2.0 times as fast on Vulkan, 1.1 to
   1.4 on ROCm, 1.3 to 1.7 on CUDA. Inputs are now rounded to 8 bits, as on the CPU, which costs about one
   top-10 match in a hundred.
-- Gemma4 E4B Q4_K_M, 1,024-token prompt on an RTX 4080 SUPER: 3,658 tokens/s on
-  CUDA and 1,832 on Vulkan. See `docs/benchmarks/gemma4-gpu.md`.
+- Gemma4 E4B Q4_K_M, 1,024-token prompt on an RTX 4080 SUPER: 4,730 tokens/s on
+  CUDA and 2,050 on Vulkan. See `docs/benchmarks/gemma4-gpu.md`.
 
 ### Changed
 
 - CubeCL 0.10 to 0.11.4. The `cubecl-hip` feature gives right results again on
   ROCm 7.2.4. The GPU features need Rust 1.87. CUDA and HIP builds unpack a
   prebuilt LLVM: run `ci/pin-llvm.ps1` first. See `docs/benchmarks/cubecl-0.11.md`.
+- `FullAttentionShape` gains `past`, for rows that follow earlier ones.
 - `FullAttentionShape` gains `window`, a sliding window for causal attention on
   the CPU and the GPU. Gemma4's GPU path uses it.
 - An embedding that is not finite is an error. It was returned before.

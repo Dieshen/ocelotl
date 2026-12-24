@@ -253,8 +253,9 @@ same corpus, chunks and 8,176 scored tokens:
 Greedy generation is not gated. `local_gemma4_q4_k_m_greedy_divergence_report`
 records where ocelotl's teacher-forced stream first leaves llama.cpp CPU's, and
 `local_gemma4_q4_k_m_greedy_smoke_answers_paris` checks free-running output
-reads sensibly (prompt 0 continues with " Paris."). A decode-mode check waits
-for Gemma4 KV-cache decode. Q8_0 has its own noise floor, measured the same
+reads sensibly (prompt 0 continues with " Paris."). On the GPU, which has a
+key/value cache, text is also written one token at a time and compared ("Text
+written through the cache" below). Q8_0 has its own noise floor, measured the same
 way (below).
 
 **Top-1 margin, added 2026-12-21 with the owner's approval, after a failure.**
@@ -677,7 +678,7 @@ is closer to the original than both llama.cpp Q8_0 runs on mean and top-1. On
 that evidence the project owner accepted Q8_0 on CUDA too, with both misses. No
 limit was changed.
 
-**The GPU path today** (2026-12-23, commit 9af42e9). Two changes moved the last
+**The GPU path at 9af42e9** (2026-12-23). Two changes moved the last
 bits since the tables above. RMS norm and attention use the embedders' kernels,
 which add in another order (22fcbc4). CubeCL 0.11.4 replaced 0.10 (9af42e9),
 which changed Vulkan only; CUDA is bit-identical to 22fcbc4.
@@ -701,8 +702,54 @@ mean and top-1. The project owner's rule for a small Q8_0 miss is that ocelotl
 must be as close to the original as llama.cpp is, or closer. The mean miss on
 Vulkan is new and was accepted under it. No limit was changed.
 
+**The GPU path today** (2026-12-23, commit 9966149). The key/value cache came
+with other kernels for the unpacked projections and with small operations fused,
+which moved the last bits again.
+
+| metric vs llama.cpp CPU | Q4_K_M Vulkan | Q4_K_M CUDA | limit | Q8_0 Vulkan | Q8_0 CUDA | limit |
+|---|---|---|---|---|---|---|
+| mean KL divergence | 0.011252 | 0.011253 | 0.021078 | **0.003609, fail** | **0.003596, fail** | 0.003583 |
+| p99 KL divergence | 0.112153 | 0.112543 | 0.199631 | **0.036398, fail** | **0.035908, fail** | 0.031942 |
+| max KL divergence | 1.805 | 1.815 | 4.097 | 1.629 | 1.653 | 2.087 |
+| top-1 disagreements | 372 | 370 | 564.6 | 196 | 194 | 229.4 |
+| confident, p50 / p90 / p99 | 128 / 20 / 5 | 128 / 21 / 5 | 290.1 / 66.4 / 10.9 | 107 / 22 / 2 | 106 / 23 / 2 | 120.0 / 28.9 / 4.8 |
+
+| Q8_0 against the original | mean KLD | p99 KLD | max KLD | top-1 disagreements |
+|---|---|---|---|---|
+| Vulkan | 0.002700 | 0.026460 | 0.906 | 188 |
+| CUDA | 0.002714 | 0.026685 | 0.897 | 189 |
+
+The paired intervals of the difference to 9af42e9 include zero on mean, p99 and
+top-1, and the Q8_0 misses are accepted under the same rule. No limit was
+changed.
+
 **The Q8_0 gate is expected to fail on mean and p99 on both runtimes, at these
 values.** Any other failure, or a different value, is a change to look into.
+
+**Text written through the cache** (2026-12-24, `gemma4_device_cache.rs`). The
+gate scores hundreds of rows at a time. A written token is one row, and other
+kernels compute it, so it has its own checks, run on Vulkan and CUDA:
+
+- *Cached steps against whole passes.* 256 single tokens after 1,024, and a
+  700-token text cut in four ways. Limit: a normalized mean squared error of
+  5e-4 on the logits, and the same top token unless the whole pass leads by less
+  than 0.01 nats (chosen). Worst: 1.6e-5 for Q4_K_M, 1.7e-5 for Q8_0.
+- *Written text against whole passes.* The eight greedy prompts, up to 128 tokens
+  each, Q4_K_M: every token is the one a whole pass over the same text picks.
+  Worst error 4.7e-6. With positions planted one too low it fails at the first
+  written token (9.0e-2).
+- *Written text against llama.cpp CPU's*, both written one token at a time.
+  Reported, not gated. Vulkan and CUDA leave it at the same tokens:
+
+| prompt | llama.cpp CUDA leaves at | ocelotl leaves at | llama.cpp's token is, for ocelotl |
+|---|---|---|---|
+| 0, 2, 6, 7 | never | never | |
+| 1 | 60 | 30 | 2nd, 0.014 nats behind |
+| 3 | 38 | 38 | 2nd, 0.138 nats behind |
+| 4 | 26 | 26 | 2nd, 0.055 nats behind |
+| 5 | 41 | 53 | 2nd, 0.011 nats behind |
+
+Neither side is better here: four prompts part for each, all at near ties.
 
 **Layer check.** The gate cannot see a 10% error in one layer, so
 `gemma4_device_layers.rs` compares each of the 42 GPU layers with the CPU's on
