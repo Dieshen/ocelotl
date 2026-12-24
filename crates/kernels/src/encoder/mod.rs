@@ -28,10 +28,12 @@ pub use packed::PackedLinear;
 const MIN_PARALLEL_VALUES: usize = 1 << 14;
 
 /// Shape of [`CpuKernelBackend::attention_full`]. `q` is `[rows][q_heads *
-/// head_dim]`; `k` and `v` are `[rows][kv_heads * head_dim]`.
+/// head_dim]`; `k` and `v` are `[past + rows][kv_heads * head_dim]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FullAttentionShape {
     pub rows: usize,
+    /// Rows of `k` and `v` from before the first row of `q`, as a cache holds.
+    pub past: usize,
     pub q_heads: usize,
     pub kv_heads: usize,
     pub head_dim: usize,
@@ -268,6 +270,7 @@ impl CpuKernelBackend {
     ) -> Result<()> {
         let FullAttentionShape {
             rows,
+            past,
             q_heads,
             kv_heads,
             head_dim: hd,
@@ -279,7 +282,8 @@ impl CpuKernelBackend {
             return Err(kernel_err(format!("attention_full: bad shape {shape:?}")));
         }
         let (q_dim, kv_dim) = (q_heads * hd, kv_heads * hd);
-        if [q.len(), out.len()] != [rows * q_dim; 2] || [k.len(), v.len()] != [rows * kv_dim; 2] {
+        let total = past + rows;
+        if [q.len(), out.len()] != [rows * q_dim; 2] || [k.len(), v.len()] != [total * kv_dim; 2] {
             return Err(kernel_err(format!(
                 "attention_full: q={}, k={}, v={}, out={} do not fit {shape:?}",
                 q.len(),
@@ -291,16 +295,16 @@ impl CpuKernelBackend {
         if rows == 0 {
             return Ok(());
         }
-        // Per head: k as [rows][hd], v transposed to [hd][rows].
+        // Per head: k as [total][hd], v transposed to [hd][total].
         let packed: Vec<(Vec<f32>, Vec<f32>)> = (0..kv_heads)
             .map(|h| {
-                let mut kp = Vec::with_capacity(rows * hd);
-                let mut vt = vec![0.0; hd * rows];
-                for row in 0..rows {
+                let mut kp = Vec::with_capacity(total * hd);
+                let mut vt = vec![0.0; hd * total];
+                for row in 0..total {
                     let at = row * kv_dim + h * hd;
                     kp.extend_from_slice(&k[at..at + hd]);
                     for (d, x) in v[at..at + hd].iter().enumerate() {
-                        vt[d * rows + row] = *x;
+                        vt[d * total + row] = *x;
                     }
                 }
                 (kp, vt)
@@ -310,7 +314,7 @@ impl CpuKernelBackend {
         let work = |first: usize, out: &mut [f32]| {
             let n = out.len() / q_dim;
             // A causal block never reads past its own last row.
-            let seen = if causal { first + n } else { rows };
+            let seen = if causal { past + first + n } else { total };
             let mut qp = vec![0.0; n * hd];
             let mut probs = vec![0.0; n * seen];
             let mut vp = Vec::with_capacity(hd * seen);
@@ -324,7 +328,7 @@ impl CpuKernelBackend {
                 let kp = &kp[..seen * hd];
                 linear_out_by_in_chunk(mode, &qp, n, hd, kp, seen, None, &mut probs);
                 for (i, p) in probs.chunks_exact_mut(seen).enumerate() {
-                    let end = if causal { first + i + 1 } else { seen };
+                    let end = if causal { past + first + i + 1 } else { seen };
                     let start = window.map_or(0, |w| end.saturating_sub(w));
                     let (p, later) = p.split_at_mut(end);
                     let (earlier, p) = p.split_at_mut(start);
@@ -333,7 +337,7 @@ impl CpuKernelBackend {
                     later.fill(0.0);
                 }
                 vp.clear();
-                vt.chunks_exact(rows)
+                vt.chunks_exact(total)
                     .for_each(|row| vp.extend_from_slice(&row[..seen]));
                 linear_out_by_in_chunk(mode, &probs, n, seen, &vp, hd, None, &mut o);
                 for (i, src) in o.chunks_exact(hd).enumerate() {
@@ -550,6 +554,7 @@ mod tests {
                 .unwrap();
                 let shape = FullAttentionShape {
                     rows,
+                    past: 0,
                     q_heads,
                     kv_heads,
                     head_dim,
@@ -567,6 +572,7 @@ mod tests {
                 .unwrap();
                 let shape = FullAttentionShape {
                     rows,
+                    past: 0,
                     q_heads,
                     kv_heads,
                     head_dim,
@@ -580,6 +586,41 @@ mod tests {
     }
 
     #[test]
+    fn rows_after_a_past_give_what_the_whole_text_gives() {
+        let (rows, q_heads, kv_heads, head_dim) = (75, 4, 2, 32);
+        let (qd, kd) = (q_heads * head_dim, kv_heads * head_dim);
+        let (q, k, v) = (
+            noise(rows * qd, 4.0),
+            noise(rows * kd, 4.0),
+            noise(rows * kd, 2.0),
+        );
+        for window in [None, Some(9)] {
+            let shape = |past| FullAttentionShape {
+                rows: rows - past,
+                past,
+                q_heads,
+                kv_heads,
+                head_dim,
+                causal: true,
+                window,
+                scale: 0.2,
+            };
+            for b in backends() {
+                let mut whole = vec![0.0; q.len()];
+                b.attention_full(&q, &k, &v, shape(0), &mut whole).unwrap();
+                for past in [1, 8, 40, 74] {
+                    let mut got = vec![f32::NAN; (rows - past) * qd];
+                    b.attention_full(&q[past * qd..], &k, &v, shape(past), &mut got)
+                        .unwrap();
+                    for (g, w) in got.iter().zip(&whole[past * qd..]) {
+                        assert!((g - w).abs() < 2e-5, "past {past} {window:?}: {g} vs {w}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn texts_laid_end_to_end_give_what_each_gives_alone() {
         let (q_heads, kv_heads, head_dim) = (4, 2, 32);
         let (qd, kd) = (q_heads * head_dim, kv_heads * head_dim);
@@ -587,6 +628,7 @@ mod tests {
         let rows: usize = lengths.iter().sum();
         let shape = |rows| FullAttentionShape {
             rows,
+            past: 0,
             q_heads,
             kv_heads,
             head_dim,
@@ -688,6 +730,7 @@ mod tests {
         let b = CpuKernelBackend::scalar();
         let shape = FullAttentionShape {
             rows: 2,
+            past: 0,
             q_heads: 2,
             kv_heads: 1,
             head_dim: 4,

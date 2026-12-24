@@ -39,6 +39,8 @@ mod decoder_ops;
 mod encoder_ops;
 #[cfg(feature = "_gpu")]
 mod packed_linear;
+#[cfg(feature = "_gpu")]
+mod packed_rows;
 #[cfg(feature = "cubecl-cuda")]
 mod staged_linear;
 #[cfg(feature = "cubecl-cuda")]
@@ -97,6 +99,32 @@ impl CubeClKernelBackend {
     pub fn without_cmma(mut self) -> Self {
         self.allow_cmma = false;
         self
+    }
+
+    /// Run `place` with the device memory it takes set aside for good, as a
+    /// model's weights want. Hundreds of small weights among the short-lived
+    /// buffers make every later allocation search past them: 10 us in place of
+    /// 0.6 with 500 of them, and a model step makes hundreds.
+    ///
+    /// Only on CUDA. On Vulkan it costs a Gemma4 prompt 12% of its speed and
+    /// gains 1 to 4% writing; ROCm has not been measured.
+    #[cfg(feature = "_gpu")]
+    pub fn place_for_good<T: Send>(&self, place: impl FnOnce() -> T + Send) -> T {
+        let client = gpu_device().client();
+        if client.name() != "cuda" {
+            return place();
+        }
+        client.memory_persistent_allocation((), |()| place())
+    }
+
+    /// Give device memory that nothing uses back to the driver, such as that of
+    /// a model that was dropped.
+    #[cfg(feature = "_gpu")]
+    pub fn release_unused_memory(&self) -> Result<()> {
+        gpu_device()
+            .client()
+            .memory_cleanup()
+            .map_err(|e| cubecl_wgpu_err(format!("memory cleanup failed: {e:?}")))
     }
 
     /// Device-resident batched NEOX RoPE over `x = [seq * n_heads, head_dim]`.
@@ -1530,10 +1558,7 @@ fn run_linear_d_wgpu(
 
     // Swap the freshly-written handle into `out_buf`. The previous handle
     // (which the kernel did not write to) is dropped, freeing storage.
-    *out_buf
-        .handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = output_handle;
+    out_buf.set_handle(output_handle);
     Ok(())
 }
 
@@ -1709,10 +1734,7 @@ fn run_linear_cmma_f16(
             has_bias,
         );
     }
-    *out_buf
-        .handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    out_buf.set_handle(output);
     Ok(())
 }
 
@@ -1930,9 +1952,7 @@ fn run_conv2d_single_channel_cl_d(
             relu,
         );
     }
-    *out.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    out.set_handle(output);
     Ok(())
 }
 
@@ -1966,9 +1986,7 @@ fn run_depthwise_conv2d_cl_d(
             geom.pad,
         );
     }
-    *out.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    out.set_handle(output);
     Ok(())
 }
 
@@ -1986,9 +2004,7 @@ fn run_relu_d(x: &WgpuDeviceBuffer) -> Result<()> {
             BufferArg::from_raw_parts(output.clone(), n),
         );
     }
-    *x.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    x.set_handle(output);
     Ok(())
 }
 
@@ -2205,9 +2221,7 @@ fn run_add_scaled_d(x: &WgpuDeviceBuffer, y: &WgpuDeviceBuffer, alpha: f32) -> R
             alpha,
         );
     }
-    *x.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    x.set_handle(output);
     Ok(())
 }
 
@@ -2226,9 +2240,7 @@ fn run_glu_d(x: &WgpuDeviceBuffer, rows: usize, half: usize, out: &WgpuDeviceBuf
             half,
         );
     }
-    *out.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    out.set_handle(output);
     Ok(())
 }
 
@@ -2262,9 +2274,7 @@ fn run_depthwise_affine_silu_d(
             kernel,
         );
     }
-    *out.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    out.set_handle(output);
     Ok(())
 }
 
@@ -2314,9 +2324,7 @@ fn run_relpos_attention_d(
             shape.d_model(),
         );
     }
-    *out.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    out.set_handle(output);
     Ok(())
 }
 
@@ -2485,9 +2493,7 @@ fn run_add_inplace_d_wgpu(lhs: &WgpuDeviceBuffer, rhs: &WgpuDeviceBuffer) -> Res
         );
     }
 
-    *lhs.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    lhs.set_handle(out_handle);
     Ok(())
 }
 
@@ -2598,9 +2604,7 @@ fn run_gelu_inplace_d_wgpu(x: &WgpuDeviceBuffer) -> Result<()> {
         );
     }
 
-    *x.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    x.set_handle(out_handle);
     Ok(())
 }
 
@@ -2631,9 +2635,7 @@ fn run_mul_inplace_d_wgpu(lhs: &WgpuDeviceBuffer, rhs: &WgpuDeviceBuffer) -> Res
         );
     }
 
-    *lhs.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    lhs.set_handle(out_handle);
     Ok(())
 }
 
@@ -2655,9 +2657,7 @@ fn run_silu_inplace_d_wgpu(x: &WgpuDeviceBuffer) -> Result<()> {
         );
     }
 
-    *x.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    x.set_handle(out_handle);
     Ok(())
 }
 
@@ -2704,9 +2704,7 @@ fn run_layer_norm_d_wgpu(
         );
     }
 
-    *out.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    out.set_handle(out_handle);
     Ok(())
 }
 
@@ -2736,9 +2734,7 @@ fn run_rmsnorm_d_wgpu(
         );
     }
 
-    *out.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    out.set_handle(out_handle);
     Ok(())
 }
 
@@ -2772,9 +2768,7 @@ fn run_rope_tables_d_wgpu(
         );
     }
 
-    *x.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    x.set_handle(out_handle);
     Ok(())
 }
 
@@ -2804,9 +2798,7 @@ fn run_expand_kv_heads_d_wgpu(
         );
     }
 
-    *dst.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    dst.set_handle(out_handle);
     Ok(())
 }
 
@@ -2855,9 +2847,7 @@ fn run_add_positional_embedding_d_wgpu(
         );
     }
 
-    *x.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    x.set_handle(out_handle);
     Ok(())
 }
 
@@ -3169,9 +3159,7 @@ fn run_attention_encoder_d_wgpu(
         );
     }
 
-    *out.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    out.set_handle(out_handle);
     Ok(())
 }
 
@@ -3236,9 +3224,7 @@ fn run_attention_encoder_batched_d_wgpu(
         );
     }
 
-    *out.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    out.set_handle(out_handle);
     Ok(())
 }
 
@@ -3406,9 +3392,7 @@ fn run_attention_decoder_causal_d_wgpu(
         );
     }
 
-    *out.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    out.set_handle(out_handle);
     Ok(())
 }
 
@@ -3570,9 +3554,7 @@ fn run_attention_decoder_incremental_d_wgpu(
         );
     }
 
-    *out.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    out.set_handle(out_handle);
     Ok(())
 }
 
@@ -3718,9 +3700,7 @@ fn run_attention_decoder_incremental_cache_d_wgpu(
         );
     }
 
-    *out.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    out.set_handle(out_handle);
     Ok(())
 }
 
@@ -3887,9 +3867,7 @@ fn run_attention_decoder_incremental_cache_append_d_wgpu(
         );
     }
 
-    *out.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    out.set_handle(out_handle);
     Ok(())
 }
 
@@ -4064,9 +4042,7 @@ fn run_attention_decoder_cross_d_wgpu(
         );
     }
 
-    *out.handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = out_handle;
+    out.set_handle(out_handle);
     Ok(())
 }
 
@@ -4792,7 +4768,9 @@ pub const CUBECL_WGPU_BACKEND: &str = "cubecl-wgpu";
 #[cfg(feature = "_gpu")]
 pub struct WgpuDeviceBuffer {
     client: Client,
-    handle: Mutex<cubecl::server::Handle>,
+    /// `None` until something reads or fills it. Most kernels write a fresh
+    /// buffer and swap it in, so memory taken at `alloc` would go unused.
+    handle: Mutex<Option<cubecl::server::Handle>>,
     len_f32: usize,
 }
 
@@ -4817,32 +4795,37 @@ impl WgpuDeviceBuffer {
         let handle = client.create_from_slice(f32::as_bytes(host));
         Self {
             client,
-            handle: Mutex::new(handle),
+            handle: Mutex::new(Some(handle)),
             len_f32: host.len(),
         }
     }
 
-    /// Allocate a new zero-initialised buffer of `len` `f32` elements on
-    /// the default WGPU device. The contents are whatever the runtime
-    /// initialises freshly-issued memory to (in practice zero for the
-    /// wgpu backend, but callers shouldn't rely on a specific bit pattern
-    /// until the kernel writes into it).
+    /// A buffer of `len` `f32` elements on the default device. It takes memory
+    /// when it is first used, and holds anything until a kernel writes it.
     pub fn alloc_default(len: usize) -> Self {
-        let client = gpu_device().client();
-        let handle = client.empty(len * std::mem::size_of::<f32>());
         Self {
-            client,
-            handle: Mutex::new(handle),
+            client: gpu_device().client(),
+            handle: Mutex::new(None),
             len_f32: len,
         }
     }
 
     /// Borrow a clone of the underlying cubecl handle. Cheap (Arc bump).
     fn clone_handle(&self) -> cubecl::server::Handle {
+        self.lock()
+            .get_or_insert_with(|| self.client.empty(self.len_f32 * size_of::<f32>()))
+            .clone()
+    }
+
+    /// Hold `handle` from now on. The memory held before is let go.
+    fn set_handle(&self, handle: cubecl::server::Handle) {
+        *self.lock() = Some(handle);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<cubecl::server::Handle>> {
         self.handle
             .lock()
             .expect("WgpuDeviceBuffer handle mutex poisoned")
-            .clone()
     }
 
     fn client(&self) -> &Client {
@@ -4888,10 +4871,7 @@ impl DeviceBuffer for WgpuDeviceBuffer {
         // `ComputeClient`. Swap the handle for a fresh `create_from_slice`
         // upload; the old handle is dropped, freeing the storage.
         let new_handle = self.client.create_from_slice(f32::as_bytes(src));
-        *self
-            .handle
-            .lock()
-            .expect("WgpuDeviceBuffer handle mutex poisoned") = new_handle;
+        self.set_handle(new_handle);
         Ok(())
     }
 

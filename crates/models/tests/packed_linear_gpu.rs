@@ -7,7 +7,7 @@
 #![cfg(feature = "_gpu")]
 
 use ocelotl_kernels::cubecl_backend::PackedFormat;
-use ocelotl_kernels::{CubeClKernelBackend, KernelBackend};
+use ocelotl_kernels::{CubeClKernelBackend, DeviceLinear, KernelBackend};
 use ocelotl_loader::{GgmlTensorType, GgufQuantizedRows, LoadedGgufKQuantTensorBytes};
 
 fn xorshift(seed: u32) -> impl FnMut() -> u32 {
@@ -95,8 +95,43 @@ fn run(
             worst = worst.max((got[col * n + row] - want[row * k + col]).abs());
         }
     }
+    let few = in_pieces(gpu, &placed, &identity, k, n);
+    for (col, few) in few.chunks_exact(n).enumerate() {
+        for (row, few) in few.iter().enumerate() {
+            let error = (few - want[row * k + col]).abs();
+            assert!(
+                error <= limit * peak,
+                "{format:?} few rows: {error} of {peak}"
+            );
+        }
+    }
     println!("{format:?} {n}x{k}: worst error {worst:e}, largest weight {peak:e}");
     assert!(worst <= limit * peak, "{format:?}: {worst} of {peak}");
+}
+
+/// The same product, 1, 2, 3 and 4 rows at a time.
+fn in_pieces(
+    gpu: &CubeClKernelBackend,
+    placed: &DeviceLinear,
+    x: &[f32],
+    k: usize,
+    n: usize,
+) -> Vec<f32> {
+    let mut got = Vec::new();
+    let mut left = x;
+    for rows in (1..=4).cycle() {
+        let rows = rows.min(left.len() / k);
+        if rows == 0 {
+            break;
+        }
+        let (part, rest) = left.split_at(rows * k);
+        left = rest;
+        let out = gpu.alloc(rows * n).unwrap();
+        gpu.linear_placed_d(&gpu.upload(part).unwrap(), rows, placed, None, &out)
+            .unwrap();
+        got.extend(out.to_host_owned().unwrap());
+    }
+    got
 }
 
 #[test]

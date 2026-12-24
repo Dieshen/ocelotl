@@ -163,6 +163,10 @@ impl RowsWeight {
     pub fn precision(&self) -> Precision {
         self.precision
     }
+
+    pub fn out_features(&self) -> usize {
+        self.out_features
+    }
 }
 
 /// Where each text of a batch sits when their rows are laid end to end, on the
@@ -212,15 +216,9 @@ impl CubeClKernelBackend {
         const OP: &str = "rmsnorm_rows_d";
         let (x, out) = (resident(OP, "x", x)?, resident(OP, "out", out)?);
         let weight = resident(OP, "weight", weight)?;
-        if hidden == 0 || x.len_f32 == 0 || x.len_f32 % hidden != 0 {
-            return Err(cubecl_wgpu_err(format!(
-                "{OP}: {} values are not rows of {hidden}",
-                x.len_f32
-            )));
-        }
+        let rows = whole_rows(OP, x, hidden)?;
         check_len(OP, "weight", weight, Some(hidden))?;
         check_len(OP, "out", out, Some(x.len_f32))?;
-        let rows = x.len_f32 / hidden;
         let output = x.client.empty(size_of::<f32>() * out.len_f32);
         // SAFETY: lengths were checked above and the kernel stops past `rows`.
         unsafe {
@@ -237,6 +235,152 @@ impl CubeClKernelBackend {
             );
         }
         swap(out, output);
+        Ok(())
+    }
+
+    /// `rmsnorm_rows_d`, with the normalized rows added to `residual`.
+    pub fn rmsnorm_add_d(
+        &self,
+        x: &DeviceTensor,
+        hidden: usize,
+        weight: &DeviceTensor,
+        eps: f32,
+        residual: &DeviceTensor,
+    ) -> Result<()> {
+        const OP: &str = "rmsnorm_add_d";
+        let (x, residual) = (resident(OP, "x", x)?, resident(OP, "residual", residual)?);
+        let weight = resident(OP, "weight", weight)?;
+        let rows = whole_rows(OP, x, hidden)?;
+        check_len(OP, "weight", weight, Some(hidden))?;
+        check_len(OP, "residual", residual, Some(x.len_f32))?;
+        let output = x.client.empty(size_of::<f32>() * x.len_f32);
+        // SAFETY: lengths were checked above and the kernel stops past `rows`.
+        unsafe {
+            rmsnorm_add_kernel::launch_unchecked(
+                &x.client,
+                group_count(OP, rows)?,
+                CubeDim::new_1d(NORM_THREADS),
+                BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(weight.clone_handle(), hidden),
+                BufferArg::from_raw_parts(residual.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(output.clone(), x.len_f32),
+                rows,
+                hidden,
+                eps,
+            );
+        }
+        swap(residual, output);
+        Ok(())
+    }
+
+    /// `rmsnorm_rows_d` written into `out` from value `offset` on, leaving the
+    /// rest of it, as a cache wants. With `rope`, the tables of
+    /// `rope_tables_d` and the heads of a position, the rows are rotated too.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_into_d(
+        &self,
+        x: &DeviceTensor,
+        hidden: usize,
+        weight: &DeviceTensor,
+        eps: f32,
+        rope: Option<(&DeviceTensor, &DeviceTensor, usize)>,
+        out: &DeviceTensor,
+        offset: usize,
+    ) -> Result<()> {
+        const OP: &str = "rmsnorm_into_d";
+        let (x, out) = (resident(OP, "x", x)?, resident(OP, "out", out)?);
+        let weight = resident(OP, "weight", weight)?;
+        let rows = whole_rows(OP, x, hidden)?;
+        check_len(OP, "weight", weight, Some(hidden))?;
+        if offset
+            .checked_add(x.len_f32)
+            .is_none_or(|n| n > out.len_f32)
+        {
+            return Err(cubecl_wgpu_err(format!(
+                "{OP}: {} values at {offset} of {}",
+                x.len_f32, out.len_f32
+            )));
+        }
+        let (cos, sin, heads) = match rope {
+            Some((cos, sin, heads)) => {
+                let (cos, sin) = (resident(OP, "cos", cos)?, resident(OP, "sin", sin)?);
+                if heads == 0 || hidden % 2 != 0 {
+                    return Err(cubecl_wgpu_err(format!("{OP}: {heads} heads of {hidden}")));
+                }
+                let needed = rows.div_ceil(heads) * hidden / 2;
+                for (name, table) in [("cos", cos), ("sin", sin)] {
+                    if table.len_f32 < needed {
+                        check_len(OP, name, table, Some(needed))?;
+                    }
+                }
+                (cos, sin, heads)
+            }
+            // Not read, but every binding needs a buffer.
+            None => (weight, weight, 1),
+        };
+        // SAFETY: lengths were checked above and the kernel stops past `rows`.
+        unsafe {
+            rmsnorm_into_kernel::launch_unchecked(
+                &x.client,
+                group_count(OP, rows)?,
+                CubeDim::new_1d(NORM_THREADS),
+                BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(weight.clone_handle(), hidden),
+                BufferArg::from_raw_parts(cos.clone_handle(), cos.len_f32),
+                BufferArg::from_raw_parts(sin.clone_handle(), sin.len_f32),
+                BufferArg::from_raw_parts(out.clone_handle(), out.len_f32),
+                rows,
+                offset,
+                hidden,
+                heads,
+                rope.is_some(),
+                eps,
+            );
+        }
+        Ok(())
+    }
+
+    /// `gate[r][c] = gelu(gate[r][c]) * table[r][offset + c]`, for a table of
+    /// `stride` columns. Widths and `offset` are multiples of four.
+    pub fn gelu_gate_columns_d(
+        &self,
+        gate: &DeviceTensor,
+        rows: usize,
+        table: &DeviceTensor,
+        stride: usize,
+        offset: usize,
+    ) -> Result<()> {
+        const OP: &str = "gelu_gate_columns_d";
+        let (gate, table) = (resident(OP, "gate", gate)?, resident(OP, "table", table)?);
+        let width = gate.len_f32.checked_div(rows).unwrap_or(0);
+        if width == 0
+            || gate.len_f32 != rows * width
+            || offset + width > stride
+            || [width, stride, offset].iter().any(|n| n % LANES != 0)
+        {
+            return Err(cubecl_wgpu_err(format!(
+                "{OP}: {rows} rows of {} values at column {offset} of {stride}",
+                gate.len_f32
+            )));
+        }
+        check_len(OP, "table", table, rows.checked_mul(stride))?;
+        let output = gate.client.empty(size_of::<f32>() * gate.len_f32);
+        // SAFETY: the column window was checked to lie inside each table row.
+        unsafe {
+            gelu_gate_columns_kernel::launch_unchecked(
+                &gate.client,
+                cell_count(gate.len_f32 / LANES)?,
+                cell_dim(),
+                LANES,
+                BufferArg::from_raw_parts(gate.clone_handle(), gate.len_f32),
+                BufferArg::from_raw_parts(table.clone_handle(), table.len_f32),
+                BufferArg::from_raw_parts(output.clone(), gate.len_f32),
+                width / LANES,
+                stride / LANES,
+                offset / LANES,
+            );
+        }
+        swap(gate, output);
         Ok(())
     }
 
@@ -385,6 +529,10 @@ impl CubeClKernelBackend {
         if let Some(scales) = weight.scales.as_ref().filter(|_| has_byte_dot(&x.client)) {
             return linear_rows_dot(x, weight, scales, rows, out);
         }
+        if rows == 1 && weight.scales.is_none() && out_features <= 65_535 {
+            linear_one_row(x, weight, out);
+            return Ok(());
+        }
         let (down, across) = (block.0 / tile.0, block.1 / tile.1);
         let (values, blocks) = (
             in_features * out_features,
@@ -457,6 +605,9 @@ impl CubeClKernelBackend {
     /// `spans` attends only to itself; `shape.rows` is the rows of all of them.
     /// `head_dim` must be a multiple of four.
     ///
+    /// With `shape.past`, `spans` holds one text, the new rows. `k` and `v` may
+    /// be longer than `past + rows`: a cache with room left.
+    ///
     /// Scores take `texts * q_heads * longest^2` values, so batch texts of
     /// similar length together.
     pub fn attention_full_d(
@@ -473,6 +624,7 @@ impl CubeClKernelBackend {
         let (v, out) = (resident(OP, "v", v)?, resident(OP, "out", out)?);
         let FullAttentionShape {
             rows,
+            past,
             q_heads,
             kv_heads,
             head_dim,
@@ -480,23 +632,34 @@ impl CubeClKernelBackend {
             window,
             scale,
         } = shape;
-        if rows != spans.rows || !shape.is_valid() || head_dim % LANES != 0 {
+        if rows != spans.rows
+            || !shape.is_valid()
+            || head_dim % LANES != 0
+            || (past != 0 && spans.texts != 1)
+        {
             return Err(cubecl_wgpu_err(format!("{OP}: invalid shape {shape:?}")));
         }
         let q_len = rows.checked_mul(q_heads * head_dim);
-        let kv_len = rows.checked_mul(kv_heads * head_dim);
+        let kv_len = past
+            .checked_add(rows)
+            .and_then(|n| n.checked_mul(kv_heads * head_dim));
         check_len(OP, "q", q, q_len)?;
-        check_len(OP, "k", k, kv_len)?;
-        check_len(OP, "v", v, kv_len)?;
+        for (name, buf) in [("k", k), ("v", v)] {
+            if kv_len.is_none_or(|n| buf.len_f32 < n) {
+                check_len(OP, name, buf, kv_len)?;
+            }
+        }
         check_len(OP, "out", out, q_len)?;
         let (longest, grids) = (spans.longest, spans.texts * q_heads);
+        // Columns of the scores: every key of the longest text.
+        let columns = past + longest;
         // No window is one that holds every row.
-        let window = window.unwrap_or(longest).min(longest);
+        let window = window.unwrap_or(columns).min(columns);
         let cells = longest
-            .checked_mul(longest)
+            .checked_mul(columns)
             .and_then(|n| n.checked_mul(grids))
             .filter(|n| u32::try_from(*n).is_ok())
-            .filter(|_| longest <= 65_535 && grids <= 65_535)
+            .filter(|_| columns <= 65_535 && grids <= 65_535)
             .ok_or_else(|| {
                 cubecl_wgpu_err(format!(
                     "{OP}: {} texts of up to {longest} rows is too many",
@@ -504,11 +667,15 @@ impl CubeClKernelBackend {
                 ))
             })?;
 
+        if causal && spans.texts == 1 && rows <= FEW_ROWS {
+            return few_rows_attention(q, k, v, shape, out);
+        }
         let client = &q.client;
         let scores = client.empty(cells * size_of::<f32>());
         let probs = client.empty(cells * size_of::<f32>());
         let output = client.empty(out.len_f32 * size_of::<f32>());
         let (blocks, grids) = (longest.div_ceil(BLOCK) as u32, grids as u32);
+        let across = columns.div_ceil(BLOCK) as u32;
         // SAFETY: `text_spans` wrote exactly two values per text.
         let spans_arg =
             || unsafe { BufferArg::from_raw_parts(spans.handle.clone(), spans.texts * 2) };
@@ -519,14 +686,15 @@ impl CubeClKernelBackend {
         unsafe {
             attention_scores_kernel::launch_unchecked(
                 client,
-                CubeCount::Static(blocks, blocks, grids),
+                CubeCount::Static(across, blocks, grids),
                 CubeDim::new_2d(side, side),
                 LANES,
                 BufferArg::from_raw_parts(q.clone_handle(), q.len_f32),
                 BufferArg::from_raw_parts(k.clone_handle(), k.len_f32),
                 BufferArg::from_raw_parts(scores.clone(), cells),
                 spans_arg(),
-                longest,
+                columns,
+                past,
                 window,
                 vectors,
                 q_heads,
@@ -541,7 +709,8 @@ impl CubeClKernelBackend {
                 BufferArg::from_raw_parts(scores, cells),
                 BufferArg::from_raw_parts(probs.clone(), cells),
                 spans_arg(),
-                longest,
+                columns,
+                past,
                 window,
                 q_heads,
                 causal,
@@ -555,7 +724,8 @@ impl CubeClKernelBackend {
                 BufferArg::from_raw_parts(v.clone_handle(), v.len_f32),
                 BufferArg::from_raw_parts(output.clone(), out.len_f32),
                 spans_arg(),
-                longest,
+                columns,
+                past,
                 window,
                 vectors,
                 q_heads,
@@ -565,6 +735,65 @@ impl CubeClKernelBackend {
         }
         swap(out, output);
         Ok(())
+    }
+}
+
+/// [`CubeClKernelBackend::linear_rows_d`] for one row. Its smallest block is 16
+/// rows and costs the same for one. Lengths were checked there, and there are
+/// at most 65,535 outputs. Two rows would read the weights twice, which loses
+/// on a matrix too big for the cache.
+fn linear_one_row(x: &WgpuDeviceBuffer, weight: &RowsWeight, out: &WgpuDeviceBuffer) {
+    let (in_features, out_features) = (weight.in_features, weight.out_features);
+    let client = &x.client;
+    let output = client.empty(size_of::<f32>() * out.len_f32);
+    let count = CubeCount::Static(out_features as u32, 1, 1);
+    let dim = CubeDim::new_1d(NORM_THREADS);
+    // SAFETY: each length is what its buffer holds; a cube reads one row of
+    // weights and writes the one output that is its own.
+    unsafe {
+        let x = BufferArg::from_raw_parts(x.clone_handle(), x.len_f32);
+        let w = BufferArg::from_raw_parts(weight.handle.clone(), in_features * out_features);
+        let o = BufferArg::from_raw_parts(output.clone(), out.len_f32);
+        let vectors = in_features / LANES;
+        match weight.precision {
+            Precision::F32 => linear_one_row_kernel::launch_unchecked::<f32>(
+                client, count, dim, LANES, x, w, o, vectors,
+            ),
+            Precision::F16 => linear_one_row_kernel::launch_unchecked::<f16>(
+                client, count, dim, LANES, x, w, o, vectors,
+            ),
+        }
+    }
+    swap(out, output);
+}
+
+/// One cube per output; its threads share out the inner dimension.
+#[cube(launch_unchecked)]
+fn linear_one_row_kernel<W: Float, N: Size>(
+    x: &[Vector<f32, N>],
+    weight: &[Vector<W, N>],
+    output: &mut [f32],
+    vectors: usize,
+) {
+    let column = CUBE_POS_X as usize;
+    let tid = UNIT_POS as usize;
+    let threads = CUBE_DIM as usize;
+    let mut acc = Vector::<f32, N>::new(0.0);
+    for k in range_stepped(tid, vectors, threads) {
+        let w = Vector::<f32, N>::cast_from(weight[column * vectors + k]);
+        acc = fma(x[k], w, acc);
+    }
+    let mut sum = f32::new(0.0);
+    #[unroll]
+    for l in 0..N::value() {
+        sum += acc.extract(l);
+    }
+    let mut sums = Shared::<[f32]>::new_slice(64usize);
+    sums[tid] = sum;
+    sync_cube();
+    tree_sum_shared(&mut sums, tid, threads);
+    if tid == 0 {
+        output[column] = sums[0];
     }
 }
 
@@ -628,22 +857,212 @@ fn linear_rows_dot(
     Ok(())
 }
 
-/// One workgroup per row. Each thread sums the squares of a strided slice and
-/// the partials are summed by halving, as in `layer_norm_row_f32`.
-#[cube(launch_unchecked)]
-fn rmsnorm_rows_kernel(
-    x: &[f32],
-    weight: &[f32],
-    output: &mut [f32],
-    rows: usize,
-    #[comptime] hidden: usize,
-    eps: f32,
-) {
-    let row = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
-    if row >= rows {
-        terminate!();
+/// Up to this many rows a causal text is attended by [`few_rows_attention`].
+const FEW_ROWS: usize = 4;
+/// Threads of [`few_rows_probs_kernel`], each with its own keys.
+const KEY_THREADS: usize = 256;
+/// Threads of [`few_rows_values_kernel`]: vectors of the output by shares of
+/// the keys.
+const OUT_THREADS: usize = 16;
+const SHARES: usize = 16;
+
+/// [`CubeClKernelBackend::attention_full_d`] for a few new rows, as a decoder
+/// with a cache makes. The blocked kernels compute 64 rows whatever they are
+/// given; these split one row's keys over a cube. Shapes were checked there.
+fn few_rows_attention(
+    q: &WgpuDeviceBuffer,
+    k: &WgpuDeviceBuffer,
+    v: &WgpuDeviceBuffer,
+    shape: FullAttentionShape,
+    out: &WgpuDeviceBuffer,
+) -> Result<()> {
+    let FullAttentionShape {
+        rows,
+        past,
+        q_heads,
+        kv_heads,
+        head_dim,
+        window,
+        scale,
+        ..
+    } = shape;
+    let client = &q.client;
+    let columns = past + rows;
+    let window = window.unwrap_or(columns).min(columns);
+    let probs_len = rows * q_heads * columns;
+    let probs = client.empty(probs_len * size_of::<f32>());
+    let output = client.empty(out.len_f32 * size_of::<f32>());
+    let vectors = head_dim / LANES;
+    // SAFETY: the caller checked every length against the shape, and the
+    // kernels bound keys by `columns` and vectors by `vectors`.
+    unsafe {
+        few_rows_probs_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(q_heads as u32, rows as u32, 1),
+            CubeDim::new_1d(KEY_THREADS as u32),
+            LANES,
+            BufferArg::from_raw_parts(q.clone_handle(), q.len_f32),
+            BufferArg::from_raw_parts(k.clone_handle(), k.len_f32),
+            BufferArg::from_raw_parts(probs.clone(), probs_len),
+            columns,
+            past,
+            window,
+            vectors,
+            q_heads,
+            kv_heads,
+            scale,
+        );
+        few_rows_values_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(
+                vectors.div_ceil(OUT_THREADS) as u32,
+                q_heads as u32,
+                rows as u32,
+            ),
+            CubeDim::new_1d((OUT_THREADS * SHARES) as u32),
+            LANES,
+            BufferArg::from_raw_parts(probs, probs_len),
+            BufferArg::from_raw_parts(v.clone_handle(), v.len_f32),
+            BufferArg::from_raw_parts(output.clone(), out.len_f32),
+            columns,
+            past,
+            window,
+            vectors,
+            q_heads,
+            kv_heads,
+        );
     }
-    let start = row * hidden;
+    swap(out, output);
+    Ok(())
+}
+
+/// Softmax of `q . k * scale` over the keys a row sees, one cube per head and
+/// row. A thread reads back only the scores it wrote.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn few_rows_probs_kernel<N: Size>(
+    q: &[Vector<f32, N>],
+    k: &[Vector<f32, N>],
+    probs: &mut [f32],
+    columns: usize,
+    past: usize,
+    window: usize,
+    #[comptime] vectors: usize,
+    #[comptime] q_heads: usize,
+    #[comptime] kv_heads: usize,
+    scale: f32,
+) {
+    let h = CUBE_POS_X as usize;
+    let row = CUBE_POS_Y as usize;
+    let kh = h / (q_heads / kv_heads);
+    let tid = UNIT_POS as usize;
+    let threads = CUBE_DIM as usize;
+    let seen = past + row + 1;
+    let start = first_seen(past + row, window, true);
+    let base = (row * q_heads + h) * columns;
+    let from = (row * q_heads + h) * vectors;
+    let mut red = Shared::<[f32]>::new_slice(KEY_THREADS);
+    let mut max = f32::new(-3.0e38);
+    for j in range_stepped(start + tid, seen, threads) {
+        let key = (j * kv_heads + kh) * vectors;
+        let mut acc = Vector::<f32, N>::new(0.0);
+        for c in 0..vectors {
+            acc = fma(q[from + c], k[key + c], acc);
+        }
+        let mut score = f32::new(0.0);
+        #[unroll]
+        for l in 0..N::value() {
+            score += acc.extract(l);
+        }
+        score *= scale;
+        probs[base + j] = score;
+        max = f32::max(max, score);
+    }
+    red[tid] = max;
+    sync_cube();
+    tree_max_shared(&mut red, tid, threads);
+    let max = red[0];
+    sync_cube();
+    let mut sum = f32::new(0.0);
+    for j in range_stepped(start + tid, seen, threads) {
+        let p = f32::exp(probs[base + j] - max);
+        probs[base + j] = p;
+        sum += p;
+    }
+    red[tid] = sum;
+    sync_cube();
+    tree_sum_shared(&mut red, tid, threads);
+    let inv = f32::new(1.0) / red[0];
+    for j in range_stepped(start + tid, seen, threads) {
+        probs[base + j] *= inv;
+    }
+}
+
+/// `out[row][h] = sum_j probs[row][h][j] * v_j`. Each thread sums a share of the
+/// keys for one vector of the head, and the shares are added in shared memory.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn few_rows_values_kernel<N: Size>(
+    probs: &[f32],
+    v: &[Vector<f32, N>],
+    out: &mut [Vector<f32, N>],
+    columns: usize,
+    past: usize,
+    window: usize,
+    #[comptime] vectors: usize,
+    #[comptime] q_heads: usize,
+    #[comptime] kv_heads: usize,
+) {
+    let tid = UNIT_POS as usize;
+    let (lane, share) = (tid % OUT_THREADS, tid / OUT_THREADS);
+    let c = CUBE_POS_X as usize * OUT_THREADS + lane;
+    let h = CUBE_POS_Y as usize;
+    let row = CUBE_POS_Z as usize;
+    let kh = h / (q_heads / kv_heads);
+    let base = (row * q_heads + h) * columns;
+    let start = first_seen(past + row, window, true);
+    let mut acc = Vector::<f32, N>::new(0.0);
+    if c < vectors {
+        for j in range_stepped(start + share, past + row + 1, SHARES) {
+            let p = Vector::new(probs[base + j]);
+            acc = fma(p, v[(j * kv_heads + kh) * vectors + c], acc);
+        }
+    }
+    let mut shares = Shared::<[Vector<f32, N>]>::new_slice(OUT_THREADS * SHARES);
+    shares[tid] = acc;
+    sync_cube();
+    if share == 0 && c < vectors {
+        let mut sum = Vector::<f32, N>::new(0.0);
+        #[unroll]
+        for s in 0..SHARES {
+            sum += shares[s * OUT_THREADS + lane];
+        }
+        out[(row * q_heads + h) * vectors + c] = sum;
+    }
+}
+
+/// The rows of `hidden` values in `x`, which must be whole.
+fn whole_rows(op: &str, x: &WgpuDeviceBuffer, hidden: usize) -> Result<usize> {
+    if hidden == 0 || x.len_f32 == 0 || x.len_f32 % hidden != 0 {
+        return Err(cubecl_wgpu_err(format!(
+            "{op}: {} values are not rows of {hidden}",
+            x.len_f32
+        )));
+    }
+    Ok(x.len_f32 / hidden)
+}
+
+/// The row a cube of the norm kernels works on.
+#[cube]
+fn cube_row() -> usize {
+    CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize
+}
+
+/// `1 / rms` of the row at `start`. Each thread of the cube sums the squares of
+/// a strided slice and the partials are summed by halving, as in
+/// `layer_norm_row_f32`.
+#[cube]
+fn inverse_rms(x: &[f32], start: usize, #[comptime] hidden: usize, eps: f32) -> f32 {
     let tid = UNIT_POS as usize;
     let threads = CUBE_DIM as usize;
     let mut sums = Shared::<[f32]>::new_slice(64usize);
@@ -655,9 +1074,88 @@ fn rmsnorm_rows_kernel(
     sums[tid] = sum;
     sync_cube();
     tree_sum_shared(&mut sums, tid, threads);
-    let inv_rms = f32::new(1.0) / f32::sqrt(sums[0] / f32::cast_from(hidden as u32) + eps);
-    for c in range_stepped(tid, hidden, threads) {
-        output[start + c] = x[start + c] * inv_rms * weight[c];
+    f32::new(1.0) / f32::sqrt(sums[0] / f32::cast_from(hidden as u32) + eps)
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn rmsnorm_add_kernel(
+    x: &[f32],
+    weight: &[f32],
+    residual: &[f32],
+    output: &mut [f32],
+    rows: usize,
+    #[comptime] hidden: usize,
+    eps: f32,
+) {
+    let row = cube_row();
+    if row >= rows {
+        terminate!();
+    }
+    let start = row * hidden;
+    let inv = inverse_rms(x, start, hidden, eps);
+    for c in range_stepped(UNIT_POS as usize, hidden, CUBE_DIM as usize) {
+        output[start + c] = residual[start + c] + x[start + c] * inv * weight[c];
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn rmsnorm_into_kernel(
+    x: &[f32],
+    weight: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    output: &mut [f32],
+    rows: usize,
+    offset: usize,
+    #[comptime] hidden: usize,
+    #[comptime] heads: usize,
+    #[comptime] rotate: bool,
+    eps: f32,
+) {
+    let row = cube_row();
+    if row >= rows {
+        terminate!();
+    }
+    let start = row * hidden;
+    let inv = inverse_rms(x, start, hidden, eps);
+    if rotate {
+        // As `rope_tables_rows_f32`: value c turns with value half + c.
+        let half = hidden / 2;
+        let angles = row / heads * half;
+        for c in range_stepped(UNIT_POS as usize, half, CUBE_DIM as usize) {
+            let low = x[start + c] * inv * weight[c];
+            let high = x[start + half + c] * inv * weight[half + c];
+            let (cos, sin) = (cos[angles + c], sin[angles + c]);
+            output[offset + start + c] = low * cos - high * sin;
+            output[offset + start + half + c] = low * sin + high * cos;
+        }
+    } else {
+        for c in range_stepped(UNIT_POS as usize, hidden, CUBE_DIM as usize) {
+            output[offset + start + c] = x[start + c] * inv * weight[c];
+        }
+    }
+}
+
+/// One workgroup per row.
+#[cube(launch_unchecked)]
+fn rmsnorm_rows_kernel(
+    x: &[f32],
+    weight: &[f32],
+    output: &mut [f32],
+    rows: usize,
+    #[comptime] hidden: usize,
+    eps: f32,
+) {
+    let row = cube_row();
+    if row >= rows {
+        terminate!();
+    }
+    let start = row * hidden;
+    let inv = inverse_rms(x, start, hidden, eps);
+    for c in range_stepped(UNIT_POS as usize, hidden, CUBE_DIM as usize) {
+        output[start + c] = x[start + c] * inv * weight[c];
     }
 }
 
@@ -782,6 +1280,37 @@ fn linear_rows_kernel<W: Float, N: Size>(
             }
         }
     }
+}
+
+/// `0.5 v (1 + tanh(sqrt(2/pi) (v + 0.044715 v^3)))`.
+#[cube]
+fn gelu_tanh<N: Size>(v: Vector<f32, N>) -> Vector<f32, N> {
+    let one = Vector::new(1.0);
+    // tanh saturates long before 10; past it some drivers overflow to NaN.
+    let (low, high) = (Vector::<f32, N>::new(-10.0), Vector::<f32, N>::new(10.0));
+    let z = <Vector<f32, N> as FloatOps>::clamp(v, low, high);
+    let cubic = one + Vector::new(0.044_715) * z * z;
+    let t = Vector::tanh(Vector::new(0.797_884_6) * z * cubic);
+    // `1 + t` need not be exactly 0, so bound what it multiplies too.
+    let v = <Vector<f32, N> as FloatOps>::max(v, low);
+    Vector::new(0.5) * v * (one + t)
+}
+
+/// Widths in vectors.
+#[cube(launch_unchecked)]
+fn gelu_gate_columns_kernel<N: Size>(
+    gate: &[Vector<f32, N>],
+    table: &[Vector<f32, N>],
+    out: &mut [Vector<f32, N>],
+    width: usize,
+    stride: usize,
+    offset: usize,
+) {
+    let i = ABSOLUTE_POS;
+    if i >= out.len() {
+        terminate!();
+    }
+    out[i] = gelu_tanh(gate[i]) * table[i / width * stride + offset + i % width];
 }
 
 /// Round each 32 values to signed bytes, four to a word, with one scale.
@@ -979,14 +1508,7 @@ fn gate_kernel<N: Size>(
     let v = gate[i];
     let one = Vector::new(1.0);
     if gelu {
-        // tanh saturates long before 10; past it some drivers overflow to NaN.
-        let (low, high) = (Vector::<f32, N>::new(-10.0), Vector::<f32, N>::new(10.0));
-        let z = <Vector<f32, N> as FloatOps>::clamp(v, low, high);
-        let cubic = one + Vector::new(0.044_715) * z * z;
-        let t = Vector::tanh(Vector::new(0.797_884_6) * z * cubic);
-        // `1 + t` need not be exactly 0, so bound what it multiplies too.
-        let v = <Vector<f32, N> as FloatOps>::max(v, low);
-        out[i] = Vector::new(0.5) * v * (one + t) * up[i];
+        out[i] = gelu_tanh(v) * up[i];
     } else {
         // Below -88 silu is 0 to f32 precision and `exp(-v)` overflows.
         let z = <Vector<f32, N> as FloatOps>::max(v, Vector::<f32, N>::new(-88.0));
@@ -1005,7 +1527,8 @@ fn attention_scores_kernel<N: Size>(
     k: &[Vector<f32, N>],
     scores: &mut [f32],
     spans: &[u32],
-    longest: usize,
+    columns: usize,
+    past: usize,
     window: usize,
     #[comptime] vectors: usize,
     #[comptime] q_heads: usize,
@@ -1022,11 +1545,14 @@ fn attention_scores_kernel<N: Size>(
     let first = spans[grid / q_heads * 2] as usize;
     let rows = spans[grid / q_heads * 2 + 1] as usize;
     let kh = h / (q_heads / kv_heads);
-    if row0 >= rows || col0 >= rows {
+    let total = past + rows;
+    if row0 >= rows || col0 >= total {
         terminate!();
     }
     // After every row of the block, or before all that its first row sees.
-    if causal && (col0 > row0 || col0 + BLOCK <= first_seen(row0, window, causal)) {
+    if causal
+        && (col0 >= past + row0 + BLOCK || col0 + BLOCK <= first_seen(past + row0, window, causal))
+    {
         terminate!();
     }
     let mut qs = Shared::<[Vector<f32, N>]>::new_slice(BLOCK * STAGE);
@@ -1049,7 +1575,7 @@ fn attention_scores_kernel<N: Size>(
                 if row0 + line < rows {
                     qv = q[((first + row0 + line) * q_heads + h) * vectors + c];
                 }
-                if col0 + line < rows {
+                if col0 + line < total {
                     kv = k[((first + col0 + line) * kv_heads + kh) * vectors + c];
                 }
             }
@@ -1082,25 +1608,31 @@ fn attention_scores_kernel<N: Size>(
         for j in 0..TILE {
             let row = row0 + ty * TILE + i;
             let col = col0 + tx * TILE + j;
-            if row < rows && col < rows {
+            if row < rows && col < total {
                 let a = acc[i * TILE + j];
                 let mut sum = f32::new(0.0);
                 #[unroll]
                 for l in 0..N::value() {
                     sum += a.extract(l);
                 }
-                scores[(grid * longest + row) * longest + col] = sum * scale;
+                scores[(grid * rows_held(columns, past) + row) * columns + col] = sum * scale;
             }
         }
     }
 }
 
-/// The first column `row` sees.
+/// Rows a grid of scores has room for: those of the longest text.
 #[cube]
-fn first_seen(row: usize, window: usize, causal: bool) -> usize {
+fn rows_held(columns: usize, past: usize) -> usize {
+    columns - past
+}
+
+/// The first column the row at `position` sees.
+#[cube]
+fn first_seen(position: usize, window: usize, causal: bool) -> usize {
     let mut first = 0;
     if causal {
-        first = usize::saturating_sub(row + 1, window);
+        first = usize::saturating_sub(position + 1, window);
     }
     first
 }
@@ -1108,19 +1640,20 @@ fn first_seen(row: usize, window: usize, causal: bool) -> usize {
 /// The first stage of columns [`attention_values_kernel`] reads for the block
 /// of `row`: the one its first row starts to see in.
 #[cube]
-fn first_stage(row: usize, window: usize, causal: bool) -> usize {
-    first_seen(row / BLOCK * BLOCK, window, causal) / STAGE
+fn first_stage(row: usize, past: usize, window: usize, causal: bool) -> usize {
+    first_seen(past + row / BLOCK * BLOCK, window, causal) / STAGE
 }
 
 /// One past the last column [`attention_values_kernel`] reads for `row`: the
 /// end of its block when causal, otherwise every row.
 #[cube]
-fn columns_read(row: usize, rows: usize, causal: bool) -> usize {
-    let mut end = rows;
+fn columns_read(row: usize, past: usize, rows: usize, causal: bool) -> usize {
+    let total = past + rows;
+    let mut end = total;
     if causal {
-        end = (row / BLOCK + 1) * BLOCK;
-        if end > rows {
-            end = rows;
+        end = past + (row / BLOCK + 1) * BLOCK;
+        if end > total {
+            end = total;
         }
     }
     end
@@ -1133,7 +1666,8 @@ fn attention_softmax_kernel(
     scores: &[f32],
     probs: &mut [f32],
     spans: &[u32],
-    longest: usize,
+    columns: usize,
+    past: usize,
     window: usize,
     #[comptime] q_heads: usize,
     #[comptime] causal: bool,
@@ -1144,13 +1678,13 @@ fn attention_softmax_kernel(
     if row >= rows {
         terminate!();
     }
-    let base = (grid * longest + row) * longest;
+    let base = (grid * rows_held(columns, past) + row) * columns;
     let tid = UNIT_POS as usize;
     let threads = CUBE_DIM as usize;
-    let start = first_seen(row, window, causal);
-    let mut seen = rows;
+    let start = first_seen(past + row, window, causal);
+    let mut seen = past + rows;
     if causal {
-        seen = row + 1;
+        seen = past + row + 1;
     }
     let mut red = Shared::<[f32]>::new_slice(64usize);
     let mut max = f32::new(-3.0e38);
@@ -1170,8 +1704,12 @@ fn attention_softmax_kernel(
     sync_cube();
     tree_sum_shared(&mut red, tid, threads);
     let inv = f32::new(1.0) / red[0];
-    let read_from = first_stage(row, window, causal) * STAGE;
-    for j in range_stepped(read_from + tid, columns_read(row, rows, causal), threads) {
+    let read_from = first_stage(row, past, window, causal) * STAGE;
+    for j in range_stepped(
+        read_from + tid,
+        columns_read(row, past, rows, causal),
+        threads,
+    ) {
         let mut p = f32::new(0.0);
         if j >= start && j < seen {
             p = f32::exp(scores[base + j] - max) * inv;
@@ -1189,7 +1727,8 @@ fn attention_values_kernel<N: Size>(
     v: &[Vector<f32, N>],
     out: &mut [Vector<f32, N>],
     spans: &[u32],
-    longest: usize,
+    columns: usize,
+    past: usize,
     window: usize,
     #[comptime] vectors: usize,
     #[comptime] q_heads: usize,
@@ -1216,8 +1755,8 @@ fn attention_values_kernel<N: Size>(
     for i in 0..TILE * TILE {
         acc[i] = zero;
     }
-    let end = columns_read(row0, rows, causal);
-    for stage in first_stage(row0, window, causal)..end.div_ceil(STAGE) {
+    let end = columns_read(row0, past, rows, causal);
+    for stage in first_stage(row0, past, window, causal)..end.div_ceil(STAGE) {
         #[unroll]
         for l in 0..BLOCK * STAGE / 256 {
             let e = tid + l * 256;
@@ -1226,7 +1765,7 @@ fn attention_values_kernel<N: Size>(
             let (line, pj) = (e / STAGE, stage * STAGE + e % STAGE);
             let mut p = f32::new(0.0);
             if row0 + line < rows && pj < end {
-                p = probs[(grid * longest + row0 + line) * longest + pj];
+                p = probs[(grid * rows_held(columns, past) + row0 + line) * columns + pj];
             }
             ps[staged(e % STAGE, line, BLOCK, TILE)] = p;
             let (c, vj) = (e % BLOCK, stage * STAGE + e / BLOCK);

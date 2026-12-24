@@ -305,7 +305,7 @@ impl Reference {
 
 /// `(stage, whole-tensor NMSE, worst single row's)` for every stage of one
 /// layer, plus each residual branch as it was actually added. `fault` scales
-/// the attention branch after it was observed, just before it is added.
+/// the attention branch as it was added.
 fn check_layer(
     model: &Gemma4DeviceModel,
     tokens: &[TokenId],
@@ -330,12 +330,16 @@ fn check_layer(
             &prompt,
             shared.as_ref(),
             &mut |name, t: &DeviceTensor| {
-                seen.insert(name.to_string(), t.to_host_owned()?);
-                order.push(name.to_string());
-                match (name, fault) {
-                    ("attn_post_norm", Some(factor)) => gpu.scale_inplace_d(t, factor),
-                    _ => Ok(()),
+                let mut values = t.to_host_owned()?;
+                if let ("attn_out", Some(factor)) = (name, fault) {
+                    for (sum, input) in values.iter_mut().zip(input) {
+                        *sum = input + factor * (*sum - input);
+                    }
+                    gpu.copy_into_d(&gpu.upload(&values)?, t, 0)?;
                 }
+                seen.insert(name.to_string(), values);
+                order.push(name.to_string());
+                Ok(())
             },
         )
         .unwrap();

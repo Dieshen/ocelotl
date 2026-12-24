@@ -300,6 +300,7 @@ impl EmbeddingGemmaModel {
         let eps = cfg.rms_norm_eps;
         let shape = FullAttentionShape {
             rows,
+            past: 0,
             q_heads: nq,
             kv_heads: nkv,
             head_dim: hd,
@@ -498,6 +499,7 @@ mod gpu {
             let eps = cfg.rms_norm_eps;
             let shape = FullAttentionShape {
                 rows,
+                past: 0,
                 q_heads: nq,
                 kv_heads: nkv,
                 head_dim: hd,

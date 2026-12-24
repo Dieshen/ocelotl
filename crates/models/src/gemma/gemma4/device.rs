@@ -11,10 +11,10 @@
 //! whole by the llama.cpp gate (docs/validation/parity.md).
 
 use ocelotl_core::RuntimeError;
-use ocelotl_kernels::cubecl_backend::{PackedFormat, TextSpans};
+use ocelotl_kernels::cubecl_backend::{PackedFormat, Precision, RowsWeight, TextSpans};
 use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::rope::rope_tables_ggml;
-use ocelotl_kernels::{CubeClKernelBackend, DeviceLinear, DeviceTensor, LinearWeight};
+use ocelotl_kernels::{CubeClKernelBackend, DeviceLinear, DeviceTensor};
 use rayon::prelude::*;
 
 use super::*;
@@ -27,6 +27,29 @@ pub const MAX_PREFILL_ROWS: usize = 1536;
 /// The output matrix is unpacked this many token rows at a time, so its
 /// transient dense form stays a fraction of the whole table.
 const LM_HEAD_ROWS: usize = 32_768;
+/// Up to this many rows, all parts of the output matrix run before any is read.
+const HEAD_TOGETHER_ROWS: usize = 8;
+/// Logits one CPU task takes.
+const HOST_CHUNK: usize = 8192;
+
+/// One weight matrix, `[out][in]`.
+enum Projection {
+    /// As the file packs it.
+    Packed(DeviceLinear),
+    /// What the file stores unpacked, in f32 and not in f16 on tensor cores.
+    /// The per-layer gate is one, and it reads the hidden state before any
+    /// normalization, where nothing holds values below f16's 65,504.
+    Dense(RowsWeight),
+}
+
+impl Projection {
+    fn out_features(&self) -> usize {
+        match self {
+            Self::Packed(w) => w.out_features(),
+            Self::Dense(w) => w.out_features(),
+        }
+    }
+}
 
 struct DeviceLayer {
     attention: Gemma4LayerAttentionDims,
@@ -36,26 +59,26 @@ struct DeviceLayer {
     window: Option<usize>,
     kv_source: Option<usize>,
     attn_norm: DeviceTensor,
-    q: DeviceLinear,
+    q: Projection,
     /// Absent on layers that read another layer's keys and values.
     kv: Option<DeviceKvProjections>,
-    o: DeviceLinear,
+    o: Projection,
     q_norm: DeviceTensor,
     attn_post_norm: DeviceTensor,
     ffn_norm: DeviceTensor,
-    gate: DeviceLinear,
-    up: DeviceLinear,
-    down: DeviceLinear,
+    gate: Projection,
+    up: Projection,
+    down: Projection,
     ffn_post_norm: DeviceTensor,
-    ple_gate: DeviceLinear,
-    ple_proj: DeviceLinear,
+    ple_gate: Projection,
+    ple_proj: Projection,
     ple_post_norm: DeviceTensor,
     output_scale: f32,
 }
 
 struct DeviceKvProjections {
-    k: DeviceLinear,
-    v: DeviceLinear,
+    k: Projection,
+    v: Projection,
     k_norm: DeviceTensor,
     /// Values are normalized without a learned weight.
     v_norm: DeviceTensor,
@@ -73,10 +96,50 @@ struct RopeTables {
     sin: DeviceTensor,
 }
 
+/// Cosines and sines of positions `0..n` on the host, `[n][head_dim / 2]`.
+struct HostRope {
+    half: usize,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+/// The keys and values of the tokens a [`Gemma4DeviceModel`] has read, with room
+/// for `capacity` of them. Make it with [`Gemma4DeviceModel::new_cache`].
+pub struct Gemma4DeviceCache {
+    len: usize,
+    capacity: usize,
+    /// One for each layer that makes its own, `[capacity][kv_heads * head_dim]`.
+    layers: Vec<Option<DeviceKv>>,
+    global_rope: HostRope,
+    window_rope: HostRope,
+}
+
+impl Gemma4DeviceCache {
+    /// Tokens read so far.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Forget everything after the first `len` tokens.
+    pub fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
 /// Per-prompt state shared by the layers.
 #[doc(hidden)]
 pub struct DevicePrompt {
     rows: usize,
+    /// Tokens before these, held in a cache.
+    past: usize,
     /// The prompt as attention wants it: one text.
     spans: TextSpans,
     /// `[rows][block_count * embedding_length_per_layer_input]`.
@@ -104,11 +167,11 @@ pub struct Gemma4DeviceModel {
     layers: Vec<DeviceLayer>,
     token_embd_rows: GgufQuantizedRows,
     per_layer_token_embd_rows: GgufQuantizedRows,
-    per_layer_model_proj: DeviceLinear,
+    per_layer_model_proj: Projection,
     per_layer_proj_norm: DeviceTensor,
     rope_freqs: Vec<f32>,
     output_norm: DeviceTensor,
-    lm_head: Vec<DeviceLinear>,
+    lm_head: Vec<Projection>,
 }
 
 impl std::fmt::Debug for Gemma4DeviceModel {
@@ -124,13 +187,6 @@ fn unsupported(what: &str) -> OcelotlError {
     invalid("gemma4.device", &format!("{what} has no GPU placement"))
 }
 
-/// Weights the file stores unpacked are multiplied in f32, not in f16 on tensor
-/// cores. The per-layer gate is one, and it reads the hidden state before any
-/// normalization, where nothing holds values below f16's 65,504.
-fn exact(backend: &CubeClKernelBackend) -> CubeClKernelBackend {
-    backend.clone().without_cmma()
-}
-
 /// Place one projection: packed when the model kept it packed, else its dense
 /// `[in][out]` weights as f32.
 fn place_projection(
@@ -139,20 +195,21 @@ fn place_projection(
     dense_in_by_out: &[f32],
     out_features: usize,
     in_features: usize,
-) -> Result<DeviceLinear> {
-    match native {
-        Some(p) => backend.place_packed_linear(
+) -> Result<Projection> {
+    Ok(match native {
+        Some(p) => Projection::Packed(backend.place_packed_linear(
             packed_format(&p.kind)?,
             &p.data,
             p.output_features,
             p.input_features,
-        ),
-        None => exact(backend).place_linear(
-            &LinearWeight::F32(transpose_2d(dense_in_by_out, in_features, out_features)),
-            out_features,
+        )?),
+        None => Projection::Dense(backend.place_rows_weight(
+            &transpose_2d(dense_in_by_out, in_features, out_features),
             in_features,
-        ),
-    }
+            out_features,
+            Precision::F32,
+        )?),
+    })
 }
 
 fn packed_format(kind: &Gemma4NativeProjectionKind) -> Result<PackedFormat> {
@@ -169,6 +226,11 @@ impl Gemma4DeviceModel {
     /// is placed, except the two embedding tables. Only a quantization whose
     /// GPU logits have been validated is accepted.
     pub fn place(model: Gemma4TextModel, backend: CubeClKernelBackend) -> Result<Self> {
+        let b = backend.clone();
+        b.place_for_good(|| Self::place_weights(model, backend))
+    }
+
+    fn place_weights(model: Gemma4TextModel, backend: CubeClKernelBackend) -> Result<Self> {
         ensure_gpu_validated(&model.config.quantization)?;
         let Gemma4TextModel {
             config,
@@ -266,15 +328,16 @@ impl Gemma4DeviceModel {
             per_layer_token_embd_rows: native
                 .per_layer_token_embd_rows
                 .ok_or_else(|| unsupported("a dense per-layer token embedding"))?,
-            per_layer_model_proj: exact(b).place_linear(
-                &LinearWeight::F32(per_layer_proj),
-                config.block_count * epl,
+            per_layer_model_proj: Projection::Dense(b.place_rows_weight(
+                &per_layer_proj,
                 h,
-            )?,
+                config.block_count * epl,
+                Precision::F32,
+            )?),
             per_layer_proj_norm: b.upload(&weights.per_layer_proj_norm_w)?,
             rope_freqs: weights.rope_freqs,
             output_norm: b.upload(&weights.output_norm_w)?,
-            lm_head,
+            lm_head: lm_head.into_iter().map(Projection::Packed).collect(),
             layers,
             config,
             backend,
@@ -324,9 +387,115 @@ impl Gemma4DeviceModel {
         self.logits(&hidden, tokens.len(), first_position)
     }
 
-    /// The scaled token embeddings and the state every layer reads.
+    /// An empty cache for up to `capacity` tokens.
+    pub fn new_cache(&self, capacity: usize) -> Result<Gemma4DeviceCache> {
+        if capacity == 0 || capacity > self.config.context_length {
+            return Err(OcelotlError::InvalidRequest(InvalidRequestError {
+                field: "capacity".to_string(),
+                message: format!(
+                    "a cache of {capacity} tokens for a context of {}",
+                    self.config.context_length
+                ),
+            }));
+        }
+        let kv_heads = self.config.attention_head_count_kv;
+        let layers = self
+            .layers
+            .iter()
+            .map(|layer| {
+                let len = capacity * kv_heads * layer.attention.key_length;
+                layer
+                    .kv
+                    .as_ref()
+                    .map(|_| {
+                        Ok(DeviceKv {
+                            k: self.backend.alloc(len)?,
+                            v: self.backend.alloc(len)?,
+                        })
+                    })
+                    .transpose()
+            })
+            .collect::<Result<_>>()?;
+        let (global_rope, window_rope) = self.host_ropes(capacity)?;
+        Ok(Gemma4DeviceCache {
+            len: 0,
+            capacity,
+            layers,
+            global_rope,
+            window_rope,
+        })
+    }
+
+    /// Read `tokens` after those in `cache`, and return the logits that follow
+    /// the last of them, `[vocab]`. On an error the cache keeps what it held.
+    pub fn extend(&self, cache: &mut Gemma4DeviceCache, tokens: &[TokenId]) -> Result<Vec<f32>> {
+        validate_prompt_tokens(&self.config, tokens)?;
+        if tokens.len() > cache.capacity - cache.len {
+            return Err(OcelotlError::InvalidRequest(InvalidRequestError {
+                field: "tokens".to_string(),
+                message: format!(
+                    "{} tokens after {} in a cache of {}",
+                    tokens.len(),
+                    cache.len,
+                    cache.capacity
+                ),
+            }));
+        }
+        let mut past = cache.len;
+        let mut last = None;
+        for part in tokens.chunks(MAX_PREFILL_ROWS) {
+            let ropes = (&cache.global_rope, &cache.window_rope);
+            let (hidden, prompt) = self.start_after(part, past, ropes)?;
+            for index in 0..self.layers.len() {
+                let held = self.layers[index].kv_source.unwrap_or(index);
+                let kv = cache.layers[held].as_ref();
+                self.layer(index, &hidden, &prompt, kv, &mut |_, _| Ok(()))?;
+            }
+            past += part.len();
+            last = Some((hidden, part.len()));
+        }
+        let (hidden, rows) = last.expect("validated as not empty");
+        let logits = self.logits(&hidden, rows, rows - 1)?;
+        cache.len = past;
+        Ok(logits)
+    }
+
+    /// The tables of the global and of the sliding-window layers.
+    fn host_ropes(&self, positions: usize) -> Result<(HostRope, HostRope)> {
+        let cfg = &self.config;
+        let rope = |head_dim: usize, theta, factors| -> Result<HostRope> {
+            let (cos, sin) = rope_tables_ggml(head_dim, positions, theta, factors)?;
+            Ok(HostRope {
+                half: head_dim / 2,
+                cos,
+                sin,
+            })
+        };
+        // Global layers use rope_freqs, SWA layers none, as llama.cpp does.
+        Ok((
+            rope(
+                cfg.attention_key_length,
+                cfg.rope_freq_base,
+                Some(self.rope_freqs.as_slice()),
+            )?,
+            rope(cfg.attention_key_length_swa, cfg.rope_freq_base_swa, None)?,
+        ))
+    }
+
+    /// The scaled token embeddings and the state every layer reads, for a text
+    /// that starts with `tokens`.
     #[doc(hidden)]
     pub fn start(&self, tokens: &[TokenId]) -> Result<(DeviceTensor, DevicePrompt)> {
+        let (global, window) = self.host_ropes(tokens.len())?;
+        self.start_after(tokens, 0, (&global, &window))
+    }
+
+    fn start_after(
+        &self,
+        tokens: &[TokenId],
+        past: usize,
+        (global, window): (&HostRope, &HostRope),
+    ) -> Result<(DeviceTensor, DevicePrompt)> {
         let cfg = &self.config;
         let b = &self.backend;
         let (rows, h) = (tokens.len(), cfg.embedding_length);
@@ -338,8 +507,7 @@ impl Gemma4DeviceModel {
         )?)?;
 
         let width = cfg.block_count * epl;
-        let projected = b.alloc(rows * width)?;
-        b.linear_placed_d(&hidden, rows, &self.per_layer_model_proj, None, &projected)?;
+        let projected = project(b, &hidden, rows, &self.per_layer_model_proj)?;
         b.scale_inplace_d(&projected, 1.0 / (h as f32).sqrt())?;
         let per_layer_inputs = b.alloc(rows * width)?;
         b.rmsnorm_rows_d(
@@ -354,27 +522,21 @@ impl Gemma4DeviceModel {
             tokens,
             (epl as f32).sqrt(),
         )?)?;
-        b.add_inplace_d(&per_layer_inputs, &token_inputs)?;
-        b.scale_inplace_d(&per_layer_inputs, 1.0 / 2.0_f32.sqrt())?;
+        b.add_scale_inplace_d(&per_layer_inputs, &token_inputs, 1.0 / 2.0_f32.sqrt())?;
 
-        let rope = |head_dim, theta, factors| -> Result<RopeTables> {
-            let (cos, sin) = rope_tables_ggml(head_dim, rows, theta, factors)?;
+        let rope = |host: &HostRope| -> Result<RopeTables> {
+            let here = past * host.half..(past + rows) * host.half;
             Ok(RopeTables {
-                cos: b.upload(&cos)?,
-                sin: b.upload(&sin)?,
+                cos: b.upload(&host.cos[here.clone()])?,
+                sin: b.upload(&host.sin[here])?,
             })
         };
-        // Global layers use rope_freqs, SWA layers none, as llama.cpp does.
-        let global_rope = rope(
-            cfg.attention_key_length,
-            cfg.rope_freq_base,
-            Some(self.rope_freqs.as_slice()),
-        )?;
-        let window_rope = rope(cfg.attention_key_length_swa, cfg.rope_freq_base_swa, None)?;
+        let (global_rope, window_rope) = (rope(global)?, rope(window)?);
         Ok((
             hidden,
             DevicePrompt {
                 rows,
+                past,
                 spans: b.text_spans(&[rows])?,
                 per_layer_inputs,
                 global_rope,
@@ -389,15 +551,16 @@ impl Gemma4DeviceModel {
         self.layers[index].kv_source
     }
 
-    /// Run one layer on `hidden` in place. Returns the keys and values it
-    /// produced, unless it reads `shared_kv`.
+    /// Run one layer on `hidden` in place. `kv` is what a layer that shares
+    /// reads, or the cache that one with its own adds to and reads; without it,
+    /// that layer sees only these rows and returns the keys and values it made.
     #[doc(hidden)]
     pub fn layer(
         &self,
         index: usize,
         hidden: &DeviceTensor,
         prompt: &DevicePrompt,
-        shared_kv: Option<&DeviceKv>,
+        kv: Option<&DeviceKv>,
         observe: &mut StageObserver<'_>,
     ) -> Result<Option<DeviceKv>> {
         let cfg = &self.config;
@@ -413,7 +576,7 @@ impl Gemma4DeviceModel {
         } else {
             &prompt.window_rope
         };
-        let project = |x: &DeviceTensor, w: &DeviceLinear| project(b, x, rows, w);
+        let project = |x: &DeviceTensor, w: &Projection| project(b, x, rows, w);
         let norm = |x: &DeviceTensor, width, w: &DeviceTensor| -> Result<DeviceTensor> {
             let out = b.alloc(x.len())?;
             b.rmsnorm_rows_d(x, width, w, eps, &out)?;
@@ -422,21 +585,41 @@ impl Gemma4DeviceModel {
 
         let normed = norm(hidden, h, &layer.attn_norm)?;
         observe("attn_norm", &normed)?;
-        let q = norm(&project(&normed, &layer.q)?, head_dim, &layer.q_norm)?;
-        b.rope_tables_d(&q, &rope.cos, &rope.sin, head_dim, q_heads)?;
+        let turn = |heads| Some((&rope.cos, &rope.sin, heads));
+        let q = b.alloc(rows * q_heads * head_dim)?;
+        let projected = project(&normed, &layer.q)?;
+        b.rmsnorm_into_d(
+            &projected,
+            head_dim,
+            &layer.q_norm,
+            eps,
+            turn(q_heads),
+            &q,
+            0,
+        )?;
         observe("Qcur_pos", &q)?;
         let produced = match &layer.kv {
-            Some(kv) => {
-                let k = norm(&project(&normed, &kv.k)?, head_dim, &kv.k_norm)?;
-                b.rope_tables_d(&k, &rope.cos, &rope.sin, head_dim, kv_heads)?;
-                observe("Kcur_pos", &k)?;
-                let v = norm(&project(&normed, &kv.v)?, head_dim, &kv.v_norm)?;
-                observe("Vcur_normed", &v)?;
-                Some(DeviceKv { k, v })
+            Some(own) => {
+                let (k, v) = (project(&normed, &own.k)?, project(&normed, &own.v)?);
+                let fresh = match kv {
+                    Some(_) => None,
+                    None => Some(DeviceKv {
+                        k: b.alloc(k.len())?,
+                        v: b.alloc(v.len())?,
+                    }),
+                };
+                let into = kv.or(fresh.as_ref()).expect("one of the two");
+                let at = prompt.past * kv_heads * head_dim;
+                let (k_norm, v_norm) = (&own.k_norm, &own.v_norm);
+                b.rmsnorm_into_d(&k, head_dim, k_norm, eps, turn(kv_heads), &into.k, at)?;
+                observe("Kcur_pos", &into.k)?;
+                b.rmsnorm_into_d(&v, head_dim, v_norm, eps, None, &into.v, at)?;
+                observe("Vcur_normed", &into.v)?;
+                fresh
             }
             None => None,
         };
-        let kv = produced.as_ref().or(shared_kv).ok_or_else(|| {
+        let kv = kv.or(produced.as_ref()).ok_or_else(|| {
             invalid(
                 "gemma4.attention.shared_kv_layers",
                 &format!("layer {index} needs another layer's keys and values"),
@@ -450,6 +633,7 @@ impl Gemma4DeviceModel {
             &prompt.spans,
             FullAttentionShape {
                 rows,
+                past: prompt.past,
                 q_heads,
                 kv_heads,
                 head_dim,
@@ -460,32 +644,26 @@ impl Gemma4DeviceModel {
             &attn,
         )?;
         observe("kqv_out", &attn)?;
-        let post = norm(&project(&attn, &layer.o)?, h, &layer.attn_post_norm)?;
-        observe("attn_post_norm", &post)?;
-        b.add_inplace_d(hidden, &post)?;
+        let post = project(&attn, &layer.o)?;
+        b.rmsnorm_add_d(&post, h, &layer.attn_post_norm, eps, hidden)?;
         observe("attn_out", hidden)?;
 
         let normed = norm(hidden, h, &layer.ffn_norm)?;
         observe("ffn_norm", &normed)?;
         let gate = project(&normed, &layer.gate)?;
-        b.gelu_tanh_inplace_d(&gate)?;
-        b.mul_inplace_d(&gate, &project(&normed, &layer.up)?)?;
+        b.gelu_gate_d(&gate, &project(&normed, &layer.up)?)?;
         debug_assert_eq!(gate.len(), rows * f);
         let down = project(&gate, &layer.down)?;
         observe("ffn_out", &down)?;
-        let post = norm(&down, h, &layer.ffn_post_norm)?;
-        observe("ffn_post_norm", &post)?;
-        b.add_inplace_d(hidden, &post)?;
+        b.rmsnorm_add_d(&down, h, &layer.ffn_post_norm, eps, hidden)?;
         observe("pe_in", hidden)?;
 
         let gate = project(hidden, &layer.ple_gate)?;
-        b.gelu_tanh_inplace_d(&gate)?;
         let stride = cfg.block_count * epl;
-        b.mul_columns_inplace_d(&gate, rows, &prompt.per_layer_inputs, stride, index * epl)?;
+        b.gelu_gate_columns_d(&gate, rows, &prompt.per_layer_inputs, stride, index * epl)?;
         let post = norm(&project(&gate, &layer.ple_proj)?, h, &layer.ple_post_norm)?;
         observe("per_layer_embd_out", &post)?;
-        b.add_inplace_d(hidden, &post)?;
-        b.scale_inplace_d(hidden, layer.output_scale)?;
+        b.add_scale_inplace_d(hidden, &post, layer.output_scale)?;
         observe("l_out", hidden)?;
         Ok(produced)
     }
@@ -506,26 +684,42 @@ impl Gemma4DeviceModel {
         };
         let mut logits = vec![0.0_f32; scored * vocab];
         let mut column = 0;
-        for part in &self.lm_head {
-            let width = part.out_features();
-            let out = project(b, &normed, scored, part)?;
-            let values = out.to_host_owned()?;
-            logits
-                .par_chunks_mut(vocab)
-                .zip(values.par_chunks(width))
-                .for_each(|(row, part)| row[column..column + width].copy_from_slice(part));
-            column += width;
+        // Waiting for each part before asking for the next leaves the GPU idle,
+        // but the parts of many rows are too big to hold together.
+        let together = if scored <= HEAD_TOGETHER_ROWS {
+            self.lm_head.len()
+        } else {
+            1
+        };
+        for parts in self.lm_head.chunks(together) {
+            let queued: Vec<_> = parts
+                .iter()
+                .map(|part| project(b, &normed, scored, part))
+                .collect::<Result<_>>()?;
+            for (part, out) in parts.iter().zip(queued) {
+                let width = part.out_features();
+                let values = out.to_host_owned()?;
+                logits
+                    .par_chunks_mut(vocab)
+                    .zip(values.par_chunks(width))
+                    .for_each(|(row, part)| row[column..column + width].copy_from_slice(part));
+                column += width;
+            }
         }
         // An activation past f16's range turns into NaN here and nowhere sooner.
-        if !logits.par_iter().all(|logit| logit.is_finite()) {
+        // In chunks: one value at a time costs more to hand out than to compute.
+        let finite = |part: &[f32]| part.iter().all(|logit| logit.is_finite());
+        if !logits.par_chunks(HOST_CHUNK).all(finite) {
             return Err(OcelotlError::Runtime(RuntimeError {
                 message: "the GPU pass produced logits that are not finite".to_string(),
             }));
         }
         if let Some(cap) = cfg.final_logit_softcap {
-            logits
-                .par_iter_mut()
-                .for_each(|logit| *logit = cap * (*logit / cap).tanh());
+            logits.par_chunks_mut(HOST_CHUNK).for_each(|part| {
+                for logit in part {
+                    *logit = cap * (*logit / cap).tanh();
+                }
+            });
         }
         Ok(logits)
     }
@@ -538,10 +732,13 @@ fn project(
     b: &CubeClKernelBackend,
     x: &DeviceTensor,
     rows: usize,
-    w: &DeviceLinear,
+    w: &Projection,
 ) -> Result<DeviceTensor> {
     let out = b.alloc(rows * w.out_features())?;
-    b.linear_placed_d(x, rows, w, None, &out)?;
+    match w {
+        Projection::Packed(w) => b.linear_placed_d(x, rows, w, None, &out)?,
+        Projection::Dense(w) => b.linear_rows_d(x, w, &out)?,
+    }
     Ok(out)
 }
 

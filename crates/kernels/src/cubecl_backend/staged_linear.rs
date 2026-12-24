@@ -211,9 +211,6 @@ pub(super) fn run_linear_cmma_f16(
             has_bias,
         );
     }
-    *out_buf
-        .handle
-        .lock()
-        .expect("WgpuDeviceBuffer handle mutex poisoned") = output;
+    out_buf.set_handle(output);
     Ok(())
 }

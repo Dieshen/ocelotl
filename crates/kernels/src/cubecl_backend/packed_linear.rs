@@ -1,7 +1,8 @@
 //! GGUF-packed linear weights on the GPU.
 //!
-//! The raw block bytes stay resident; each call unpacks the matrix into a
-//! transient buffer and runs the ordinary linear kernel on it: f16 on tensor
+//! The raw block bytes stay resident. A few rows are multiplied straight from
+//! them (`packed_rows`); for more, each call unpacks the matrix into a transient
+//! buffer and runs the ordinary linear kernel on it: f16 on tensor
 //! cores where the device has them, else f32. f16 needs activations below
 //! 65,504; place with [`CubeClKernelBackend::without_cmma`] where they are not.
 //! The loader's
@@ -14,6 +15,7 @@ use cubecl::prelude::*;
 use ocelotl_core::Result;
 
 use super::decoder_ops::{cell_count, cell_dim};
+use super::packed_rows::run_packed_rows;
 use super::{
     CmmaF16Weight, CubeClKernelBackend, WgpuDeviceBuffer, cmma_f16_fits, cubecl_wgpu_err,
     gpu_device, run_linear_cmma_f16, run_linear_d_wgpu,
@@ -55,10 +57,10 @@ impl PackedFormat {
 }
 
 pub(super) struct PackedWeight {
-    client: Client,
-    handle: cubecl::server::Handle,
-    words: usize,
-    format: PackedFormat,
+    pub(super) client: Client,
+    pub(super) handle: cubecl::server::Handle,
+    pub(super) words: usize,
+    pub(super) format: PackedFormat,
     /// Multiply in f16 on tensor cores rather than in f32.
     tensor_core: bool,
 }
@@ -90,7 +92,8 @@ impl CubeClKernelBackend {
             )));
         }
         let mut bytes = data.to_vec();
-        bytes.resize(data.len().next_multiple_of(4), 0);
+        // A word to spare: `packed_rows` reads four bytes from any offset.
+        bytes.resize(data.len().next_multiple_of(4) + 4, 0);
         let client = gpu_device().client();
         let tensor_core = self.allow_cmma && cmma_f16_fits(&client, out_features, in_features);
         let handle = client.create_from_slice(&bytes);
@@ -120,10 +123,15 @@ pub(super) fn signed_byte(value: u32) -> f32 {
     f32::cast_from(value) - f32::cast_from((value >> 7) * 256)
 }
 
-/// The IEEE half at byte `index`, as f32. Block scales are finite.
+/// The IEEE half at byte `index`, as f32.
 #[cube]
 fn half_at(data: &[u32], index: usize) -> f32 {
-    let bits = byte_at(data, index) | (byte_at(data, index + 1) << 8);
+    half_from_bits(byte_at(data, index) | (byte_at(data, index + 1) << 8))
+}
+
+/// The IEEE half in the low 16 bits, as f32. Block scales are finite.
+#[cube]
+pub(super) fn half_from_bits(bits: u32) -> f32 {
     let sign = (bits & 0x8000) << 16;
     let magnitude = bits & 0x7fff;
     if magnitude < 0x400 {
@@ -221,6 +229,10 @@ fn unpack<F: Float + CubeElement>(
     Ok(dense)
 }
 
+/// Up to this many rows the product reads the blocks directly. On an RTX 4080
+/// SUPER that is faster at 8 rows and slower at 16, on CUDA and on Vulkan.
+const FEW_ROWS: usize = 8;
+
 pub(super) fn run_packed_linear(
     x_buf: &WgpuDeviceBuffer,
     rows: usize,
@@ -230,6 +242,9 @@ pub(super) fn run_packed_linear(
     bias_buf: Option<&WgpuDeviceBuffer>,
     out_buf: &WgpuDeviceBuffer,
 ) -> Result<()> {
+    if rows <= FEW_ROWS && bias_buf.is_none() && out_features <= 65_535 {
+        return run_packed_rows(x_buf, rows, weight, in_features, out_features, out_buf);
+    }
     let elements = in_features * out_features;
     if weight.tensor_core {
         let dense = CmmaF16Weight {
@@ -248,7 +263,7 @@ pub(super) fn run_packed_linear(
     }
     let dense = WgpuDeviceBuffer {
         client: weight.client.clone(),
-        handle: Mutex::new(unpack::<f32>(weight, elements)?),
+        handle: Mutex::new(Some(unpack::<f32>(weight, elements)?)),
         len_f32: elements,
     };
     run_linear_d_wgpu(

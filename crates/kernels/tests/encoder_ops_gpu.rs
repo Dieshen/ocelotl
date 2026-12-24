@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use ocelotl_kernels::cubecl_backend::Precision;
-use ocelotl_kernels::encoder::FullAttentionShape;
+use ocelotl_kernels::encoder::{FullAttentionShape, RopeTables};
 use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend, KernelBackend};
 
 fn data(len: usize, seed: u32) -> Vec<f32> {
@@ -94,12 +94,73 @@ fn rmsnorm_rows_matches_the_cpu() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn a_norm_with_what_follows_it_matches_the_cpu() {
+    let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
+    let up = |x: &[f32]| gpu.upload(x).unwrap();
+    // More threads than half a row has values, and heads of one position.
+    for (positions, heads, hidden) in [(1, 8, 256), (5, 2, 512), (33, 3, 40), (2, 1, 1024)] {
+        let rows = positions * heads;
+        let what = format!("{positions} positions, {heads} heads of {hidden}");
+        let (x, w) = (data(rows * hidden, 1), data(hidden, 2));
+        let mut normed = vec![0.0; x.len()];
+        cpu.rmsnorm(&x, rows, hidden, &w, 1e-6, &mut normed)
+            .unwrap();
+        let (x, w) = (up(&x), up(&w));
+
+        let residual = data(rows * hidden, 3);
+        let sum = up(&residual);
+        gpu.rmsnorm_add_d(&x, hidden, &w, 1e-6, &sum).unwrap();
+        let want: Vec<f32> = normed.iter().zip(&residual).map(|(n, r)| n + r).collect();
+        assert_close(&what, &sum.to_host_owned().unwrap(), &want);
+        let short = up(&residual[1..]);
+        assert!(gpu.rmsnorm_add_d(&x, hidden, &w, 1e-6, &short).is_err());
+
+        let tables = RopeTables::new(hidden, &[positions], 1e4).unwrap();
+        let mut turned = normed.clone();
+        cpu.rope_rows(&mut turned, heads, &tables).unwrap();
+        let half = hidden / 2;
+        let (cos, sin): (Vec<f32>, Vec<f32>) = (0..positions * half)
+            .map(|i| {
+                let frequency = 1e4_f32.powf(-2.0 * (i % half) as f32 / hidden as f32);
+                let angle = (i / half) as f32 * frequency;
+                (angle.cos(), angle.sin())
+            })
+            .unzip();
+        let short = up(&cos[1..]);
+        let (cos, sin) = (up(&cos), up(&sin));
+        for (rope, want) in [(None, &normed), (Some((&cos, &sin, heads)), &turned)] {
+            // Into the middle of a longer buffer, which keeps the rest.
+            let (from, spare) = (hidden, 2 * hidden);
+            let to = from + want.len();
+            let around = data(to + spare, 4);
+            let out = up(&around);
+            gpu.rmsnorm_into_d(&x, hidden, &w, 1e-6, rope, &out, from)
+                .unwrap();
+            let got = out.to_host_owned().unwrap();
+            assert_close(&what, &got[from..to], want);
+            assert!(got[..from] == around[..from], "{what}: wrote before");
+            assert!(got[to..] == around[to..], "{what}: wrote after");
+            let result = gpu.rmsnorm_into_d(&x, hidden, &w, 1e-6, rope, &out, from + spare + 1);
+            assert!(result.is_err(), "{what}: past the end");
+        }
+        let (rope, out) = (Some((&short, &sin, heads)), up(&normed));
+        let result = gpu.rmsnorm_into_d(&x, hidden, &w, 1e-6, rope, &out, 0);
+        assert!(result.is_err(), "{what}: a short table");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn linear_rows_matches_the_cpu() {
     let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
     // Rows, outputs and the inner dimension on and off their tile, and rows on
     // both sides of each change of tile.
     for (rows, inp, out) in [
         (1, 4, 1),
+        (1, 2560, 256),
+        (3, 256, 2560),
+        (4, 644, 33),
+        (5, 644, 33),
         (16, 644, 33),
         (17, 132, 32),
         (32, 68, 31),
@@ -254,6 +315,7 @@ fn attention_full_matches_the_cpu() {
             let rows: usize = lengths.iter().sum();
             let shape = |rows| FullAttentionShape {
                 rows,
+                past: 0,
                 q_heads,
                 kv_heads,
                 head_dim,
@@ -288,6 +350,67 @@ fn attention_full_matches_the_cpu() {
     }
     assert!(gpu.text_spans(&[]).is_err());
     assert!(gpu.text_spans(&[3, 0]).is_err());
+}
+
+/// New rows against a cache: the last rows of a whole pass, and nothing read
+/// from the room left after them.
+#[test]
+#[ignore = "needs a GPU"]
+fn attention_after_a_past_matches_the_cpu() {
+    let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
+    let (q_heads, kv_heads, head_dim, spare) = (8, 2, 256, 30);
+    let (qd, kd) = (q_heads * head_dim, kv_heads * head_dim);
+    for (past, rows) in [
+        (0, 1),
+        (1, 1),
+        (63, 1),
+        (64, 1),
+        (200, 1),
+        (700, 1),
+        (300, 3),
+        (511, 4),
+        (5, 70),
+        (64, 64),
+        (100, 131),
+    ] {
+        let total = past + rows;
+        let (q, k, v) = (
+            data(rows * qd, 9),
+            data(total * kd, 10),
+            data(total * kd, 11),
+        );
+        for window in [None, Some(1), Some(7), Some(65), Some(500)] {
+            let shape = FullAttentionShape {
+                rows,
+                past,
+                q_heads,
+                kv_heads,
+                head_dim,
+                causal: true,
+                window,
+                scale: 1.0 / (head_dim as f32).sqrt(),
+            };
+            let mut want = vec![0.0; q.len()];
+            cpu.attention_full(&q, &k, &v, shape, &mut want).unwrap();
+            soil(&gpu, (total + spare) * qd);
+            let out = gpu.alloc(q.len()).unwrap();
+            let cache = |x: &[f32]| {
+                let room = vec![f32::NAN; spare * kd];
+                gpu.upload(&[x, &room].concat()).unwrap()
+            };
+            let spans = gpu.text_spans(&[rows]).unwrap();
+            let (q, k, v) = (gpu.upload(&q).unwrap(), cache(&k), cache(&v));
+            gpu.attention_full_d(&q, &k, &v, &spans, shape, &out)
+                .unwrap();
+            let what = format!("past {past} rows {rows} window {window:?}");
+            assert_close(&what, &out.to_host_owned().unwrap(), &want);
+            let short = gpu.alloc((total - 1) * kd).unwrap();
+            assert!(
+                gpu.attention_full_d(&q, &short, &v, &spans, shape, &out)
+                    .is_err()
+            );
+        }
+    }
 }
 
 /// Queued microseconds per call at Harrier 270m's shapes.
