@@ -115,11 +115,84 @@ fn cached_steps_give_the_logits_of_whole_passes() {
     }
 }
 
+/// Text written through the cache, for the prompts llama.cpp's CPU completed.
+///
+/// Gated: every token is the one a whole pass over the same text picks, and
+/// prompt 0 goes on with " Paris.". Reported only: where the text first leaves
+/// llama.cpp's and by how much. llama.cpp's own CUDA build leaves it too, on
+/// four of the eight (docs/validation/parity.md).
+#[test]
+#[ignore = "needs a GPU and the pinned Q4_K_M Gemma4 GGUF"]
+fn written_text_is_what_whole_passes_write() {
+    const END_OF_TURN: usize = 106;
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/gemma4/greedy_cpu_q4_k_m.json"
+    );
+    let fixture: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
+    let ids = |value: &serde_json::Value| -> Vec<usize> {
+        let ids = value.as_array().unwrap().iter();
+        ids.map(|id| id.as_u64().unwrap() as usize).collect()
+    };
+    let limit = fixture["n_predict"].as_u64().unwrap() as usize;
+    let model = model();
+    let vocab = model.config().tokenizer_token_count;
+    let prompts = fixture["prompts"].as_array().unwrap();
+    assert_eq!(prompts.len(), 8);
+    let mut worst = 0.0_f64;
+    for (number, prompt) in prompts.iter().enumerate() {
+        let reference = ids(&prompt["tokens"]);
+        let mut text: Vec<TokenId> = ids(&prompt["prompt_tokens"])
+            .iter()
+            .map(|id| TokenId(*id as u32))
+            .collect();
+        let start = text.len();
+        let mut cache = model.new_cache(start + limit).unwrap();
+        let mut steps = vec![model.extend(&mut cache, &text).unwrap()];
+        let mut written = vec![top(&steps[0])];
+        while written.len() < limit && written[written.len() - 1] != END_OF_TURN {
+            text.push(TokenId(written[written.len() - 1] as u32));
+            let logits = model.extend(&mut cache, &text[text.len() - 1..]).unwrap();
+            written.push(top(&logits));
+            steps.push(logits);
+        }
+
+        let whole = model.prefill_logits_from(&text, start - 1).unwrap();
+        assert_eq!(whole.len(), steps.len() * vocab);
+        for (i, (got, want)) in steps.iter().zip(whole.chunks_exact(vocab)).enumerate() {
+            worst = worst.max(check(&format!("prompt {number}, token {i}"), got, want));
+        }
+        if number == 0 {
+            assert_eq!(written[..2], [9079, 236_761], "expected \" Paris.\"");
+        }
+
+        let cuda = &prompt["cuda_first_divergence"];
+        let same = written.iter().zip(&reference).take_while(|(a, b)| a == b);
+        let at = same.count();
+        if at == written.len() && at == reference.len() {
+            println!(
+                "prompt {number}: all {at} tokens are llama.cpp CPU's (its CUDA leaves at {cuda})"
+            );
+        } else {
+            let (row, theirs) = (&steps[at], reference[at]);
+            let lead = row[written[at]] - row[theirs];
+            let rank = 1 + row.iter().filter(|logit| **logit > row[theirs]).count();
+            println!(
+                "prompt {number}: leaves llama.cpp CPU's text at token {at} (its CUDA at {cuda}); its \
+                 token {theirs} is choice {rank} here, {lead:.3} nats behind {}",
+                written[at]
+            );
+        }
+    }
+    println!("worst NMSE against whole passes: {worst:.2e}");
+}
+
 /// Tokens written a second, at least `SECONDS` of steady work for each context.
 #[test]
 #[ignore = "needs an idle GPU and the pinned Q4_K_M Gemma4 GGUF"]
 fn cached_decode_timing() {
-    const SECONDS: f64 = 20.0;
+    const SECONDS: f64 = 60.0;
     let model = model();
     for context in [128, 1024, 4096] {
         let room = 512;
