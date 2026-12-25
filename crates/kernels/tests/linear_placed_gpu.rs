@@ -142,6 +142,26 @@ fn placed_linear_matches_cpu_at_uneven_tile_counts() {
     }
 }
 
+/// Sizes around the blocks of the workgroup kernel, 256x128 and smaller with 64
+/// inner values at a time: each axis ends inside a block, on one and just past.
+#[test]
+#[ignore = "needs a GPU"]
+fn placed_linear_matches_cpu_around_the_edges_of_large_blocks() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let (kind, tol) = if cmma_available() {
+        (CMMA_F16_KIND, 1e-4)
+    } else {
+        (GPU_F32_KIND, 1e-5)
+    };
+    for rows in [63, 127, 128, 129, 255, 256, 257, 300] {
+        for (k, n) in [(16, 128), (64, 144), (80, 112), (208, 272)] {
+            for bias in [false, true] {
+                check(&gpu, rows, k, n, bias, kind, tol);
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn without_cmma_or_off_tile_shapes_fall_back_to_f32() {

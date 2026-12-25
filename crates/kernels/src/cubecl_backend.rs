@@ -45,6 +45,8 @@ mod packed_rows;
 mod staged_linear;
 #[cfg(feature = "cubecl-cuda")]
 use staged_linear::run_linear_cmma_f16;
+#[cfg(all(feature = "_gpu", not(feature = "cubecl-cuda")))]
+mod workgroup_linear;
 #[cfg(feature = "_gpu")]
 mod transducer_gpu;
 #[cfg(feature = "_gpu")]
@@ -1719,6 +1721,8 @@ fn run_linear_cmma_f16(
         ),
     };
     let output = client.empty(rows * out_features * size_of::<f32>());
+    let workgroup = workgroup_linear::block_for(client, rows);
+    // SAFETY: the lengths are the allocated ones, and `padded` is at least `valid`.
     unsafe {
         cast_pad_f16::launch_unchecked(
             client,
@@ -1728,6 +1732,26 @@ fn run_linear_cmma_f16(
             BufferArg::from_raw_parts(x16.clone(), padded),
             valid,
         );
+    }
+    if let Some(block) = workgroup {
+        workgroup_linear::run_gemm_f16_workgroup(
+            client,
+            block,
+            workgroup_linear::Product {
+                x: x16,
+                w: weight.handle.clone(),
+                bias: has_bias.then_some(bias_handle),
+                out: output.clone(),
+                rows,
+                k: in_features,
+                width: out_features,
+            },
+        )?;
+        out_buf.set_handle(output);
+        return Ok(());
+    }
+    // SAFETY: as above.
+    unsafe {
         gemm_f16_cmma::launch_unchecked(
             client,
             CubeCount::Static(
