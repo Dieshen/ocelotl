@@ -159,21 +159,31 @@ fn whole_words(data: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// Values one thread unpacks: those of one word of nibbles.
+const LANES: usize = 4;
+
+/// Four bytes from any byte offset.
 #[cube]
-fn byte_at(data: &[u32], index: usize) -> u32 {
-    (data[index / 4] >> ((index as u32 % 4) * 8)) & 0xff
+pub(super) fn word_at(data: &[u32], byte: usize) -> u32 {
+    let shift = (byte % 4) as u32 * 8;
+    let low = data[byte / 4];
+    if shift == 0 {
+        low
+    } else {
+        (low >> shift) | (data[byte / 4 + 1] << (32 - shift))
+    }
+}
+
+/// Byte `index` of the four in `word`.
+#[cube]
+pub(super) fn byte_of(word: u32, index: u32) -> u32 {
+    (word >> (index * 8)) & 0xff
 }
 
 /// Sign-extend the low 8 bits.
 #[cube]
 pub(super) fn signed_byte(value: u32) -> f32 {
     f32::cast_from(value) - f32::cast_from((value >> 7) * 256)
-}
-
-/// The IEEE half at byte `index`, as f32.
-#[cube]
-fn half_at(data: &[u32], index: usize) -> f32 {
-    half_from_bits(byte_at(data, index) | (byte_at(data, index + 1) << 8))
 }
 
 /// The IEEE half in the low 16 bits, as f32. Block scales are finite.
@@ -190,12 +200,33 @@ pub(super) fn half_from_bits(bits: u32) -> f32 {
     }
 }
 
-/// Q4_K, or Q5_K with `fifth`, which keeps each value's fifth bit in 32 bytes
+/// The scale and the min of the 32 values of `group`, in the Q4_K or Q5_K block
+/// that starts at word `base`.
+#[cube]
+pub(super) fn group_scale_and_min(data: &[u32], base: usize, group: u32) -> (f32, f32) {
+    // ggml's packing: groups 4 to 7 have their top two bits in the spare bits of
+    // the first four.
+    let (first, second) = (data[base + 1], data[base + 2]);
+    let mut scale = byte_of(first, group % 4) & 0x3f;
+    let mut min = byte_of(second, group % 4) & 0x3f;
+    if group >= 4 {
+        let low = byte_of(data[base + 3], group % 4);
+        scale = (low & 0x0f) | ((byte_of(first, group % 4) >> 6) << 4);
+        min = (low >> 4) | ((byte_of(second, group % 4) >> 6) << 4);
+    }
+    let halves = data[base];
+    (
+        half_from_bits(halves & 0xffff) * f32::cast_from(scale),
+        half_from_bits(halves >> 16) * f32::cast_from(min),
+    )
+}
+
+/// Q4_K, or Q5_K with `fifth`, which keeps each value's fifth bit in 8 words
 /// between the scales and the nibbles.
 #[cube(launch_unchecked)]
-fn unpack_q4_or_q5_k<F: Float>(
+fn unpack_q4_or_q5_k<F: Float, N: Size>(
     data: &[u32],
-    out: &mut [F],
+    out: &mut [Vector<F, N>],
     times: f32,
     #[comptime] fifth: bool,
 ) {
@@ -203,61 +234,75 @@ fn unpack_q4_or_q5_k<F: Float>(
     if pos >= out.len() {
         terminate!();
     }
-    let (block, nibbles) = comptime!(if fifth { (176usize, 48usize) } else { (144, 16) });
-    let base = pos / 256 * block;
-    let i = pos % 256;
-    let scales = base + 4;
-    let group = i / 32;
-    // Six-bit scale and min of this 32-value group (ggml's 12-byte packing).
-    let mut scale = byte_at(data, scales + group) & 0x3f;
-    let mut min = byte_at(data, scales + group + 4) & 0x3f;
-    if group >= 4 {
-        let low = byte_at(data, scales + group + 4);
-        scale = (low & 0x0f) | ((byte_at(data, scales + group - 4) >> 6) << 4);
-        min = (low >> 4) | ((byte_at(data, scales + group) >> 6) << 4);
-    }
-    // Each 32 bytes hold 64 values: low nibbles first, then high nibbles.
-    let packed = byte_at(data, base + nibbles + i / 64 * 32 + i % 32);
-    let mut quant = (packed >> ((group as u32 % 2) * 4)) & 0x0f;
+    let (words, nibbles) = comptime!(if fifth { (44usize, 12usize) } else { (36, 4) });
+    let base = pos / 64 * words;
+    let i = pos % 64;
+    let group = (i / 8) as u32;
+    let (scale, min) = group_scale_and_min(data, base, group);
+    // Each 8 words hold 64 values: low nibbles first, then high nibbles.
+    let packed = data[base + nibbles + i / 16 * 8 + i % 8] >> (group % 2 * 4);
+    let mut fifths = 0u32;
     if fifth {
         // Bit `group` of the byte that the eight groups' i-th values share.
-        quant |= ((byte_at(data, base + 16 + i % 32) >> group as u32) & 1) << 4;
+        fifths = data[base + 4 + i % 8] >> group;
     }
-    let value = half_at(data, base) * f32::cast_from(scale) * f32::cast_from(quant)
-        - half_at(data, base + 2) * f32::cast_from(min);
-    out[pos] = F::cast_from(value * times);
+    let mut values = Vector::<F, N>::new(F::new(0.0));
+    #[unroll]
+    for lane in 0..LANES {
+        let mut quant = byte_of(packed, lane as u32) & 0x0f;
+        if fifth {
+            quant |= (byte_of(fifths, lane as u32) & 1) << 4;
+        }
+        let value = scale * f32::cast_from(quant) - min;
+        values.insert(lane, F::cast_from(value * times));
+    }
+    out[pos] = values;
 }
 
 #[cube(launch_unchecked)]
-fn unpack_q6_k<F: Float>(data: &[u32], out: &mut [F], times: f32) {
+fn unpack_q6_k<F: Float, N: Size>(data: &[u32], out: &mut [Vector<F, N>], times: f32) {
     let pos = ABSOLUTE_POS;
     if pos >= out.len() {
         terminate!();
     }
-    let base = pos / 256 * 210;
-    let i = pos % 256;
-    let half = i / 128;
-    let lane = i % 32;
+    let base = pos / 64 * 210;
+    let i = pos % 64;
+    let half = i / 32;
+    let byte = i % 8 * 4;
     // 0..4: which 32-value run of the 128-value half.
-    let run = i % 128 / 32;
-    let low = byte_at(data, base + half * 64 + (run % 2) * 32 + lane);
-    let high = byte_at(data, base + 128 + half * 32 + lane);
+    let run = i % 32 / 8;
     let run_bits = run as u32;
-    let quant = ((low >> ((run_bits / 2) * 4)) & 0x0f) | (((high >> (run_bits * 2)) & 0x03) << 4);
-    let scale = signed_byte(byte_at(data, base + 192 + i / 16));
-    let value = half_at(data, base + 208) * scale * (f32::cast_from(quant) - 32.0);
-    out[pos] = F::cast_from(value * times);
+    let lows = word_at(data, base + half * 64 + (run % 2) * 32 + byte) >> (run_bits / 2 * 4);
+    let highs = word_at(data, base + 128 + half * 32 + byte) >> (run_bits * 2);
+    let scale = signed_byte(word_at(data, base + 192 + i / 4) & 0xff);
+    let scale = half_from_bits(word_at(data, base + 208) & 0xffff) * scale;
+    let mut values = Vector::<F, N>::new(F::new(0.0));
+    #[unroll]
+    for lane in 0..LANES {
+        let (low, high) = (byte_of(lows, lane as u32), byte_of(highs, lane as u32));
+        let quant = (low & 0x0f) | ((high & 0x03) << 4);
+        let value = scale * (f32::cast_from(quant) - 32.0);
+        values.insert(lane, F::cast_from(value * times));
+    }
+    out[pos] = values;
 }
 
 #[cube(launch_unchecked)]
-fn unpack_q8_0<F: Float>(data: &[u32], out: &mut [F], times: f32) {
+fn unpack_q8_0<F: Float, N: Size>(data: &[u32], out: &mut [Vector<F, N>], times: f32) {
     let pos = ABSOLUTE_POS;
     if pos >= out.len() {
         terminate!();
     }
-    let base = pos / 32 * 34;
-    let value = half_at(data, base) * signed_byte(byte_at(data, base + 2 + pos % 32));
-    out[pos] = F::cast_from(value * times);
+    let base = pos / 8 * 34;
+    let scale = half_from_bits(word_at(data, base) & 0xffff);
+    let word = word_at(data, base + 2 + pos % 8 * 4);
+    let mut values = Vector::<F, N>::new(F::new(0.0));
+    #[unroll]
+    for lane in 0..LANES {
+        let value = scale * signed_byte(byte_of(word, lane as u32));
+        values.insert(lane, F::cast_from(value * times));
+    }
+    out[pos] = values;
 }
 
 /// Unpack the whole matrix, times `times`, into a fresh `[out][in]` buffer of `F`.
@@ -268,24 +313,26 @@ fn unpack<F: Float + CubeElement>(
 ) -> Result<cubecl::server::Handle> {
     let client = &weight.client;
     let dense = client.empty(elements * size_of::<F>());
-    let (count, dim) = (cell_count(elements)?, cell_dim());
+    // Every format has whole vectors of values to a block.
+    let vectors = elements / LANES;
+    let (count, dim) = (cell_count(vectors)?, cell_dim());
     // SAFETY: both lengths are the allocated lengths, and every kernel
     // terminates past `out.len()`; the block count was checked at placement.
     unsafe {
         let packed = BufferArg::from_raw_parts(weight.handle.clone(), weight.words);
-        let out = BufferArg::from_raw_parts(dense.clone(), elements);
+        let out = BufferArg::from_raw_parts(dense.clone(), vectors);
         match weight.format {
             PackedFormat::Q4K => {
-                unpack_q4_or_q5_k::launch_unchecked::<F>(client, count, dim, packed, out, times, false)
+                unpack_q4_or_q5_k::launch_unchecked::<F>(client, count, dim, LANES, packed, out, times, false)
             }
             PackedFormat::Q5K => {
-                unpack_q4_or_q5_k::launch_unchecked::<F>(client, count, dim, packed, out, times, true)
+                unpack_q4_or_q5_k::launch_unchecked::<F>(client, count, dim, LANES, packed, out, times, true)
             }
             PackedFormat::Q6K => {
-                unpack_q6_k::launch_unchecked::<F>(client, count, dim, packed, out, times)
+                unpack_q6_k::launch_unchecked::<F>(client, count, dim, LANES, packed, out, times)
             }
             PackedFormat::Q8_0 => {
-                unpack_q8_0::launch_unchecked::<F>(client, count, dim, packed, out, times)
+                unpack_q8_0::launch_unchecked::<F>(client, count, dim, LANES, packed, out, times)
             }
         }
     }

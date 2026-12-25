@@ -8,7 +8,9 @@
 use cubecl::prelude::*;
 use ocelotl_core::Result;
 
-use super::packed_linear::{PackedFormat, PackedWeight, half_from_bits, signed_byte};
+use super::packed_linear::{
+    PackedFormat, PackedWeight, byte_of, group_scale_and_min, half_from_bits, signed_byte, word_at,
+};
 use super::{WgpuDeviceBuffer, cubecl_wgpu_err};
 
 const THREADS: usize = 64;
@@ -67,24 +69,6 @@ pub(super) fn run_packed_rows(
     Ok(())
 }
 
-/// Four bytes from any byte offset.
-#[cube]
-fn word_at(data: &[u32], byte: usize) -> u32 {
-    let shift = (byte % 4) as u32 * 8;
-    let low = data[byte / 4];
-    if shift == 0 {
-        low
-    } else {
-        (low >> shift) | (data[byte / 4 + 1] << (32 - shift))
-    }
-}
-
-/// Byte `index` of the four in `word`.
-#[cube]
-fn byte_of(word: u32, index: u32) -> u32 {
-    (word >> (index * 8)) & 0xff
-}
-
 /// One cube per output. A unit is the values one step reads together: 8 for
 /// Q4_K, Q5_K and Q8_0, 16 for Q6_K. Threads side by side must read words side by
 /// side: with a whole Q8_0 block to a thread, a big product took 135 us, not 50.
@@ -120,9 +104,6 @@ fn packed_rows_kernel(
             });
             let base = (output * (k / 256) + unit / 32) * words;
             let w = unit % 32;
-            let halves = data[base];
-            let scale = half_from_bits(halves & 0xffff);
-            let min = half_from_bits(halves >> 16);
             let packed = data[base + nibbles + w];
             let mut fifths = 0u32;
             if format == Q5K {
@@ -133,17 +114,7 @@ fn packed_rows_kernel(
             #[unroll]
             for high in 0..2u32 {
                 let g = group + high;
-                // ggml's packing: groups 4 to 7 have their top two bits in the
-                // spare bits of the first four.
-                let (first, second) = (data[base + 1], data[base + 2]);
-                let mut s = byte_of(first, g % 4) & 0x3f;
-                let mut m = byte_of(second, g % 4) & 0x3f;
-                if g >= 4 {
-                    let low = byte_of(data[base + 3], g % 4);
-                    s = (low & 0x0f) | ((byte_of(first, g % 4) >> 6) << 4);
-                    m = (low >> 4) | ((byte_of(second, g % 4) >> 6) << 4);
-                }
-                let (s, m) = (scale * f32::cast_from(s), min * f32::cast_from(m));
+                let (s, m) = group_scale_and_min(data, base, g);
                 #[unroll]
                 for i in 0..4usize {
                     let mut q = (packed >> (i as u32 * 8 + high * 4)) & 0x0f;
