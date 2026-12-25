@@ -178,11 +178,9 @@ pub(super) fn run_linear_cmma_f16(
     let block_cols = CMMA_COL_PLANES * CMMA_COL_TILES * CMMA_TILE;
     let (bias_handle, bias_len, has_bias) = match bias_buf {
         Some(b) => (b.clone_handle(), b.len_f32, true),
-        None => (
-            client.create_from_slice(f32::as_bytes(&[0.0_f32])),
-            1,
-            false,
-        ),
+        // Never read. Uploading a value for it instead made queueing a Gemma4
+        // prompt on CUDA take 100 ms of CPU time and not 21.
+        None => (x_buf.clone_handle(), 1, false),
     };
     let output = client.empty(rows * out_features * size_of::<f32>());
     unsafe {

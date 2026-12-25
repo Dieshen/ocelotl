@@ -144,8 +144,7 @@ impl CubeClKernelBackend {
         };
         let out = self.alloc(values)?;
         super::decoder_ops::resident("upload_packed", "out", &out)?
-            .set_handle(unpack::<f32>(&packed, values)?);
-        self.scale_inplace_d(&out, scale)?;
+            .set_handle(unpack::<f32>(&packed, values, scale)?);
         Ok(out)
     }
 }
@@ -194,7 +193,12 @@ pub(super) fn half_from_bits(bits: u32) -> f32 {
 /// Q4_K, or Q5_K with `fifth`, which keeps each value's fifth bit in 32 bytes
 /// between the scales and the nibbles.
 #[cube(launch_unchecked)]
-fn unpack_q4_or_q5_k<F: Float>(data: &[u32], out: &mut [F], #[comptime] fifth: bool) {
+fn unpack_q4_or_q5_k<F: Float>(
+    data: &[u32],
+    out: &mut [F],
+    times: f32,
+    #[comptime] fifth: bool,
+) {
     let pos = ABSOLUTE_POS;
     if pos >= out.len() {
         terminate!();
@@ -221,11 +225,11 @@ fn unpack_q4_or_q5_k<F: Float>(data: &[u32], out: &mut [F], #[comptime] fifth: b
     }
     let value = half_at(data, base) * f32::cast_from(scale) * f32::cast_from(quant)
         - half_at(data, base + 2) * f32::cast_from(min);
-    out[pos] = F::cast_from(value);
+    out[pos] = F::cast_from(value * times);
 }
 
 #[cube(launch_unchecked)]
-fn unpack_q6_k<F: Float>(data: &[u32], out: &mut [F]) {
+fn unpack_q6_k<F: Float>(data: &[u32], out: &mut [F], times: f32) {
     let pos = ABSOLUTE_POS;
     if pos >= out.len() {
         terminate!();
@@ -242,24 +246,25 @@ fn unpack_q6_k<F: Float>(data: &[u32], out: &mut [F]) {
     let quant = ((low >> ((run_bits / 2) * 4)) & 0x0f) | (((high >> (run_bits * 2)) & 0x03) << 4);
     let scale = signed_byte(byte_at(data, base + 192 + i / 16));
     let value = half_at(data, base + 208) * scale * (f32::cast_from(quant) - 32.0);
-    out[pos] = F::cast_from(value);
+    out[pos] = F::cast_from(value * times);
 }
 
 #[cube(launch_unchecked)]
-fn unpack_q8_0<F: Float>(data: &[u32], out: &mut [F]) {
+fn unpack_q8_0<F: Float>(data: &[u32], out: &mut [F], times: f32) {
     let pos = ABSOLUTE_POS;
     if pos >= out.len() {
         terminate!();
     }
     let base = pos / 32 * 34;
     let value = half_at(data, base) * signed_byte(byte_at(data, base + 2 + pos % 32));
-    out[pos] = F::cast_from(value);
+    out[pos] = F::cast_from(value * times);
 }
 
-/// Unpack the whole matrix into a fresh `[out][in]` buffer of `F`.
+/// Unpack the whole matrix, times `times`, into a fresh `[out][in]` buffer of `F`.
 fn unpack<F: Float + CubeElement>(
     weight: &PackedWeight,
     elements: usize,
+    times: f32,
 ) -> Result<cubecl::server::Handle> {
     let client = &weight.client;
     let dense = client.empty(elements * size_of::<F>());
@@ -271,16 +276,16 @@ fn unpack<F: Float + CubeElement>(
         let out = BufferArg::from_raw_parts(dense.clone(), elements);
         match weight.format {
             PackedFormat::Q4K => {
-                unpack_q4_or_q5_k::launch_unchecked::<F>(client, count, dim, packed, out, false)
+                unpack_q4_or_q5_k::launch_unchecked::<F>(client, count, dim, packed, out, times, false)
             }
             PackedFormat::Q5K => {
-                unpack_q4_or_q5_k::launch_unchecked::<F>(client, count, dim, packed, out, true)
+                unpack_q4_or_q5_k::launch_unchecked::<F>(client, count, dim, packed, out, times, true)
             }
             PackedFormat::Q6K => {
-                unpack_q6_k::launch_unchecked::<F>(client, count, dim, packed, out)
+                unpack_q6_k::launch_unchecked::<F>(client, count, dim, packed, out, times)
             }
             PackedFormat::Q8_0 => {
-                unpack_q8_0::launch_unchecked::<F>(client, count, dim, packed, out)
+                unpack_q8_0::launch_unchecked::<F>(client, count, dim, packed, out, times)
             }
         }
     }
@@ -307,7 +312,7 @@ pub(super) fn run_packed_linear(
     if weight.tensor_core {
         let dense = CmmaF16Weight {
             client: weight.client.clone(),
-            handle: unpack::<half::f16>(weight, elements)?,
+            handle: unpack::<half::f16>(weight, elements, 1.0)?,
         };
         return run_linear_cmma_f16(
             x_buf,
@@ -321,7 +326,7 @@ pub(super) fn run_packed_linear(
     }
     let dense = WgpuDeviceBuffer {
         client: weight.client.clone(),
-        handle: Mutex::new(Some(unpack::<f32>(weight, elements)?)),
+        handle: Mutex::new(Some(unpack::<f32>(weight, elements, 1.0)?)),
         len_f32: elements,
     };
     run_linear_d_wgpu(
