@@ -28,18 +28,20 @@ to 4,096 tokens, against 2 to 7%. Before the cache every token was a whole pass 
 - A product for one row needs a kernel made for few rows: an unpacked 2,560 by 256 one took 35 us on the
   kernel for prompts and 6 us on its own, on CUDA.
 
-**On an AMD card** (RX 6600 8 GB, ROCm 7.2.4 and RADV, Linux, 1b7c096, Q4_K_M, one run of only 20 s for
-each number, llama.cpp not measured):
+**On an AMD card** (RX 6600 8 GB, ROCm 7.2.4 and RADV, Linux, 805029e, Q4_K_M, runs of 60 s: two on ROCm,
+which agree, and one on Vulkan; llama.cpp not measured):
 
 | | after 128 | after 1,024 | after 4,096 |
 |---|---:|---:|---:|
-| ocelotl, Vulkan | 30.1 | 28.3 | 25.0 |
-| ocelotl, ROCm | 21.8 | 15.1 | 15.5 |
+| ocelotl, Vulkan | 30.0 | 28.2 | 25.0 |
+| ocelotl, ROCm | 24.6 | 23.8 | 21.9 |
+| ocelotl, ROCm, before 805029e (two runs, the lower) | 17.7 | 14.2 | 15.4 |
 
-- **ROCm slows down as the process runs**, whatever the context: a step goes from about 40 ms to 60 to 72.
-  Calling `release_unused_memory` before each new cache kept every step at 39.5 to 41.9 ms, so the cause is
-  the allocator's state. Which part of it is not known, nor whether one long text slows down by itself.
-- Prompts are slow: 4,096 tokens took 59.5 s on ROCm and 34.6 s on Vulkan, one pass each, which may include
+- **Never pass a launch a number that changes with every token.** On ROCm CubeCL keeps a device buffer for each
+  distinct set of arguments, up to 4,096 of them, and every small allocation searches past them. The position
+  was such an argument, so each token left 8 buffers behind and a step grew from 41 to 70 ms. It now sits in a
+  buffer that a token's launches share (805029e). CUDA and Vulkan are as fast as before.
+- Prompts are slow (1b7c096): 4,096 tokens took 59.5 s on ROCm and 34.6 s on Vulkan, one pass each, which may include
   compiling the kernels. This card has no tensor cores, so the products run in f32.
 - At most 5.26 GB of the card's memory was in use.
 

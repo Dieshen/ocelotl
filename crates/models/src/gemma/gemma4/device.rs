@@ -537,7 +537,7 @@ impl Gemma4DeviceModel {
             DevicePrompt {
                 rows,
                 past,
-                spans: b.text_spans(&[rows])?,
+                spans: b.text_spans_after(rows, past)?,
                 per_layer_inputs,
                 global_rope,
                 window_rope,
@@ -595,7 +595,7 @@ impl Gemma4DeviceModel {
             eps,
             turn(q_heads),
             &q,
-            0,
+            None,
         )?;
         observe("Qcur_pos", &q)?;
         let produced = match &layer.kv {
@@ -609,11 +609,11 @@ impl Gemma4DeviceModel {
                     }),
                 };
                 let into = kv.or(fresh.as_ref()).expect("one of the two");
-                let at = prompt.past * kv_heads * head_dim;
+                let after = Some(&prompt.spans);
                 let (k_norm, v_norm) = (&own.k_norm, &own.v_norm);
-                b.rmsnorm_into_d(&k, head_dim, k_norm, eps, turn(kv_heads), &into.k, at)?;
+                b.rmsnorm_into_d(&k, head_dim, k_norm, eps, turn(kv_heads), &into.k, after)?;
                 observe("Kcur_pos", &into.k)?;
-                b.rmsnorm_into_d(&v, head_dim, v_norm, eps, None, &into.v, at)?;
+                b.rmsnorm_into_d(&v, head_dim, v_norm, eps, None, &into.v, after)?;
                 observe("Vcur_normed", &into.v)?;
                 fresh
             }

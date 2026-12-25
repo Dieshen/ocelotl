@@ -172,17 +172,33 @@ impl RowsWeight {
 /// Where each text of a batch sits when their rows are laid end to end, on the
 /// device. Built once per forward and shared by every layer.
 pub struct TextSpans {
-    /// `[first row, rows]` per text.
+    /// `[first row, rows]` per text, then `past`.
     handle: cubecl::server::Handle,
     texts: usize,
     rows: usize,
     longest: usize,
+    /// Positions before the first row, which a cache holds.
+    past: usize,
 }
 
 impl CubeClKernelBackend {
     /// Lay texts of these lengths end to end.
     pub fn text_spans(&self, lengths: &[usize]) -> Result<TextSpans> {
-        let mut spans = Vec::with_capacity(lengths.len() * 2);
+        self.spans(lengths, 0)
+    }
+
+    /// `rows` new rows of one text, after the `past` that a cache holds.
+    ///
+    /// Kernels that run for every token read `past` from the buffer, not as an
+    /// argument. On ROCm CubeCL keeps a device buffer for each distinct set of
+    /// arguments, up to 4,096 of them, and every small allocation searches past
+    /// those: with `past` among them a decoder went from 41 to 70 ms a token.
+    pub fn text_spans_after(&self, rows: usize, past: usize) -> Result<TextSpans> {
+        self.spans(&[rows], past)
+    }
+
+    fn spans(&self, lengths: &[usize], past: usize) -> Result<TextSpans> {
+        let mut spans = Vec::with_capacity(lengths.len() * 2 + 1);
         let mut rows = 0usize;
         for &n in lengths {
             let end = rows
@@ -195,12 +211,14 @@ impl CubeClKernelBackend {
         }
         let longest = lengths.iter().copied().max();
         let longest = longest.ok_or_else(|| cubecl_wgpu_err("text_spans: no texts"))?;
+        spans.push(u32::try_from(past).map_err(|_| cubecl_wgpu_err("text_spans: a long past"))?);
         let client = gpu_device().client();
         Ok(TextSpans {
             handle: client.create_from_slice(u32::as_bytes(&spans)),
             texts: lengths.len(),
             rows,
             longest,
+            past,
         })
     }
 
@@ -273,9 +291,10 @@ impl CubeClKernelBackend {
         Ok(())
     }
 
-    /// `rmsnorm_rows_d` written into `out` from value `offset` on, leaving the
-    /// rest of it, as a cache wants. With `rope`, the tables of
-    /// `rope_tables_d` and the heads of a position, the rows are rotated too.
+    /// `rmsnorm_rows_d` written into `out` after the positions that `after` puts
+    /// before these rows, or from its start, leaving the rest of it, as a cache
+    /// wants. With `rope`, the tables of `rope_tables_d` and the heads of a
+    /// position, the rows are rotated too.
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_into_d(
         &self,
@@ -285,19 +304,21 @@ impl CubeClKernelBackend {
         eps: f32,
         rope: Option<(&DeviceTensor, &DeviceTensor, usize)>,
         out: &DeviceTensor,
-        offset: usize,
+        after: Option<&TextSpans>,
     ) -> Result<()> {
         const OP: &str = "rmsnorm_into_d";
         let (x, out) = (resident(OP, "x", x)?, resident(OP, "out", out)?);
         let weight = resident(OP, "weight", weight)?;
         let rows = whole_rows(OP, x, hidden)?;
         check_len(OP, "weight", weight, Some(hidden))?;
-        if offset
-            .checked_add(x.len_f32)
-            .is_none_or(|n| n > out.len_f32)
-        {
+        let (positions, past) = after.map_or((1, 0), |spans| (spans.rows, spans.past));
+        let width = x.len_f32 / positions;
+        let end = past
+            .checked_mul(width)
+            .and_then(|n| n.checked_add(x.len_f32));
+        if x.len_f32 % positions != 0 || end.is_none_or(|n| n > out.len_f32) {
             return Err(cubecl_wgpu_err(format!(
-                "{OP}: {} values at {offset} of {}",
+                "{OP}: {} values for {positions} positions after {past}, into {}",
                 x.len_f32, out.len_f32
             )));
         }
@@ -318,7 +339,12 @@ impl CubeClKernelBackend {
             // Not read, but every binding needs a buffer.
             None => (weight, weight, 1),
         };
-        // SAFETY: lengths were checked above and the kernel stops past `rows`.
+        let (spans, past_at) = match after {
+            Some(spans) => (spans.handle.clone(), spans.texts * 2),
+            None => (weight.clone_handle(), 0),
+        };
+        // SAFETY: lengths were checked above, `spans` holds `past` at `past_at`
+        // where the kernel reads it, and the kernel stops past `rows`.
         unsafe {
             rmsnorm_into_kernel::launch_unchecked(
                 &x.client,
@@ -329,11 +355,14 @@ impl CubeClKernelBackend {
                 BufferArg::from_raw_parts(cos.clone_handle(), cos.len_f32),
                 BufferArg::from_raw_parts(sin.clone_handle(), sin.len_f32),
                 BufferArg::from_raw_parts(out.clone_handle(), out.len_f32),
+                BufferArg::from_raw_parts(spans, past_at + 1),
                 rows,
-                offset,
+                width,
+                past_at,
                 hidden,
                 heads,
                 rope.is_some(),
+                after.is_some(),
                 eps,
             );
         }
@@ -605,8 +634,9 @@ impl CubeClKernelBackend {
     /// `spans` attends only to itself; `shape.rows` is the rows of all of them.
     /// `head_dim` must be a multiple of four.
     ///
-    /// With `shape.past`, `spans` holds one text, the new rows. `k` and `v` may
-    /// be longer than `past + rows`: a cache with room left.
+    /// With `shape.past`, `spans` holds one text, the new rows after as many
+    /// (`text_spans_after`). `k` and `v` may be longer than `past + rows`: a
+    /// cache with room left.
     ///
     /// Scores take `texts * q_heads * longest^2` values, so batch texts of
     /// similar length together.
@@ -635,6 +665,7 @@ impl CubeClKernelBackend {
         if rows != spans.rows
             || !shape.is_valid()
             || head_dim % LANES != 0
+            || past != spans.past
             || (past != 0 && spans.texts != 1)
         {
             return Err(cubecl_wgpu_err(format!("{OP}: invalid shape {shape:?}")));
@@ -668,7 +699,7 @@ impl CubeClKernelBackend {
             })?;
 
         if causal && spans.texts == 1 && rows <= FEW_ROWS {
-            return few_rows_attention(q, k, v, shape, out);
+            return few_rows_attention(q, k, v, spans, shape, out);
         }
         let client = &q.client;
         let scores = client.empty(cells * size_of::<f32>());
@@ -676,7 +707,7 @@ impl CubeClKernelBackend {
         let output = client.empty(out.len_f32 * size_of::<f32>());
         let (blocks, grids) = (longest.div_ceil(BLOCK) as u32, grids as u32);
         let across = columns.div_ceil(BLOCK) as u32;
-        // SAFETY: `text_spans` wrote exactly two values per text.
+        // SAFETY: `text_spans` wrote two values per text, and one more.
         let spans_arg =
             || unsafe { BufferArg::from_raw_parts(spans.handle.clone(), spans.texts * 2) };
         let side = (BLOCK / TILE) as u32;
@@ -873,12 +904,12 @@ fn few_rows_attention(
     q: &WgpuDeviceBuffer,
     k: &WgpuDeviceBuffer,
     v: &WgpuDeviceBuffer,
+    spans: &TextSpans,
     shape: FullAttentionShape,
     out: &WgpuDeviceBuffer,
 ) -> Result<()> {
     let FullAttentionShape {
         rows,
-        past,
         q_heads,
         kv_heads,
         head_dim,
@@ -887,14 +918,21 @@ fn few_rows_attention(
         ..
     } = shape;
     let client = &q.client;
-    let columns = past + rows;
+    // Every row `k` has room for, not only those read so far: an argument or a
+    // length that changes with each token fills CubeCL's cache of arguments.
+    let columns = k.len_f32 / (kv_heads * head_dim);
     let window = window.unwrap_or(columns).min(columns);
-    let probs_len = rows * q_heads * columns;
+    let probs_len = columns
+        .checked_mul(rows * q_heads)
+        .filter(|n| u32::try_from(*n).is_ok())
+        .ok_or_else(|| cubecl_wgpu_err("attention_full_d: too much room in the cache"))?;
     let probs = client.empty(probs_len * size_of::<f32>());
     let output = client.empty(out.len_f32 * size_of::<f32>());
     let vectors = head_dim / LANES;
+    // `text_spans_after` put `past` behind its one text.
+    let spans_arg = || unsafe { BufferArg::from_raw_parts(spans.handle.clone(), 3) };
     // SAFETY: the caller checked every length against the shape, and the
-    // kernels bound keys by `columns` and vectors by `vectors`.
+    // kernels bound keys by `past` and the row, and vectors by `vectors`.
     unsafe {
         few_rows_probs_kernel::launch_unchecked(
             client,
@@ -904,8 +942,8 @@ fn few_rows_attention(
             BufferArg::from_raw_parts(q.clone_handle(), q.len_f32),
             BufferArg::from_raw_parts(k.clone_handle(), k.len_f32),
             BufferArg::from_raw_parts(probs.clone(), probs_len),
+            spans_arg(),
             columns,
-            past,
             window,
             vectors,
             q_heads,
@@ -924,8 +962,8 @@ fn few_rows_attention(
             BufferArg::from_raw_parts(probs, probs_len),
             BufferArg::from_raw_parts(v.clone_handle(), v.len_f32),
             BufferArg::from_raw_parts(output.clone(), out.len_f32),
+            spans_arg(),
             columns,
-            past,
             window,
             vectors,
             q_heads,
@@ -944,14 +982,15 @@ fn few_rows_probs_kernel<N: Size>(
     q: &[Vector<f32, N>],
     k: &[Vector<f32, N>],
     probs: &mut [f32],
+    spans: &[u32],
     columns: usize,
-    past: usize,
     window: usize,
     #[comptime] vectors: usize,
     #[comptime] q_heads: usize,
     #[comptime] kv_heads: usize,
     scale: f32,
 ) {
+    let past = spans[2] as usize;
     let h = CUBE_POS_X as usize;
     let row = CUBE_POS_Y as usize;
     let kh = h / (q_heads / kv_heads);
@@ -1006,13 +1045,14 @@ fn few_rows_values_kernel<N: Size>(
     probs: &[f32],
     v: &[Vector<f32, N>],
     out: &mut [Vector<f32, N>],
+    spans: &[u32],
     columns: usize,
-    past: usize,
     window: usize,
     #[comptime] vectors: usize,
     #[comptime] q_heads: usize,
     #[comptime] kv_heads: usize,
 ) {
+    let past = spans[2] as usize;
     let tid = UNIT_POS as usize;
     let (lane, share) = (tid % OUT_THREADS, tid / OUT_THREADS);
     let c = CUBE_POS_X as usize * OUT_THREADS + lane;
@@ -1107,16 +1147,23 @@ fn rmsnorm_into_kernel(
     cos: &[f32],
     sin: &[f32],
     output: &mut [f32],
+    spans: &[u32],
     rows: usize,
-    offset: usize,
+    width: usize,
+    past_at: usize,
     #[comptime] hidden: usize,
     #[comptime] heads: usize,
     #[comptime] rotate: bool,
+    #[comptime] follows: bool,
     eps: f32,
 ) {
     let row = cube_row();
     if row >= rows {
         terminate!();
+    }
+    let mut offset = 0;
+    if follows {
+        offset = spans[past_at] as usize * width;
     }
     let start = row * hidden;
     let inv = inverse_rms(x, start, hidden, eps);
