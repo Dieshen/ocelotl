@@ -16,8 +16,9 @@ use ocelotl_core::Result;
 use super::Client;
 use super::decoder_ops::{cell_count, cell_dim};
 
-/// Threads in a workgroup, and the `rows x columns x inner` block it computes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Threads in a workgroup, and the `rows x columns` of output it computes,
+/// `inner` values of the inner dimension at a time.
+#[derive(Clone, Copy)]
 pub(super) struct Block {
     threads: u32,
     rows: usize,
@@ -25,45 +26,34 @@ pub(super) struct Block {
     inner: usize,
 }
 
-/// Largest first. llama.cpp's sizes for these cards (`l_warptile`, `m_warptile`
-/// and `s_warptile` in ggml-vulkan.cpp, b11606).
-const BLOCKS: [Block; 3] = [
-    Block {
-        threads: 256,
-        rows: 256,
-        cols: 128,
-        inner: 64,
-    },
-    Block {
-        threads: 256,
-        rows: 128,
-        cols: 128,
-        inner: 64,
-    },
-    Block {
-        threads: 128,
-        rows: 64,
-        cols: 64,
-        inner: 64,
-    },
-];
+/// The first is for more than [`SHORT_ROWS`] rows. On an RTX 4080 SUPER it is
+/// faster than llama.cpp's 256x128 for every matrix of Gemma4 at 512 and at 1,024
+/// rows: a 2560x512 matrix makes 16 of those, for 80 cores.
+const BLOCK: Block = Block {
+    threads: 256,
+    rows: 64,
+    cols: 128,
+    inner: 64,
+};
+const SHORT_BLOCK: Block = Block {
+    threads: 256,
+    rows: SHORT_ROWS,
+    cols: 64,
+    inner: 128,
+};
+const SHORT_ROWS: usize = 32;
 
-/// The largest block that `rows` rows fill, or the smallest one there is.
-/// `None` where the device has no workgroup matrices of f16.
+/// The block for a product of `rows` rows. `None` where the device has no
+/// workgroup matrices of f16 in that size.
 pub(super) fn block_for(client: &Client, rows: usize) -> Option<Block> {
     let matmul = &client.features().matmul;
-    if !matmul.cmma_tensor_addressing {
-        return None;
-    }
-    let runs = |block: &Block| matmul.cube_mma.iter().any(|config| fits(config, block));
-    let mut usable = BLOCKS.iter().copied().filter(runs).collect::<Vec<_>>();
-    let smallest = usable.pop()?;
-    Some(
-        usable
-            .into_iter()
-            .find(|block| rows >= block.rows)
-            .unwrap_or(smallest),
-    )
+    let block = if rows > SHORT_ROWS {
+        BLOCK
+    } else {
+        SHORT_BLOCK
+    };
+    let runs = matmul.cube_mma.iter().any(|config| fits(config, &block));
+    (matmul.cmma_tensor_addressing && runs).then_some(block)
 }
 
 fn fits(config: &CubeMmaConfig, block: &Block) -> bool {

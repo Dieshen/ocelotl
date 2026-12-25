@@ -1,4 +1,4 @@
-//! The f16 tensor-core linear for CUDA: blocks of 4x4 tiles per plane, operands
+//! The f16 tensor-core linear for CUDA: blocks of 2x4 tiles per plane, operands
 //! staged through shared memory, as llama.cpp's cooperative-matrix shader does.
 //!
 //! The one-tile kernel in the parent module is what Vulkan runs. This one is
@@ -171,9 +171,10 @@ pub(super) fn run_linear_cmma_f16(
 ) -> Result<()> {
     let client = &weight.client;
     let plane = client.properties().hardware.plane_size_max;
-    // A short input gets a block no taller than it needs.
+    // At most 64 rows: with blocks of 128, small matrices made fewer than the GPU
+    // has cores. A short input gets a block no taller than it needs.
     let tiles = rows.div_ceil(CMMA_TILE).next_power_of_two();
-    let (row_planes, row_tiles) = (tiles.div_ceil(4).min(2), tiles.min(4));
+    let (row_planes, row_tiles) = (tiles.div_ceil(2).min(2), tiles.min(2));
     let block_rows = row_planes * row_tiles * CMMA_TILE;
     let block_cols = CMMA_COL_PLANES * CMMA_COL_TILES * CMMA_TILE;
     let (bias_handle, bias_len, has_bias) = match bias_buf {
