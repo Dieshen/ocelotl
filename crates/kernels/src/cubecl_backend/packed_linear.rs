@@ -20,12 +20,13 @@ use super::{
     CmmaF16Weight, CubeClKernelBackend, WgpuDeviceBuffer, cmma_f16_fits, cubecl_wgpu_err,
     gpu_device, run_linear_cmma_f16, run_linear_d_wgpu,
 };
-use crate::DeviceLinear;
+use crate::{DeviceLinear, DeviceTensor, KernelBackend};
 
 /// A block format the GPU can unpack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackedFormat {
     Q4K,
+    Q5K,
     Q6K,
     Q8_0,
 }
@@ -33,7 +34,7 @@ pub enum PackedFormat {
 impl PackedFormat {
     fn block_elements(self) -> usize {
         match self {
-            Self::Q4K | Self::Q6K => 256,
+            Self::Q4K | Self::Q5K | Self::Q6K => 256,
             Self::Q8_0 => 32,
         }
     }
@@ -41,6 +42,7 @@ impl PackedFormat {
     fn block_bytes(self) -> usize {
         match self {
             Self::Q4K => 144,
+            Self::Q5K => 176,
             Self::Q6K => 210,
             Self::Q8_0 => 34,
         }
@@ -50,6 +52,7 @@ impl PackedFormat {
     pub fn kind(self) -> &'static str {
         match self {
             Self::Q4K => "gpu-packed-q4_k",
+            Self::Q5K => "gpu-packed-q5_k",
             Self::Q6K => "gpu-packed-q6_k",
             Self::Q8_0 => "gpu-packed-q8_0",
         }
@@ -91,9 +94,7 @@ impl CubeClKernelBackend {
                 data.len()
             )));
         }
-        let mut bytes = data.to_vec();
-        // A word to spare: `packed_rows` reads four bytes from any offset.
-        bytes.resize(data.len().next_multiple_of(4) + 4, 0);
+        let bytes = whole_words(data);
         let client = gpu_device().client();
         let tensor_core = self.allow_cmma && cmma_f16_fits(&client, out_features, in_features);
         let handle = client.create_from_slice(&bytes);
@@ -110,6 +111,53 @@ impl CubeClKernelBackend {
             },
         ))
     }
+
+    /// Upload `values` values as GGUF blocks and unpack them on the device to
+    /// f32, times `scale`. For rows of a table that stays on the host: the
+    /// blocks are a seventh of the f32 values' size or less, and most of the
+    /// time of an upload is in copying it.
+    pub fn upload_packed(
+        &self,
+        format: PackedFormat,
+        data: &[u8],
+        values: usize,
+        scale: f32,
+    ) -> Result<DeviceTensor> {
+        let blocks = values / format.block_elements();
+        if values == 0
+            || values % format.block_elements() != 0
+            || blocks.checked_mul(format.block_bytes()) != Some(data.len())
+        {
+            return Err(cubecl_wgpu_err(format!(
+                "upload_packed: {} bytes for {values} values of {format:?}",
+                data.len()
+            )));
+        }
+        let bytes = whole_words(data);
+        let client = gpu_device().client();
+        let packed = PackedWeight {
+            handle: client.create_from_slice(&bytes),
+            client,
+            words: bytes.len() / 4,
+            format,
+            tensor_core: false,
+        };
+        let out = self.alloc(values)?;
+        super::decoder_ops::resident("upload_packed", "out", &out)?
+            .set_handle(unpack::<f32>(&packed, values)?);
+        self.scale_inplace_d(&out, scale)?;
+        Ok(out)
+    }
+}
+
+/// `data` as whole `u32`s and one to spare: `packed_rows` reads four bytes from
+/// any offset.
+fn whole_words(data: &[u8]) -> Vec<u8> {
+    let len = data.len().next_multiple_of(4) + 4;
+    let mut bytes = Vec::with_capacity(len);
+    bytes.extend_from_slice(data);
+    bytes.resize(len, 0);
+    bytes
 }
 
 #[cube]
@@ -143,13 +191,16 @@ pub(super) fn half_from_bits(bits: u32) -> f32 {
     }
 }
 
+/// Q4_K, or Q5_K with `fifth`, which keeps each value's fifth bit in 32 bytes
+/// between the scales and the nibbles.
 #[cube(launch_unchecked)]
-fn unpack_q4_k<F: Float>(data: &[u32], out: &mut [F]) {
+fn unpack_q4_or_q5_k<F: Float>(data: &[u32], out: &mut [F], #[comptime] fifth: bool) {
     let pos = ABSOLUTE_POS;
     if pos >= out.len() {
         terminate!();
     }
-    let base = pos / 256 * 144;
+    let (block, nibbles) = comptime!(if fifth { (176usize, 48usize) } else { (144, 16) });
+    let base = pos / 256 * block;
     let i = pos % 256;
     let scales = base + 4;
     let group = i / 32;
@@ -162,8 +213,12 @@ fn unpack_q4_k<F: Float>(data: &[u32], out: &mut [F]) {
         min = (low >> 4) | ((byte_at(data, scales + group) >> 6) << 4);
     }
     // Each 32 bytes hold 64 values: low nibbles first, then high nibbles.
-    let packed = byte_at(data, base + 16 + i / 64 * 32 + i % 32);
-    let quant = (packed >> ((group as u32 % 2) * 4)) & 0x0f;
+    let packed = byte_at(data, base + nibbles + i / 64 * 32 + i % 32);
+    let mut quant = (packed >> ((group as u32 % 2) * 4)) & 0x0f;
+    if fifth {
+        // Bit `group` of the byte that the eight groups' i-th values share.
+        quant |= ((byte_at(data, base + 16 + i % 32) >> group as u32) & 1) << 4;
+    }
     let value = half_at(data, base) * f32::cast_from(scale) * f32::cast_from(quant)
         - half_at(data, base + 2) * f32::cast_from(min);
     out[pos] = F::cast_from(value);
@@ -216,7 +271,10 @@ fn unpack<F: Float + CubeElement>(
         let out = BufferArg::from_raw_parts(dense.clone(), elements);
         match weight.format {
             PackedFormat::Q4K => {
-                unpack_q4_k::launch_unchecked::<F>(client, count, dim, packed, out)
+                unpack_q4_or_q5_k::launch_unchecked::<F>(client, count, dim, packed, out, false)
+            }
+            PackedFormat::Q5K => {
+                unpack_q4_or_q5_k::launch_unchecked::<F>(client, count, dim, packed, out, true)
             }
             PackedFormat::Q6K => {
                 unpack_q6_k::launch_unchecked::<F>(client, count, dim, packed, out)

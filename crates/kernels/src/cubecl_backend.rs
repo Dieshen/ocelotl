@@ -131,6 +131,22 @@ impl CubeClKernelBackend {
             .number_allocs
     }
 
+    /// Wait until the device has done everything asked of it so far, where a long
+    /// queue slows it down: on Vulkan. Elsewhere this does nothing.
+    ///
+    /// Call it every 50 ms or so of queued work. With a whole Gemma4 prompt of
+    /// 214 ms queued at once, an RTX 4080 SUPER (driver 617.14) runs ten times
+    /// slower for seconds at a time; docs/benchmarks/gemma4-gpu.md has the numbers.
+    #[cfg(feature = "_gpu")]
+    pub fn drain_long_queue(&self) -> Result<()> {
+        let client = gpu_device().client();
+        if !client.name().starts_with("wgpu") {
+            return Ok(());
+        }
+        cubecl::future::block_on(client.sync())
+            .map_err(|e| cubecl_wgpu_err(format!("waiting for the device failed: {e:?}")))
+    }
+
     /// Give device memory that nothing uses back to the driver, such as that of
     /// a model that was dropped.
     #[cfg(feature = "_gpu")]

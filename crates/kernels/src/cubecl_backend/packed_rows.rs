@@ -17,6 +17,7 @@ const THREADS: usize = 64;
 const Q4K: u32 = 0;
 const Q6K: u32 = 1;
 const Q8_0: u32 = 2;
+const Q5K: u32 = 3;
 
 /// `out = x · wᵀ`, for `x` of `rows` rows.
 pub(super) fn run_packed_rows(
@@ -39,6 +40,7 @@ pub(super) fn run_packed_rows(
     }
     let (format, unit) = match weight.format {
         PackedFormat::Q4K => (Q4K, 8),
+        PackedFormat::Q5K => (Q5K, 8),
         PackedFormat::Q6K => (Q6K, 16),
         PackedFormat::Q8_0 => (Q8_0, 8),
     };
@@ -84,7 +86,7 @@ fn byte_of(word: u32, index: u32) -> u32 {
 }
 
 /// One cube per output. A unit is the values one step reads together: 8 for
-/// Q4_K and Q8_0, 16 for Q6_K. Threads side by side must read words side by
+/// Q4_K, Q5_K and Q8_0, 16 for Q6_K. Threads side by side must read words side by
 /// side: with a whole Q8_0 block to a thread, a big product took 135 us, not 50.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -106,15 +108,26 @@ fn packed_rows_kernel(
         sums[r] = 0.0;
     }
     for unit in range_stepped(tid, units, THREADS) {
-        if format == Q4K {
+        if format == Q4K || format == Q5K {
             // 36 words: two halves, 12 bytes of 6-bit scales and mins, and 32
             // words of nibbles. Each 8 words hold two groups of 32 values.
-            let base = (output * (k / 256) + unit / 32) * 36;
+            // Q5_K has 8 words more, before the nibbles: bit `g` of byte `i` is
+            // the fifth bit of value `i` in group `g`.
+            let (words, nibbles) = comptime!(if format == Q5K {
+                (44usize, 12usize)
+            } else {
+                (36, 4)
+            });
+            let base = (output * (k / 256) + unit / 32) * words;
             let w = unit % 32;
             let halves = data[base];
             let scale = half_from_bits(halves & 0xffff);
             let min = half_from_bits(halves >> 16);
-            let packed = data[base + 4 + w];
+            let packed = data[base + nibbles + w];
+            let mut fifths = 0u32;
+            if format == Q5K {
+                fifths = data[base + 4 + w % 8];
+            }
             let group = (w / 8 * 2) as u32;
             let at = unit / 32 * 256 + w / 8 * 64 + w % 8 * 4;
             #[unroll]
@@ -133,7 +146,10 @@ fn packed_rows_kernel(
                 let (s, m) = (scale * f32::cast_from(s), min * f32::cast_from(m));
                 #[unroll]
                 for i in 0..4usize {
-                    let q = (packed >> (i as u32 * 8 + high * 4)) & 0x0f;
+                    let mut q = (packed >> (i as u32 * 8 + high * 4)) & 0x0f;
+                    if format == Q5K {
+                        q |= ((fifths >> (i as u32 * 8 + g)) & 1) << 4;
+                    }
                     let value = s * f32::cast_from(q) - m;
                     #[unroll]
                     for r in 0..rows {
