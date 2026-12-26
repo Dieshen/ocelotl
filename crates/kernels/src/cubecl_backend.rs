@@ -131,6 +131,21 @@ impl CubeClKernelBackend {
             .number_allocs
     }
 
+    /// An `[out][in]` f16 weight that is on the device already, for tensor cores.
+    #[cfg(feature = "_gpu")]
+    fn share_as_cmma(
+        &self,
+        handle: cubecl::server::Handle,
+        out_features: usize,
+        in_features: usize,
+    ) -> Option<DeviceLinear> {
+        let client = gpu_device().client();
+        (self.allow_cmma && cmma_f16_fits(&client, out_features, in_features)).then(|| {
+            let weight = CmmaF16Weight { client, handle };
+            DeviceLinear::backend(CMMA_F16_KIND, out_features, in_features, weight)
+        })
+    }
+
     /// Wait until the device has done everything asked of it so far, where a long
     /// queue slows it down: on Vulkan. Elsewhere this does nothing.
     ///

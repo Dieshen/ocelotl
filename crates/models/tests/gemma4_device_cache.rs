@@ -10,7 +10,7 @@
 use std::time::Instant;
 
 use ocelotl_core::TokenId;
-use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend};
+use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend, KernelBackend};
 use ocelotl_loader::inspect_gguf;
 use ocelotl_models::gemma::gemma4::device::Gemma4DeviceModel;
 use ocelotl_models::gemma::{Gemma4Config, load_gemma4_text_model_from_gguf};
@@ -197,6 +197,51 @@ fn written_text_is_what_whole_passes_write() {
 }
 
 /// Tokens written a second, at least `SECONDS` of steady work for each context.
+/// The per-layer gate turns the hidden state to f16 before any norm. A value past
+/// what f16 holds must end as an error, wherever it appears, never as an answer.
+#[test]
+#[ignore = "needs a GPU and a pinned Gemma4 GGUF"]
+fn a_hidden_value_past_f16_is_an_error() {
+    const ROWS: usize = 600;
+    let model = model();
+    let b = model.backend();
+    let tokens = text(ROWS);
+    let layers = model.config().block_count;
+    let run = |plant: Option<(usize, usize, f32)>| {
+        let (mut hidden, prompt) = model.start(&tokens).unwrap();
+        let mut kv = Vec::with_capacity(layers);
+        for index in 0..layers {
+            if let Some((_, row, value)) = plant.filter(|p| p.0 == index) {
+                let mut values = hidden.to_host_owned().unwrap();
+                let width = values.len() / ROWS;
+                values[row * width + 7] = value;
+                hidden = b.upload(&values).unwrap();
+            }
+            let source = model.kv_source(index).and_then(|s: usize| -> Option<&_> {
+                let made: &Option<_> = &kv[s];
+                made.as_ref()
+            });
+            let made = model
+                .layer(index, &hidden, &prompt, source, &mut |_, _| Ok(()))
+                .unwrap();
+            kv.push(made);
+        }
+        model.logits(&hidden, ROWS, ROWS - 1)
+    };
+    assert!(run(None).is_ok());
+    // Below the limit the pass still answers, so the errors come from the size.
+    assert!(run(Some((3, 200, 3.0e4))).is_ok());
+    for value in [1.0e6, -1.0e6] {
+        for (layer, row) in [(0, 0), (3, 200), (16, 10), (23, 599), (30, 599), (41, 599)] {
+            let got = run(Some((layer, row, value)));
+            assert!(
+                got.is_err(),
+                "{value} in layer {layer}, row {row} gave an answer"
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs an idle GPU and the pinned Q4_K_M Gemma4 GGUF"]
 fn cached_decode_timing() {

@@ -39,10 +39,15 @@ const HOST_CHUNK: usize = 8192;
 enum Projection {
     /// As the file packs it.
     Packed(DeviceLinear),
-    /// What the file stores unpacked, in f32 and not in f16 on tensor cores.
-    /// The per-layer gate is one, and it reads the hidden state before any
-    /// normalization, where nothing holds values below f16's 65,504.
+    /// What the file stores unpacked, in f32.
     Dense(RowsWeight),
+    /// What the file stores unpacked, in f16: on tensor cores for more than
+    /// [`FEW_ROWS`] rows, and for fewer on the kernel made for them.
+    ///
+    /// The per-layer gate is one, and it reads the hidden state before any
+    /// normalization, where nothing holds values below f16's 65,504. The largest
+    /// seen is 716. Past the limit the logits are not finite, which is an error.
+    Shared { many: DeviceLinear, few: RowsWeight },
 }
 
 impl Projection {
@@ -50,6 +55,7 @@ impl Projection {
         match self {
             Self::Packed(w) => w.out_features(),
             Self::Dense(w) => w.out_features(),
+            Self::Shared { few, .. } => few.out_features(),
         }
     }
 }
@@ -193,7 +199,7 @@ fn unsupported(what: &str) -> OcelotlError {
 }
 
 /// Place one projection: packed when the model kept it packed, else its dense
-/// `[in][out]` weights as f32.
+/// `[in][out]` weights as f16 where that serves, or as f32.
 fn place_projection(
     backend: &CubeClKernelBackend,
     native: Option<Gemma4NativeProjection>,
@@ -208,12 +214,18 @@ fn place_projection(
             p.output_features,
             p.input_features,
         )?),
-        None => Projection::Dense(backend.place_rows_weight(
-            &transpose_2d(dense_in_by_out, in_features, out_features),
-            in_features,
-            out_features,
-            Precision::F32,
-        )?),
+        None => {
+            let weight = transpose_2d(dense_in_by_out, in_features, out_features);
+            match backend.place_many_and_few(&weight, in_features, out_features)? {
+                Some((many, few)) => Projection::Shared { many, few },
+                None => Projection::Dense(backend.place_rows_weight(
+                    &weight,
+                    in_features,
+                    out_features,
+                    Precision::F32,
+                )?),
+            }
+        }
     })
 }
 
@@ -729,6 +741,10 @@ fn project(
     match w {
         Projection::Packed(w) => b.linear_placed_d(x, rows, w, None, &out)?,
         Projection::Dense(w) => b.linear_rows_d(x, w, &out)?,
+        Projection::Shared { many, .. } if rows > FEW_ROWS => {
+            b.linear_placed_d(x, rows, many, None, &out)?
+        }
+        Projection::Shared { few, .. } => b.linear_rows_d(x, few, &out)?,
     }
     Ok(out)
 }

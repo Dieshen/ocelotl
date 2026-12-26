@@ -457,6 +457,26 @@ impl CubeClKernelBackend {
         })
     }
 
+    /// Upload a `[out][in]` weight once as f16, for two kernels: tensor cores for
+    /// many rows, and [`Self::linear_rows_d`] for a few. `None` where the device
+    /// has no f16 tensor cores for it or f16 cannot hold a weight.
+    ///
+    /// The first turns its input to f16 too, so an input past 65,504 becomes
+    /// infinite. The caller has to rule that out or notice it.
+    pub fn place_many_and_few(
+        &self,
+        weight_out_by_in: &[f32],
+        in_features: usize,
+        out_features: usize,
+    ) -> Result<Option<(crate::DeviceLinear, RowsWeight)>> {
+        let few =
+            self.place_rows_weight(weight_out_by_in, in_features, out_features, Precision::F16)?;
+        let many = (few.precision == Precision::F16)
+            .then(|| self.share_as_cmma(few.handle.clone(), out_features, in_features))
+            .flatten();
+        Ok(many.map(|many| (many, few)))
+    }
+
     /// Upload raw GGUF `block_q8_0` rows, kept in 8 bits on the device.
     pub fn place_rows_q8_0(
         &self,
