@@ -27,8 +27,11 @@ pub const MAX_PREFILL_ROWS: usize = 1536;
 /// The output matrix is unpacked this many token rows at a time, so its
 /// transient dense form stays a fraction of the whole table.
 const LM_HEAD_ROWS: usize = 32_768;
-/// Up to this many rows, all parts of the output matrix run before any is read.
-const HEAD_TOGETHER_ROWS: usize = 8;
+/// Up to this many rows, all parts of the output matrix run before any is read,
+/// all layers are queued at once, and embeddings are unpacked on the CPU.
+const FEW_ROWS: usize = 8;
+/// Layers of more rows than that queued before waiting for the GPU.
+const LAYERS_QUEUED: usize = 7;
 /// Logits one CPU task takes.
 const HOST_CHUNK: usize = 8192;
 
@@ -170,6 +173,8 @@ pub struct Gemma4DeviceModel {
     per_layer_model_proj: Projection,
     per_layer_proj_norm: DeviceTensor,
     rope_freqs: Vec<f32>,
+    /// Global and window tables for texts of up to [`MAX_PREFILL_ROWS`].
+    prefill_ropes: (HostRope, HostRope),
     output_norm: DeviceTensor,
     lm_head: Vec<Projection>,
 }
@@ -321,13 +326,18 @@ impl Gemma4DeviceModel {
             .iter()
             .map(|bits| f32::from_bits(u32::from(*bits) << 16))
             .collect();
+        let token_embd_rows = native
+            .token_embd_rows
+            .ok_or_else(|| unsupported("a dense token embedding"))?;
+        let per_layer_token_embd_rows = native
+            .per_layer_token_embd_rows
+            .ok_or_else(|| unsupported("a dense per-layer token embedding"))?;
+        row_format(&token_embd_rows)?;
+        row_format(&per_layer_token_embd_rows)?;
         Ok(Self {
-            token_embd_rows: native
-                .token_embd_rows
-                .ok_or_else(|| unsupported("a dense token embedding"))?,
-            per_layer_token_embd_rows: native
-                .per_layer_token_embd_rows
-                .ok_or_else(|| unsupported("a dense per-layer token embedding"))?,
+            token_embd_rows,
+            per_layer_token_embd_rows,
+            prefill_ropes: host_ropes(&config, &weights.rope_freqs, MAX_PREFILL_ROWS)?,
             per_layer_model_proj: Projection::Dense(b.place_rows_weight(
                 &per_layer_proj,
                 h,
@@ -383,6 +393,7 @@ impl Gemma4DeviceModel {
                 .and_then(|source| kv[source].as_ref());
             let produced = self.layer(index, &hidden, &prompt, source, &mut |_, _| Ok(()))?;
             kv.push(produced);
+            self.limit_queue(index, tokens.len())?;
         }
         self.logits(&hidden, tokens.len(), first_position)
     }
@@ -416,7 +427,7 @@ impl Gemma4DeviceModel {
                     .transpose()
             })
             .collect::<Result<_>>()?;
-        let (global_rope, window_rope) = self.host_ropes(capacity)?;
+        let (global_rope, window_rope) = host_ropes(&self.config, &self.rope_freqs, capacity)?;
         Ok(Gemma4DeviceCache {
             len: 0,
             capacity,
@@ -450,6 +461,7 @@ impl Gemma4DeviceModel {
                 let held = self.layers[index].kv_source.unwrap_or(index);
                 let kv = cache.layers[held].as_ref();
                 self.layer(index, &hidden, &prompt, kv, &mut |_, _| Ok(()))?;
+                self.limit_queue(index, part.len())?;
             }
             past += part.len();
             last = Some((hidden, part.len()));
@@ -460,34 +472,20 @@ impl Gemma4DeviceModel {
         Ok(logits)
     }
 
-    /// The tables of the global and of the sliding-window layers.
-    fn host_ropes(&self, positions: usize) -> Result<(HostRope, HostRope)> {
-        let cfg = &self.config;
-        let rope = |head_dim: usize, theta, factors| -> Result<HostRope> {
-            let (cos, sin) = rope_tables_ggml(head_dim, positions, theta, factors)?;
-            Ok(HostRope {
-                half: head_dim / 2,
-                cos,
-                sin,
-            })
-        };
-        // Global layers use rope_freqs, SWA layers none, as llama.cpp does.
-        Ok((
-            rope(
-                cfg.attention_key_length,
-                cfg.rope_freq_base,
-                Some(self.rope_freqs.as_slice()),
-            )?,
-            rope(cfg.attention_key_length_swa, cfg.rope_freq_base_swa, None)?,
-        ))
+    /// Keep the GPU's queue short after layer `index` of a pass over `rows`.
+    fn limit_queue(&self, index: usize, rows: usize) -> Result<()> {
+        if rows > FEW_ROWS && (index + 1) % LAYERS_QUEUED == 0 {
+            self.backend.drain_long_queue()?;
+        }
+        Ok(())
     }
 
     /// The scaled token embeddings and the state every layer reads, for a text
-    /// that starts with `tokens`.
+    /// that starts with `tokens`, at most [`MAX_PREFILL_ROWS`].
     #[doc(hidden)]
     pub fn start(&self, tokens: &[TokenId]) -> Result<(DeviceTensor, DevicePrompt)> {
-        let (global, window) = self.host_ropes(tokens.len())?;
-        self.start_after(tokens, 0, (&global, &window))
+        let (global, window) = &self.prefill_ropes;
+        self.start_after(tokens, 0, (global, window))
     }
 
     fn start_after(
@@ -500,11 +498,7 @@ impl Gemma4DeviceModel {
         let b = &self.backend;
         let (rows, h) = (tokens.len(), cfg.embedding_length);
         let epl = cfg.embedding_length_per_layer_input;
-        let hidden = b.upload(&scaled_rows(
-            &self.token_embd_rows,
-            tokens,
-            (h as f32).sqrt(),
-        )?)?;
+        let hidden = scaled_rows(b, &self.token_embd_rows, tokens, (h as f32).sqrt())?;
 
         let width = cfg.block_count * epl;
         let projected = project(b, &hidden, rows, &self.per_layer_model_proj)?;
@@ -517,11 +511,8 @@ impl Gemma4DeviceModel {
             cfg.rms_norm_eps,
             &per_layer_inputs,
         )?;
-        let token_inputs = b.upload(&scaled_rows(
-            &self.per_layer_token_embd_rows,
-            tokens,
-            (epl as f32).sqrt(),
-        )?)?;
+        let table = &self.per_layer_token_embd_rows;
+        let token_inputs = scaled_rows(b, table, tokens, (epl as f32).sqrt())?;
         b.add_scale_inplace_d(&per_layer_inputs, &token_inputs, 1.0 / 2.0_f32.sqrt())?;
 
         let rope = |host: &HostRope| -> Result<RopeTables> {
@@ -686,7 +677,7 @@ impl Gemma4DeviceModel {
         let mut column = 0;
         // Waiting for each part before asking for the next leaves the GPU idle,
         // but the parts of many rows are too big to hold together.
-        let together = if scored <= HEAD_TOGETHER_ROWS {
+        let together = if scored <= FEW_ROWS {
             self.lm_head.len()
         } else {
             1
@@ -742,19 +733,62 @@ fn project(
     Ok(out)
 }
 
-/// The tokens' rows of a packed embedding table, times `scale`.
-fn scaled_rows(table: &GgufQuantizedRows, tokens: &[TokenId], scale: f32) -> Result<Vec<f32>> {
-    let width = table.row_len();
-    let mut out = vec![0.0_f32; tokens.len() * width];
-    out.par_chunks_mut(width)
-        .zip(tokens)
-        .try_for_each(|(dst, token)| -> Result<()> {
-            let mut row = Vec::with_capacity(width);
-            table.dequantize_row_into(token.0 as usize, &mut row)?;
-            for (d, v) in dst.iter_mut().zip(row) {
-                *d = v * scale;
-            }
-            Ok(())
-        })?;
-    Ok(out)
+/// The tables of the global and of the sliding-window layers.
+fn host_ropes(
+    cfg: &Gemma4Config,
+    rope_freqs: &[f32],
+    positions: usize,
+) -> Result<(HostRope, HostRope)> {
+    let rope = |head_dim: usize, theta, factors| -> Result<HostRope> {
+        let (cos, sin) = rope_tables_ggml(head_dim, positions, theta, factors)?;
+        Ok(HostRope {
+            half: head_dim / 2,
+            cos,
+            sin,
+        })
+    };
+    // Global layers use rope_freqs, SWA layers none, as llama.cpp does.
+    Ok((
+        rope(
+            cfg.attention_key_length,
+            cfg.rope_freq_base,
+            Some(rope_freqs),
+        )?,
+        rope(cfg.attention_key_length_swa, cfg.rope_freq_base_swa, None)?,
+    ))
+}
+
+fn row_format(table: &GgufQuantizedRows) -> Result<PackedFormat> {
+    match table.tensor_type() {
+        GgmlTensorType::Q4K => Ok(PackedFormat::Q4K),
+        GgmlTensorType::Q5K => Ok(PackedFormat::Q5K),
+        GgmlTensorType::Q6K => Ok(PackedFormat::Q6K),
+        GgmlTensorType::Q8_0 => Ok(PackedFormat::Q8_0),
+        other => Err(unsupported(&format!("an embedding table of {other:?}"))),
+    }
+}
+
+/// The tokens' rows of a packed embedding table, times `scale`. Many travel
+/// packed: unpacked, those of 1,024 tokens are 55 MB and took 25 ms to upload.
+/// A few are unpacked here, which saves a written token two launches.
+fn scaled_rows(
+    b: &CubeClKernelBackend,
+    table: &GgufQuantizedRows,
+    tokens: &[TokenId],
+    scale: f32,
+) -> Result<DeviceTensor> {
+    if tokens.len() <= FEW_ROWS {
+        let mut values = Vec::with_capacity(tokens.len() * table.row_len());
+        for token in tokens {
+            table.dequantize_row_into(token.0 as usize, &mut values)?;
+        }
+        values.iter_mut().for_each(|v| *v *= scale);
+        return b.upload(&values);
+    }
+    let mut packed = Vec::with_capacity(table.byte_len() / table.row_count() * tokens.len());
+    for token in tokens {
+        packed.extend_from_slice(table.row_bytes(token.0 as usize)?);
+    }
+    let values = tokens.len() * table.row_len();
+    b.upload_packed(row_format(table)?, &packed, values, scale)
 }
