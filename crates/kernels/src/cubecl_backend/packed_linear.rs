@@ -322,12 +322,12 @@ fn unpack<F: Float + CubeElement>(
         let packed = BufferArg::from_raw_parts(weight.handle.clone(), weight.words);
         let out = BufferArg::from_raw_parts(dense.clone(), vectors);
         match weight.format {
-            PackedFormat::Q4K => {
-                unpack_q4_or_q5_k::launch_unchecked::<F>(client, count, dim, LANES, packed, out, times, false)
-            }
-            PackedFormat::Q5K => {
-                unpack_q4_or_q5_k::launch_unchecked::<F>(client, count, dim, LANES, packed, out, times, true)
-            }
+            PackedFormat::Q4K => unpack_q4_or_q5_k::launch_unchecked::<F>(
+                client, count, dim, LANES, packed, out, times, false,
+            ),
+            PackedFormat::Q5K => unpack_q4_or_q5_k::launch_unchecked::<F>(
+                client, count, dim, LANES, packed, out, times, true,
+            ),
             PackedFormat::Q6K => {
                 unpack_q6_k::launch_unchecked::<F>(client, count, dim, LANES, packed, out, times)
             }

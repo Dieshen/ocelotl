@@ -45,10 +45,10 @@ mod packed_rows;
 mod staged_linear;
 #[cfg(feature = "cubecl-cuda")]
 use staged_linear::run_linear_cmma_f16;
-#[cfg(all(feature = "_gpu", not(feature = "cubecl-cuda")))]
-mod workgroup_linear;
 #[cfg(feature = "_gpu")]
 mod transducer_gpu;
+#[cfg(all(feature = "_gpu", not(feature = "cubecl-cuda")))]
+mod workgroup_linear;
 #[cfg(feature = "_gpu")]
 #[cfg(feature = "_gpu")]
 pub use encoder_ops::{Precision, RowsWeight, TextSpans};
