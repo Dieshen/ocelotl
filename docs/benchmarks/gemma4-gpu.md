@@ -36,6 +36,8 @@ which agree, and one on Vulkan; llama.cpp not measured):
 | ocelotl, Vulkan | 30.0 | 28.2 | 25.0 |
 | ocelotl, ROCm | 24.6 | 23.8 | 21.9 |
 | ocelotl, ROCm, before 805029e (two runs, the lower) | 17.7 | 14.2 | 15.4 |
+| ocelotl, Vulkan, 4119c84 (two runs) | 29.7 | 28.0 | 24.8 |
+| ocelotl, ROCm, 4119c84 (two runs, the lower) | 24.9 | 24.1 | 22.2 |
 
 - **Never pass a launch a number that changes with every token.** On ROCm CubeCL keeps a device buffer for each
   distinct set of arguments, up to 4,096 of them, and every small allocation searches past them. The position
@@ -57,10 +59,10 @@ which agree, and one on Vulkan; llama.cpp not measured):
 
 **llama.cpp is 1.6 times as fast on CUDA and 1.8 times on Vulkan.** It ran with flash attention off. Q8_0
 read as fast as Q4_K_M at 1b7c096 and was not timed since. The logits are bit-identical to 9966149's on all
-16 gate chunks, for both files on both runtimes. AMD cards have not been timed with these changes.
+16 gate chunks, for both files on both runtimes. On an RX 6600 prompts are as fast as before:
+65 tokens/s on ROCm and 113 on Vulkan, two runs of 60 s each at c0bf64c and at d570107.
 
-On Vulkan two passes over the same prompt can differ in the last digits: see
-[known issues](../known-issues.md).
+On Vulkan a pass is now and then slightly wrong: see [known issues](../known-issues.md).
 
 - At 22fcbc4 peak VRAM above idle was about 4.8 GB on CUDA and 4.9 GB on Vulkan. The weights alone are
   2.8 GB. llama.cpp CUDA used 3.8 GB in its `llama-perplexity` gate run.
