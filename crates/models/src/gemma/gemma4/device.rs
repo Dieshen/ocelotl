@@ -28,7 +28,7 @@ pub const MAX_PREFILL_ROWS: usize = 1536;
 /// transient dense form stays a fraction of the whole table.
 const LM_HEAD_ROWS: usize = 32_768;
 /// Up to this many rows, all parts of the output matrix run before any is read,
-/// and all layers are queued at once.
+/// all layers are queued at once, and embeddings are unpacked on the CPU.
 const FEW_ROWS: usize = 8;
 /// Layers of more rows than that queued before waiting for the GPU.
 const LAYERS_QUEUED: usize = 7;
@@ -768,14 +768,23 @@ fn row_format(table: &GgufQuantizedRows) -> Result<PackedFormat> {
     }
 }
 
-/// The tokens' rows of a packed embedding table, times `scale`. They travel
+/// The tokens' rows of a packed embedding table, times `scale`. Many travel
 /// packed: unpacked, those of 1,024 tokens are 55 MB and took 25 ms to upload.
+/// A few are unpacked here, which saves a written token two launches.
 fn scaled_rows(
     b: &CubeClKernelBackend,
     table: &GgufQuantizedRows,
     tokens: &[TokenId],
     scale: f32,
 ) -> Result<DeviceTensor> {
+    if tokens.len() <= FEW_ROWS {
+        let mut values = Vec::with_capacity(tokens.len() * table.row_len());
+        for token in tokens {
+            table.dequantize_row_into(token.0 as usize, &mut values)?;
+        }
+        values.iter_mut().for_each(|v| *v *= scale);
+        return b.upload(&values);
+    }
     let mut packed = Vec::with_capacity(table.byte_len() / table.row_count() * tokens.len());
     for token in tokens {
         packed.extend_from_slice(table.row_bytes(token.0 as usize)?);
