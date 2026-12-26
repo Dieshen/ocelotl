@@ -1,6 +1,6 @@
 # Gemma4 on the GPU: speed and memory
 
-*Measured 2026-12-22 to 24. RTX 4080 SUPER 16 GB (driver 617.14), i9-14900KF, Windows 11, CubeCL 0.10
+*Measured 2026-12-22 to 26. RTX 4080 SUPER 16 GB (driver 617.14), i9-14900KF, Windows 11, CubeCL 0.10
 up to 22fcbc4 and 0.11.4 from 9af42e9,
 unsloth `gemma-4-E4B-it-Q4_K_M.gguf` and `-Q8_0.gguf` (SHA-256 in `fixtures/gemma4/llama_cpp_reference.json`).*
 
@@ -52,12 +52,15 @@ which agree, and one on Vulkan; llama.cpp not measured):
 | llama.cpp b11606 CUDA | 9,864 | 400 prompts, 41 s |
 | llama.cpp b11606 Vulkan, NVIDIA's own matrix extension | 9,216 | 350 prompts, 39 s |
 | llama.cpp b11606 Vulkan, `VK_KHR_cooperative_matrix` only | 6,697 | 250 prompts, 38 s |
-| **ocelotl, CUDA** (1b7c096) | **4,730** | one run of 60 s |
-| **ocelotl, Vulkan** (1b7c096) | **2,050** | one run of 60 s |
+| **ocelotl, CUDA** (d570107) | **6,031 and 6,086** | two runs of 60 s |
+| **ocelotl, Vulkan** (abb7b88, the same kernels) | **4,993 to 5,244** | seven runs of 120 s |
 
-**llama.cpp is 2.1 times as fast on CUDA and 4.5 times on Vulkan.** Q8_0 reads as fast as Q4_K_M here: 4,726
-and 2,056.
-llama.cpp ran with flash attention off.
+**llama.cpp is 1.6 times as fast on CUDA and 1.8 times on Vulkan.** It ran with flash attention off. Q8_0
+read as fast as Q4_K_M at 1b7c096 and was not timed since. The logits are bit-identical to 9966149's on all
+16 gate chunks, for both files on both runtimes. AMD cards have not been timed with these changes.
+
+On Vulkan two passes over the same prompt can differ in the last digits: see
+[known issues](../known-issues.md).
 
 - At 22fcbc4 peak VRAM above idle was about 4.8 GB on CUDA and 4.9 GB on Vulkan. The weights alone are
   2.8 GB. llama.cpp CUDA used 3.8 GB in its `llama-perplexity` gate run.
@@ -73,6 +76,7 @@ llama.cpp ran with flash attention off.
 | attention as scores, softmax and values (22fcbc4) | 3,658 | 1,832 |
 | CubeCL 0.11.4 (9af42e9), two runs | 3,957 and 4,034 | 1,875 and 1,892 |
 | fused small operations and new kernels for the unpacked projections (1b7c096) | 4,730 | 2,050 |
+| workgroup matrices and a short queue on Vulkan, embeddings sent packed, smaller blocks, faster unpacking (d570107) | 6,059 | 5,187 |
 
 The CubeCL row was measured on a quieter machine: the same session gave 22fcbc4 3,912 to 3,994 on CUDA and
 about 1,895 on Vulkan. So the CubeCL move changed the speed by a few percent at most.
@@ -80,22 +84,21 @@ about 1,895 on Vulkan. So the CubeCL move changed the speed by a few percent at 
 A layer's attention at 1,024 rows went from 1.6 to 0.3 ms with a window of 512, and from 4.4 to 0.6 ms
 without one. The old kernel recomputed every softmax weight for every output column.
 
-## Why Vulkan keeps the slower kernel
+## Vulkan slows down when its queue is deep
 
-On CUDA a plane computes 4x4 output tiles and reads its operands from shared memory. On Vulkan the same
-kernel is faster at first, then stalls:
+Queue a whole prompt at once and, after about ten seconds of steady work, the device runs about ten times
+slower for seconds at a time. Waiting for it every seven layers (`drain_long_queue`) prevents most of that:
 
-| Vulkan, whole model, 60 s, before the changes above | average tokens/s | slowest pass |
+| Vulkan, 1,024-token prompt, development build, 60 s | whole prompt queued | waiting during the prompt |
 |---|---:|---:|
-| one tile per plane (used) | 1,599 | 687 ms |
-| 4x4 tiles, loaded straight from the buffers | 1,395 | 2,811 ms |
-| 4x4 tiles, staged through shared memory | 917 | 2,580 ms |
+| matrices per workgroup, `VK_NV_cooperative_matrix2` | 1,046 | 3,350 to 3,710 |
+| one tile per plane, `VK_KHR_cooperative_matrix` | about 2,000 | about 2,000 |
 
-After 8 to 13 s of steady work a single product goes from about 1.5 ms to 19 ms, for 3 to 14 s at a time.
-Memory-controller load rises from 15% to 87% while clocks, power limits and PCIe traffic stay normal. The
-results stay correct, so no accuracy check sees it. llama.cpp shows the same thing, milder, when it is
-limited to `VK_KHR_cooperative_matrix`, the extension CubeCL uses: 0.5 s stalls from 13 s on, and none
-with NVIDIA's own extension. The cause inside the driver is not known.
+- CUDA does not slow down, and waiting costs it about 2%, so it does not wait.
+- An earlier version of this page blamed the KHR extension, because every faster kernel written with it
+  stalled. The kernel on NVIDIA's own extension stalls the same way when the queue is deep. Faster KHR
+  kernels have not been tried again with a short queue.
+- Why a deep queue does this is not known. Unpacking, memory reuse and a busy desktop were ruled out.
 
 **So judge a GPU kernel on at least 45 s of steady work.** An early version of the faster kernel looked
 twice as fast in a benchmark of a few seconds.

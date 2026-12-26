@@ -526,8 +526,8 @@ impl GgufQuantizedRows {
         self.data.len()
     }
 
-    /// Append row `row`'s `row_len` values to `out`.
-    pub fn dequantize_row_into(&self, row: usize, out: &mut Vec<f32>) -> Result<()> {
+    /// Row `row` as the file packs it.
+    pub fn row_bytes(&self, row: usize) -> Result<&[u8]> {
         if row >= self.row_count {
             return Err(OcelotlError::from(InvalidModelError {
                 path: None,
@@ -536,12 +536,12 @@ impl GgufQuantizedRows {
             }));
         }
         let start = row * self.row_byte_len;
-        dequantize_blocks(
-            self.tensor_type,
-            &self.name,
-            &self.data[start..start + self.row_byte_len],
-            out,
-        )
+        Ok(&self.data[start..start + self.row_byte_len])
+    }
+
+    /// Append row `row`'s `row_len` values to `out`.
+    pub fn dequantize_row_into(&self, row: usize, out: &mut Vec<f32>) -> Result<()> {
+        dequantize_blocks(self.tensor_type, &self.name, self.row_bytes(row)?, out)
     }
 }
 

@@ -47,6 +47,8 @@ mod staged_linear;
 use staged_linear::run_linear_cmma_f16;
 #[cfg(feature = "_gpu")]
 mod transducer_gpu;
+#[cfg(all(feature = "_gpu", not(feature = "cubecl-cuda")))]
+mod workgroup_linear;
 #[cfg(feature = "_gpu")]
 #[cfg(feature = "_gpu")]
 pub use encoder_ops::{Precision, RowsWeight, TextSpans};
@@ -127,6 +129,22 @@ impl CubeClKernelBackend {
             .memory_report(cubecl::MemoryScope::CurrentStream)
             .usage()
             .number_allocs
+    }
+
+    /// Wait until the device has done everything asked of it so far, where a long
+    /// queue slows it down: on Vulkan. Elsewhere this does nothing.
+    ///
+    /// Call it every 50 ms or so of queued work. With a whole Gemma4 prompt of
+    /// 214 ms queued at once, an RTX 4080 SUPER (driver 617.14) runs ten times
+    /// slower for seconds at a time; docs/benchmarks/gemma4-gpu.md has the numbers.
+    #[cfg(feature = "_gpu")]
+    pub fn drain_long_queue(&self) -> Result<()> {
+        let client = gpu_device().client();
+        if !client.name().starts_with("wgpu") {
+            return Ok(());
+        }
+        cubecl::future::block_on(client.sync())
+            .map_err(|e| cubecl_wgpu_err(format!("waiting for the device failed: {e:?}")))
     }
 
     /// Give device memory that nothing uses back to the driver, such as that of
@@ -1712,13 +1730,13 @@ fn run_linear_cmma_f16(
     let plane = client.properties().hardware.plane_size_max;
     let (bias_handle, bias_len, has_bias) = match bias_buf {
         Some(b) => (b.clone_handle(), b.len_f32(), true),
-        None => (
-            client.create_from_slice(f32::as_bytes(&[0.0_f32])),
-            1,
-            false,
-        ),
+        // Never read. Uploading a value for it instead made queueing a Gemma4
+        // prompt on CUDA take 100 ms of CPU time and not 21.
+        None => (x_buf.clone_handle(), 1, false),
     };
     let output = client.empty(rows * out_features * size_of::<f32>());
+    let workgroup = workgroup_linear::block_for(client, rows);
+    // SAFETY: the lengths are the allocated ones, and `padded` is at least `valid`.
     unsafe {
         cast_pad_f16::launch_unchecked(
             client,
@@ -1728,6 +1746,26 @@ fn run_linear_cmma_f16(
             BufferArg::from_raw_parts(x16.clone(), padded),
             valid,
         );
+    }
+    if let Some(block) = workgroup {
+        workgroup_linear::run_gemm_f16_workgroup(
+            client,
+            block,
+            workgroup_linear::Product {
+                x: x16,
+                w: weight.handle.clone(),
+                bias: has_bias.then_some(bias_handle),
+                out: output.clone(),
+                rows,
+                k: in_features,
+                width: out_features,
+            },
+        )?;
+        out_buf.set_handle(output);
+        return Ok(());
+    }
+    // SAFETY: as above.
+    unsafe {
         gemm_f16_cmma::launch_unchecked(
             client,
             CubeCount::Static(

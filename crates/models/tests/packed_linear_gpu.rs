@@ -105,6 +105,26 @@ fn run(
             );
         }
     }
+    // Rows of the table itself, picked out of order.
+    let picked = [n - 1, 0, 3, 3];
+    let packed: Vec<u8> = picked
+        .iter()
+        .flat_map(|row| rows.row_bytes(*row).unwrap().to_vec())
+        .collect();
+    let scale = 1.5;
+    let got = gpu
+        .upload_packed(format, &packed, picked.len() * k, scale)
+        .unwrap();
+    let got = got.to_host_owned().unwrap();
+    assert_eq!(got.len(), picked.len() * k);
+    for (got, row) in got.chunks_exact(k).zip(picked) {
+        for (got, want) in got.iter().zip(&want[row * k..]) {
+            let error = (got - want * scale).abs();
+            // These are never f16.
+            let limit = 4.0 * f32::EPSILON * peak * scale;
+            assert!(error <= limit, "{format:?} rows: {error} of {peak}");
+        }
+    }
     println!("{format:?} {n}x{k}: worst error {worst:e}, largest weight {peak:e}");
     assert!(worst <= limit * peak, "{format:?}: {worst} of {peak}");
 }
@@ -140,6 +160,8 @@ fn packed_weights_unpack_as_the_loader_dequantizes_them() {
     let (n, k) = (80, 1024);
     let q4 = blocks(n * k / 256, 144, &[0, 2], 1);
     check(PackedFormat::Q4K, GgmlTensorType::Q4K, q4, n, k);
+    let q5 = blocks(n * k / 256, 176, &[0, 2], 4);
+    check(PackedFormat::Q5K, GgmlTensorType::Q5K, q5, n, k);
     let q6 = blocks(n * k / 256, 210, &[208], 2);
     check(PackedFormat::Q6K, GgmlTensorType::Q6K, q6, n, k);
     let q8 = blocks(n * k / 32, 34, &[0], 3);

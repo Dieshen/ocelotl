@@ -721,7 +721,8 @@ which moved the last bits again.
 
 The paired intervals of the difference to 9af42e9 include zero on mean, p99 and
 top-1, and the Q8_0 misses are accepted under the same rule. No limit was
-changed.
+changed. At d570107 (2026-12-26, other matrix kernels on Vulkan) every chunk's
+logits are bit-identical to these, for both files on both runtimes.
 
 **The Q8_0 gate is expected to fail on mean and p99 on both runtimes, at these
 values.** Any other failure, or a different value, is a change to look into.
