@@ -1,10 +1,8 @@
 //! The f16 tensor-core linear for CUDA: blocks of 2x4 tiles per plane, operands
 //! staged through shared memory, as llama.cpp's cooperative-matrix shader does.
 //!
-//! The one-tile kernel in the parent module is what Vulkan runs. This one is
-//! faster there too, but only for the first ten seconds or so of steady work: on
-//! an RTX 4080 SUPER with driver 617.14 it then stalls and runs many times
-//! slower, as llama.cpp does through VK_KHR_cooperative_matrix. CUDA does not.
+//! Vulkan runs `workgroup_linear` where the device has NVIDIA's own matrix
+//! extension, and the one-tile kernel in the parent module elsewhere.
 
 use cubecl::prelude::*;
 use ocelotl_core::Result;

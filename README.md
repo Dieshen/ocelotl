@@ -21,6 +21,9 @@ gate against llama.cpp on the CPU (Q4_K_M, Q8_0) and on the GPU (Q4_K_M; Q8_0
 runs there too, see [parity](docs/validation/parity.md));
 its generated-token contract is still open. See [CHANGELOG.md](CHANGELOG.md) for the full support boundary.
 
+**On Vulkan the same Gemma4 prompt can give logits that differ in the last digits from one pass to the
+next.** CUDA has not shown it. See [known issues](docs/known-issues.md).
+
 It is not an internet-facing server: M8 server work has not started.
 
 ## Start Here

@@ -2,10 +2,9 @@
 //! `VK_NV_cooperative_matrix2`: one matrix per workgroup, which the driver
 //! splits among its threads and stages through shared memory itself.
 //!
-//! This is the extension llama.cpp uses on these cards. Blocks of tiles written
-//! with `VK_KHR_cooperative_matrix` alone stall after about ten seconds of
-//! steady work (docs/benchmarks/gemma4-gpu.md); other devices keep the one-tile
-//! kernel in the parent module.
+//! This is the extension llama.cpp uses on these cards. Other devices keep the
+//! one-tile kernel in the parent module. Queue too much of this work at once and
+//! the device slows down about tenfold: see `drain_long_queue`.
 
 use cubecl::cmma::Cube;
 use cubecl::ir::features::CubeMmaConfig;

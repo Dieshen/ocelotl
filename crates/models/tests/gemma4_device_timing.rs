@@ -36,14 +36,16 @@ fn gemma4_device_prefill_timing() {
     let want = model.prefill(&tokens).unwrap();
     println!("first pass: {:.3} s", started.elapsed().as_secs_f64());
     stage_times(&model, &tokens);
-    // Long enough to include stalls: on an RTX 4080 SUPER some cooperative
-    // matrix kernels run fast for about ten seconds and then many times slower.
+    // Long enough to include slow spells: a deep Vulkan queue runs fast for about
+    // ten seconds and then many times slower on an RTX 4080 SUPER.
     let started = Instant::now();
     let mut passes = Vec::new();
     while started.elapsed().as_secs_f64() < STEADY_SECONDS {
         let pass = Instant::now();
         let logits = model.prefill(&tokens).unwrap();
         passes.push(pass.elapsed().as_secs_f64() * 1e3);
+        // This fails now and then on Vulkan, for a reason not found yet: see
+        // docs/known-issues.md. Keep it exact.
         assert!(logits == want, "a repeated pass gave other logits");
     }
     let average = (TOKENS * passes.len()) as f64 / started.elapsed().as_secs_f64();
