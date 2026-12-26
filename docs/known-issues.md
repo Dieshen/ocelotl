@@ -5,15 +5,15 @@
 *Open, cause not known. Found 2026-12-24, last tested 2026-12-26.*
 
 **Effect.** Read the same prompt twice on `cubecl-vulkan` and, now and then, nearly every logit differs in
-its last digits. In 208 such passes the normalized mean squared error was at most 1.2e-6 and the top token
-never changed. Two near-tied tokens could still change places, so greedy text is not guaranteed to repeat.
+its last digits. In the 250 or so such passes seen, the normalized mean squared error was at most 2e-6 and the
+top token never changed. Two near-tied tokens could still change places, so greedy text is not guaranteed to repeat.
 
 **What to do.** Use `cubecl-cuda` on an NVIDIA card if you need the same bits every time.
 
 | Gemma4 E4B Q4_K_M, 1,024 tokens, RTX 4080 SUPER, driver 617.14, Windows 11 | runs with a difference | passes |
 |---|---:|---|
 | Vulkan, c0bf64c | 1 of 3 | 21 of 600 in that run |
-| Vulkan, abb7b88 (prompts 2.6 times as fast) | 2 of 10 | 1 of about 600 in each |
+| Vulkan, abb7b88 (prompts 2.6 times as fast) | 2 of 10 | 1 of about 600 in each of the two |
 | CUDA | none seen | 0 of 2,110 |
 
 A run is one process of about 600 passes. It comes in bursts: some processes show dozens, most show none.
