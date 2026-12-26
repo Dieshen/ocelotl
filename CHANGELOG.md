@@ -45,8 +45,8 @@ versions may make breaking changes.
 
 ### Known issues
 
-- On Vulkan the same Gemma4 prompt can give logits that differ in the last digits from one
-  pass to the next. See `docs/known-issues.md`.
+- On Vulkan a pass over a Gemma4 prompt is now and then slightly wrong, so the same prompt
+  can give different logits. See `docs/known-issues.md`.
 
 ### Changed
 
