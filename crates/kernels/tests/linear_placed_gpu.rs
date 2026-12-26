@@ -142,7 +142,7 @@ fn placed_linear_matches_cpu_at_uneven_tile_counts() {
     }
 }
 
-/// Sizes around the blocks of the workgroup kernel, 256x128 and smaller with 64
+/// Sizes around the blocks of the workgroup kernel, 64x128 and smaller, with 64
 /// inner values at a time: each axis ends inside a block, on one and just past.
 #[test]
 #[ignore = "needs a GPU"]
