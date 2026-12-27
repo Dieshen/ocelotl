@@ -759,6 +759,18 @@ most likely because this card has no tensor cores: whole passes and single rows 
 in f32, where the RTX 4080 SUPER's whole passes use f16. The logit gate, the
 written text and Q8_0 were not run there.
 
+**The same card, prompts in signed bytes** (2026-12-27, commit 0aa2037, Q4_K_M).
+Cards without tensor cores round Q4_K and Q6_K as CUDA does, and multiply with
+the integer dot instruction. The layer check passes, the CPU side rounding too:
+the worst stage is 7.4e-5 on Vulkan and 7.3e-5 on ROCm.
+
+`gemma4_device_cache` misses its 5e-4 limit, at the first step it checks or the
+second: 1.0e-3 and 1.8e-3 on Vulkan, 1.3e-3 and 6.7e-4 on ROCm. The tests stop
+there, so these are not the worst steps. The rounding is the cause: whole passes
+round and single tokens do not, and the commit before (30b9f10), with the same
+code but no rounding, passes both tests at 6.8e-10 or better. The distance to
+Google's original weights was not measured on this card.
+
 **Layer check.** The gate cannot see a 10% error in one layer, so
 `gemma4_device_layers.rs` compares each of the 42 GPU layers with the CPU's on
 the CPU layer's own inputs (576 tokens). The limit is a normalized mean squared

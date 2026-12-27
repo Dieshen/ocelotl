@@ -43,9 +43,7 @@ which agree, and one on Vulkan; llama.cpp not measured):
   distinct set of arguments, up to 4,096 of them, and every small allocation searches past them. The position
   was such an argument, so each token left 8 buffers behind and a step grew from 41 to 70 ms. It now sits in a
   buffer that a token's launches share (805029e). CUDA and Vulkan are as fast as before.
-- Prompts are slow (1b7c096): 4,096 tokens took 59.5 s on ROCm and 34.6 s on Vulkan, one pass each, which may include
-  compiling the kernels. This card has no tensor cores, so the products run in f32.
-- At most 5.26 GB of the card's memory was in use.
+- At most 5.26 GB of the card's memory was in use at 805029e.
 
 ## Prompts
 
@@ -59,8 +57,7 @@ which agree, and one on Vulkan; llama.cpp not measured):
 
 **llama.cpp is 1.6 times as fast on CUDA and 1.8 times on Vulkan.** It ran with flash attention off. Q8_0
 read as fast as Q4_K_M at 1b7c096 and was not timed since. The logits are bit-identical to 9966149's on all
-16 gate chunks, for both files on both runtimes. On an RX 6600 prompts are as fast as before:
-65 tokens/s on ROCm and 113 on Vulkan, two runs of 60 s each at c0bf64c and at d570107.
+16 gate chunks, for both files on both runtimes.
 
 On Vulkan a pass is now and then slightly wrong: see [known issues](../known-issues.md).
 
@@ -85,6 +82,27 @@ about 1,895 on Vulkan. So the CubeCL move changed the speed by a few percent at 
 
 A layer's attention at 1,024 rows went from 1.6 to 0.3 ms with a window of 512, and from 4.4 to 0.6 ms
 without one. The old kernel recomputed every softmax weight for every output column.
+
+### On an AMD card, without tensor cores
+
+RX 6600M 8 GB, ROCm 7.2.4 and RADV, Linux, 2026-12-27, Q4_K_M. Two runs of 60 s for each ocelotl number,
+the versions taking turns; they agree to 1 token/s.
+
+| 1,024-token prompt, average tokens/s | Vulkan | ROCm | logits |
+|---|---:|---:|---|
+| before (eea95ec) | 113 | 65 | |
+| the embedders' row kernel in f32 (30b9f10) | 471 | 525 | not rounded |
+| **signed bytes and the integer dot instruction** (0aa2037) | **1,121** | **808** | rounded as on CUDA |
+| llama.cpp 7b923e6, 60 prompts | 1,749 | crashed | |
+
+- So the old kernel was slow, not f32. The likely reason, not profiled: neighbouring threads read the same bank
+  of shared memory, which the embedders' kernel is laid out to avoid.
+- f16 in place of f32 in that kernel gave 501 and 549, too little for a second rounding.
+- A 4,096-token prompt into an empty cache went from 36.4 to 3.9 s on Vulkan and from 62.9 to 5.3 s on ROCm,
+  one pass each. That test's peak memory on ROCm fell from 7.4 to 5.4 GB; on Vulkan it stayed at 5.1.
+- Writing is as fast as before: a token's products are not rounded and have their own kernel.
+- On ROCm, `gemma4_device_cache` runs out of memory if its three tests share a process, before this change too.
+  Run them one at a time.
 
 ## Vulkan slows down when its queue is deep
 
