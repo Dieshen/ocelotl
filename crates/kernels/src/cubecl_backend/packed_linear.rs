@@ -6,8 +6,8 @@
 //! cores where the device has them, else f32. f16 needs activations below
 //! 65,504; place with [`CubeClKernelBackend::without_cmma`] where they are not.
 //! Weights placed with [`CubeClKernelBackend::place_rounded_linear`] multiply in
-//! signed bytes instead where `int8_linear` can.
-//! The loader's
+//! signed bytes instead, on tensor cores where `int8_linear` can and with the
+//! integer dot instruction on Vulkan and ROCm devices without any. The loader's
 //! `GgufQuantizedRows` is the reference for the block formats, held to this by
 //! `ocelotl-models`' `packed_linear_gpu` test.
 
@@ -17,7 +17,9 @@ use cubecl::prelude::*;
 use ocelotl_core::Result;
 
 use super::decoder_ops::{cell_count, cell_dim};
-use super::encoder_ops::{Precision, RowsWeight, round_rows, run_linear_rows};
+use super::encoder_ops::{
+    Precision, RowsWeight, has_byte_dot, round_rows, run_linear_dot, run_linear_rows,
+};
 use super::int8_linear::{self, Rounded, WEIGHT_BLOCK};
 use super::packed_rows::run_packed_rows;
 use super::{
@@ -121,10 +123,11 @@ impl CubeClKernelBackend {
     }
 
     /// [`Self::place_packed_linear`], for a weight whose products of more than 8
-    /// rows may round it and its inputs to signed bytes: several times faster on
-    /// CUDA. [`Self::rounds_inputs`] tells whether this one's do. Elsewhere, for
-    /// other formats than Q4_K and Q6_K, and on a backend `without_cmma`, it is
-    /// placed as ever.
+    /// rows may round it and its inputs to signed bytes. That is faster on CUDA,
+    /// and with the integer dot instruction on Vulkan and ROCm devices without
+    /// tensor cores. [`Self::rounds_inputs`] tells whether this one's do.
+    /// Elsewhere, for other formats than Q4_K and Q6_K, and on a backend
+    /// `without_cmma`, it is placed as ever.
     pub fn place_rounded_linear(
         &self,
         format: PackedFormat,
@@ -139,7 +142,11 @@ impl CubeClKernelBackend {
             PackedFormat::Q5K | PackedFormat::Q8_0 => return Ok(placed),
         };
         let weight: &PackedWeight = placed.backend_data().expect("just placed");
-        if !self.allow_cmma || !int8_linear::fits(&weight.client, out_features, in_features) {
+        let tensor_cores = int8_linear::fits(&weight.client, out_features, in_features);
+        // CUDA has tensor cores for everything the models here place.
+        let dot =
+            has_byte_dot(&weight.client) && weight.client.name() != "cuda" && !weight.tensor_core;
+        if !self.allow_cmma || !(tensor_cores || dot) {
             return Ok(placed);
         }
         let blocks = out_features * in_features / WEIGHT_BLOCK;
@@ -453,7 +460,12 @@ fn run_rounded(
         width * k / WEIGHT_BLOCK,
         weight.format == PackedFormat::Q6K,
     )?;
-    out.set_handle(int8_linear::run_gemm_i8(client, x, bytes, (rows, k, width)));
+    let shape = (rows, k, width);
+    out.set_handle(if int8_linear::fits(client, width, k) {
+        int8_linear::run_gemm_i8(client, x, bytes, shape)
+    } else {
+        run_linear_dot(client, x, bytes, WEIGHT_BLOCK, shape)?
+    });
     Ok(())
 }
 

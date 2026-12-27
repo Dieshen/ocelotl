@@ -233,8 +233,9 @@ impl Gemma4DeviceModel {
     /// is placed, except the two embedding tables. Only a quantization whose
     /// GPU logits have been validated is accepted.
     ///
-    /// On CUDA, prompts multiply Q4_K and Q6_K layers in signed bytes; the
-    /// output matrix, written tokens and other formats are not rounded.
+    /// On CUDA, and on Vulkan and ROCm cards without tensor cores, prompts
+    /// multiply Q4_K and Q6_K layers in signed bytes; the output matrix, written
+    /// tokens and other formats are not rounded.
     pub fn place(model: Gemma4TextModel, backend: CubeClKernelBackend) -> Result<Self> {
         let b = backend.clone();
         b.place_for_good(|| Self::place_weights(model, backend))

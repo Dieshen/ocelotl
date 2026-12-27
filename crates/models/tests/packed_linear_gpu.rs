@@ -6,8 +6,8 @@
 
 #![cfg(feature = "_gpu")]
 
-use ocelotl_kernels::cubecl_backend::PackedFormat;
-use ocelotl_kernels::{CubeClKernelBackend, DeviceLinear, KernelBackend};
+use ocelotl_kernels::cubecl_backend::{GPU_F32_KIND, PackedFormat};
+use ocelotl_kernels::{CubeClKernelBackend, DeviceLinear, KernelBackend, LinearWeight};
 use ocelotl_loader::{GgmlTensorType, GgufQuantizedRows, LoadedGgufKQuantTensorBytes};
 
 fn xorshift(seed: u32) -> impl FnMut() -> u32 {
@@ -224,6 +224,15 @@ fn uneven(rows: usize, k: usize) -> Vec<f32> {
         .collect()
 }
 
+/// Whether prompts are rounded here: on CUDA, and on Vulkan and ROCm cards
+/// without tensor cores.
+fn should_round(gpu: &CubeClKernelBackend) -> bool {
+    let small = LinearWeight::F32(vec![0.0; 256]);
+    let kind = gpu.place_linear(&small, 16, 16).unwrap().kind();
+    cfg!(feature = "cubecl-cuda")
+        || cfg!(any(feature = "cubecl-vulkan", feature = "cubecl-hip")) && kind == GPU_F32_KIND
+}
+
 /// The weight as placed for rounding; `None` where this device does not round.
 fn place_rounded(
     gpu: &CubeClKernelBackend,
@@ -234,7 +243,7 @@ fn place_rounded(
 ) -> Option<DeviceLinear> {
     let placed = gpu.place_rounded_linear(format, data, n, k).unwrap();
     let rounds = gpu.rounds_inputs(&placed);
-    assert_eq!(rounds, cfg!(feature = "cubecl-cuda"), "{format:?}");
+    assert_eq!(rounds, should_round(gpu), "{format:?}");
     if !rounds {
         println!("{format:?}: this device does not round");
     }
@@ -293,6 +302,7 @@ fn rounded_products_are_those_of_the_same_rounding_in_f64() {
     for (rows, k, n) in [
         (70, 512, 272),
         (9, 256, 16),
+        (24, 512, 40),
         (33, 1024, 144),
         (64, 2560, 512),
     ] {
