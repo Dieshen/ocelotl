@@ -17,7 +17,7 @@ use cubecl::prelude::*;
 use ocelotl_core::Result;
 
 use super::decoder_ops::{cell_count, cell_dim};
-use super::encoder_ops::round_rows;
+use super::encoder_ops::{Precision, RowsWeight, round_rows, run_linear_rows};
 use super::int8_linear::{self, Rounded, WEIGHT_BLOCK};
 use super::packed_rows::run_packed_rows;
 use super::{
@@ -488,6 +488,11 @@ pub(super) fn run_packed_linear(
             bias_buf,
             out_buf,
         );
+    }
+    if bias_buf.is_none() {
+        let handle = unpack::<f32>(weight, elements, 1.0)?;
+        let dense = RowsWeight::unpacked(handle, in_features, out_features, Precision::F32);
+        return run_linear_rows(x_buf, &dense, rows, out_buf);
     }
     let dense = WgpuDeviceBuffer {
         client: weight.client.clone(),
