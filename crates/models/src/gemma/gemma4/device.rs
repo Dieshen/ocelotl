@@ -202,7 +202,9 @@ fn place_projection(
     in_features: usize,
 ) -> Result<Projection> {
     Ok(match native {
-        Some(p) => Projection::Packed(backend.place_packed_linear(
+        // What the rounding costs: docs/validation/parity.md, "Q4_K_M in signed
+        // bytes on CUDA".
+        Some(p) => Projection::Packed(backend.place_rounded_linear(
             packed_format(&p.kind)?,
             &p.data,
             p.output_features,
@@ -230,6 +232,9 @@ impl Gemma4DeviceModel {
     /// Move `model`'s weights to the GPU. The host copies are dropped as each
     /// is placed, except the two embedding tables. Only a quantization whose
     /// GPU logits have been validated is accepted.
+    ///
+    /// On CUDA, prompts multiply Q4_K and Q6_K layers in signed bytes; the
+    /// output matrix, written tokens and other formats are not rounded.
     pub fn place(model: Gemma4TextModel, backend: CubeClKernelBackend) -> Result<Self> {
         let b = backend.clone();
         b.place_for_good(|| Self::place_weights(model, backend))
@@ -577,10 +582,14 @@ impl Gemma4DeviceModel {
         let normed = norm(hidden, h, &layer.attn_norm)?;
         observe("attn_norm", &normed)?;
         let turn = |heads| Some((&rope.cos, &rope.sin, heads));
+        let own = layer.kv.as_ref();
+        let weights = [Some(&layer.q), own.map(|kv| &kv.k), own.map(|kv| &kv.v)];
+        let weights: Vec<_> = weights.into_iter().flatten().collect();
+        let mut projected = project_each(b, &normed, rows, &weights)?.into_iter();
+        let mut projected = || projected.next().expect("one for each weight");
         let q = b.alloc(rows * q_heads * head_dim)?;
-        let projected = project(&normed, &layer.q)?;
         b.rmsnorm_into_d(
-            &projected,
+            &projected(),
             head_dim,
             &layer.q_norm,
             eps,
@@ -591,7 +600,7 @@ impl Gemma4DeviceModel {
         observe("Qcur_pos", &q)?;
         let produced = match &layer.kv {
             Some(own) => {
-                let (k, v) = (project(&normed, &own.k)?, project(&normed, &own.v)?);
+                let (k, v) = (projected(), projected());
                 let fresh = match kv {
                     Some(_) => None,
                     None => Some(DeviceKv {
@@ -641,10 +650,12 @@ impl Gemma4DeviceModel {
 
         let normed = norm(hidden, h, &layer.ffn_norm)?;
         observe("ffn_norm", &normed)?;
-        let gate = project(&normed, &layer.gate)?;
-        b.gelu_gate_d(&gate, &project(&normed, &layer.up)?)?;
+        let wide = project_each(b, &normed, rows, &[&layer.gate, &layer.up])?;
+        let gate = &wide[0];
+        b.gelu_gate_d(gate, &wide[1])?;
         debug_assert_eq!(gate.len(), rows * f);
-        let down = project(&gate, &layer.down)?;
+        let down = project(gate, &layer.down)?;
+        drop(wide);
         observe("ffn_out", &down)?;
         b.rmsnorm_add_d(&down, h, &layer.ffn_post_norm, eps, hidden)?;
         observe("pe_in", hidden)?;
@@ -657,6 +668,14 @@ impl Gemma4DeviceModel {
         b.add_scale_inplace_d(hidden, &post, layer.output_scale)?;
         observe("l_out", hidden)?;
         Ok(produced)
+    }
+
+    /// Whether prompts round the layers' weights and inputs to 8 bits.
+    #[doc(hidden)]
+    pub fn rounds_prompts(&self) -> bool {
+        self.layers.iter().any(
+            |layer| matches!(&layer.gate, Projection::Packed(w) if self.backend.rounds_inputs(w)),
+        )
     }
 
     /// Logits of rows `first..rows` from the last layer's output.
@@ -731,6 +750,26 @@ fn project(
         Projection::Dense(w) => b.linear_rows_d(x, w, &out)?,
     }
     Ok(out)
+}
+
+/// `x` through each of `weights`, sharing what they all do to it first.
+fn project_each(
+    b: &CubeClKernelBackend,
+    x: &DeviceTensor,
+    rows: usize,
+    weights: &[&Projection],
+) -> Result<Vec<DeviceTensor>> {
+    let packed: Option<Vec<_>> = weights
+        .iter()
+        .map(|w| match w {
+            Projection::Packed(w) => Some(w),
+            Projection::Dense(_) => None,
+        })
+        .collect();
+    match packed {
+        Some(packed) => b.linear_placed_each_d(x, rows, &packed),
+        None => weights.iter().map(|w| project(b, x, rows, w)).collect(),
+    }
 }
 
 /// The tables of the global and of the sliding-window layers.

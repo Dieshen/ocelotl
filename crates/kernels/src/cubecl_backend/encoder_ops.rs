@@ -12,6 +12,7 @@ use half::f16;
 use ocelotl_core::Result;
 
 use super::decoder_ops::{cell_count, cell_dim, check_len, resident, swap};
+use super::int8_linear::Rounded;
 use super::packed_linear::signed_byte;
 use super::{
     CubeClKernelBackend, WgpuDeviceBuffer, cubecl_wgpu_err, gpu_device, tree_max_shared,
@@ -844,22 +845,14 @@ fn linear_rows_dot(
     let (down, across) = (block.0 / tile.0, block.1 / tile.1);
     let (blocks, weights) = (x.len_f32 / QK8_0, in_features * out_features);
     let client = &x.client;
-    let bytes = client.empty(x.len_f32);
-    let x_scales = client.empty(blocks * size_of::<f32>());
+    let Rounded {
+        bytes,
+        scales: x_scales,
+    } = round_rows(x)?;
     let output = client.empty(size_of::<f32>() * out.len_f32);
     // SAFETY: each length is what its buffer holds, and the kernels bound every
     // block, row and output they read or write.
     unsafe {
-        round_rows_kernel::launch_unchecked(
-            client,
-            cell_count(blocks)?,
-            cell_dim(),
-            LANES,
-            BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
-            BufferArg::from_raw_parts(bytes.clone(), x.len_f32 / LANES),
-            BufferArg::from_raw_parts(x_scales.clone(), blocks),
-            blocks,
-        );
         linear_dot_kernel::launch_unchecked(
             client,
             tile_groups(rows, out_features, block)?,
@@ -886,6 +879,31 @@ fn linear_rows_dot(
     }
     swap(out, output);
     Ok(())
+}
+
+/// `x` in signed bytes, each 32 values with one scale. A NaN or an infinity among
+/// them ends up in the scale, so it reaches every product of its group.
+pub(super) fn round_rows(x: &WgpuDeviceBuffer) -> Result<Rounded> {
+    let (client, blocks) = (&x.client, x.len_f32 / QK8_0);
+    let rounded = Rounded {
+        bytes: client.empty(x.len_f32),
+        scales: client.empty(blocks * size_of::<f32>()),
+    };
+    // SAFETY: each length is what its buffer holds, and the kernel stops at
+    // `blocks`.
+    unsafe {
+        round_rows_kernel::launch_unchecked(
+            client,
+            cell_count(blocks)?,
+            cell_dim(),
+            LANES,
+            BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+            BufferArg::from_raw_parts(rounded.bytes.clone(), x.len_f32 / LANES),
+            BufferArg::from_raw_parts(rounded.scales.clone(), blocks),
+            blocks,
+        );
+    }
+    Ok(rounded)
 }
 
 /// Up to this many rows a causal text is attended by [`few_rows_attention`].
