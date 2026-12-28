@@ -376,8 +376,81 @@ fn write_texts(model: &Gemma4DeviceModel, mut see: impl FnMut(usize, usize, &[f3
     }
 }
 
+/// Replaying a recorded step has to do what launching it does, to the bit.
+#[test]
+#[ignore = "needs a GPU that records and a pinned Gemma4 GGUF"]
+fn replayed_steps_are_launched_steps() {
+    let model = model(true);
+    let tokens = text(900);
+    let mut launched = model.new_cache(900).unwrap();
+    let mut replayed = model.new_cache(900).unwrap().record_steps();
+    let mut second = model.new_cache(700).unwrap().record_steps();
+    let same = |what: &str, launched: &mut _, replayed: &mut _, tokens: &[TokenId]| {
+        let want = model.extend(launched, tokens).unwrap();
+        let got = model.extend(replayed, tokens).unwrap();
+        assert!(got == want, "{what}: other logits than launched");
+    };
+
+    // Across the edge of the 512-token window.
+    same("prompt", &mut launched, &mut replayed, &tokens[..505]);
+    for i in 505..525 {
+        let what = format!("token {i}");
+        same(&what, &mut launched, &mut replayed, &tokens[i..=i]);
+    }
+    assert_eq!(replayed.replays_steps(), Ok(true));
+    assert_eq!(launched.replays_steps(), Ok(false));
+
+    // A prompt in between takes memory of its own and gives it back.
+    same("more rows", &mut launched, &mut replayed, &tokens[525..800]);
+    for i in 800..805 {
+        same(
+            "after more rows",
+            &mut launched,
+            &mut replayed,
+            &tokens[i..=i],
+        );
+    }
+
+    // Back to an earlier place, with other tokens after it.
+    launched.truncate(100);
+    replayed.truncate(100);
+    for i in 300..305 {
+        same(
+            "after going back",
+            &mut launched,
+            &mut replayed,
+            &tokens[i..=i],
+        );
+    }
+
+    // Two recordings of one model, taking turns, at different places.
+    let mut plain = model.new_cache(700).unwrap();
+    same("second prompt", &mut plain, &mut second, &tokens[..64]);
+    for i in 0..8 {
+        let (a, b) = (305 + i, 64 + i);
+        same("first of two", &mut launched, &mut replayed, &tokens[a..=a]);
+        same("second of two", &mut plain, &mut second, &tokens[b..=b]);
+    }
+    assert_eq!(second.replays_steps(), Ok(true));
+    drop(second);
+
+    // From another thread, and here again.
+    std::thread::scope(|threads| {
+        let other = threads.spawn(|| {
+            for i in 313..317 {
+                let what = "on another thread";
+                same(what, &mut launched, &mut replayed, &tokens[i..=i]);
+            }
+        });
+        other.join().unwrap();
+    });
+    same("back here", &mut launched, &mut replayed, &tokens[317..318]);
+    assert_eq!(replayed.replays_steps(), Ok(true));
+}
+
 /// Tokens written a second, at least `SECONDS` of steady work for each context.
 /// `OCELOTL_TIMING_CONTEXT=4096` times that one alone, on a card still cool.
+/// `OCELOTL_TIMING_REPLAY=1` replays the steps.
 #[test]
 #[ignore = "needs an idle GPU and the pinned Q4_K_M Gemma4 GGUF"]
 fn cached_decode_timing() {
@@ -390,6 +463,10 @@ fn cached_decode_timing() {
     for context in contexts {
         let room = 512;
         let mut cache = model.new_cache(context + room).unwrap();
+        let replay = std::env::var_os("OCELOTL_TIMING_REPLAY").is_some();
+        if replay {
+            cache = cache.record_steps();
+        }
         let started = Instant::now();
         let mut next = top(&model.extend(&mut cache, &text(context)).unwrap());
         let prompt = started.elapsed().as_secs_f64();
@@ -405,6 +482,7 @@ fn cached_decode_timing() {
             steps.push(step.elapsed().as_secs_f64() * 1e3);
         }
         let average = steps.len() as f64 / started.elapsed().as_secs_f64();
+        assert_eq!(cache.replays_steps(), Ok(replay));
         steps.sort_by(f64::total_cmp);
         println!(
             "{context} tokens of context: {average:.1} tokens/s, median step {:.1} ms, 99th \

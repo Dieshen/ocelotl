@@ -43,6 +43,8 @@ mod int8_linear;
 mod packed_linear;
 #[cfg(feature = "_gpu")]
 mod packed_rows;
+#[cfg(feature = "_gpu")]
+mod replay;
 #[cfg(feature = "cubecl-cuda")]
 mod staged_linear;
 #[cfg(feature = "cubecl-cuda")]
@@ -56,6 +58,8 @@ mod workgroup_linear;
 pub use encoder_ops::{Precision, RowsWeight, TextSpans};
 #[cfg(feature = "_gpu")]
 pub use packed_linear::PackedFormat;
+#[cfg(feature = "_gpu")]
+pub use replay::{DeviceQueue, Recording};
 
 /// Layout contract for the CubeCL RoPE spike.
 ///

@@ -187,7 +187,9 @@ impl RowsWeight {
 }
 
 /// Where each text of a batch sits when their rows are laid end to end, on the
-/// device. Built once per forward and shared by every layer.
+/// device. Built once per forward and shared by every layer. A clone is the same
+/// memory.
+#[derive(Clone)]
 pub struct TextSpans {
     /// `[first row, rows]` per text, then `past`.
     handle: cubecl::server::Handle,
@@ -196,6 +198,21 @@ pub struct TextSpans {
     longest: usize,
     /// Positions before the first row, which a cache holds.
     past: usize,
+}
+
+impl TextSpans {
+    /// Move the one text of `text_spans_after` to start after `past` positions,
+    /// in the same memory, where a recording reads it.
+    pub fn move_to(&mut self, past: usize) -> Result<()> {
+        if self.texts != 1 {
+            return Err(cubecl_wgpu_err("text_spans: more than one text to move"));
+        }
+        let at = u32::try_from(past).map_err(|_| cubecl_wgpu_err("text_spans: a long past"))?;
+        let spans = [0, self.rows as u32, at];
+        super::replay::overwrite(&gpu_device().client(), &self.handle, u32::as_bytes(&spans));
+        self.past = past;
+        Ok(())
+    }
 }
 
 impl CubeClKernelBackend {
