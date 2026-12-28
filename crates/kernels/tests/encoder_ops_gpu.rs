@@ -78,7 +78,15 @@ fn rmsnorm_rows_matches_the_cpu() {
     let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
     // Narrower than the workgroup, off its multiples, and more rows than one
     // dispatch axis holds.
-    for (rows, hidden) in [(1, 640), (3, 40), (129, 1023), (512, 256), (70_000, 8)] {
+    for (rows, hidden) in [
+        (1, 640),
+        (1, 2560),
+        (1, 40),
+        (3, 40),
+        (129, 1023),
+        (512, 256),
+        (70_000, 8),
+    ] {
         let (x, w) = (data(rows * hidden, 1), data(hidden, 2));
         let mut want = vec![0.0; x.len()];
         cpu.rmsnorm(&x, rows, hidden, &w, 1e-6, &mut want).unwrap();
@@ -98,7 +106,13 @@ fn a_norm_with_what_follows_it_matches_the_cpu() {
     let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
     let up = |x: &[f32]| gpu.upload(x).unwrap();
     // More threads than half a row has values, and heads of one position.
-    for (positions, heads, hidden) in [(1, 8, 256), (5, 2, 512), (33, 3, 40), (2, 1, 1024)] {
+    for (positions, heads, hidden) in [
+        (1, 1, 2560),
+        (1, 8, 256),
+        (5, 2, 512),
+        (33, 3, 40),
+        (2, 1, 1024),
+    ] {
         let rows = positions * heads;
         let what = format!("{positions} positions, {heads} heads of {hidden}");
         let (x, w) = (data(rows * hidden, 1), data(hidden, 2));

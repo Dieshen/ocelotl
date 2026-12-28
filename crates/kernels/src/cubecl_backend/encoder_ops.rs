@@ -23,6 +23,10 @@ use crate::q8_0::{Q8_0_BLOCK_BYTES, QK8_0};
 use crate::{DeviceTensor, KernelBackend};
 
 const NORM_THREADS: u32 = 64;
+/// Threads of a norm of one row, as a written token has: that row is all there
+/// is to share out. For 2,560 values on an RX 6600, Vulkan and ROCm: 64 threads
+/// take 16.5 and 11.7 us, 256 take 5.4 and 5.7, 512 take 3.8 and 4.7.
+const ONE_ROW_NORM_THREADS: u32 = 512;
 /// Values per vector load. An `BufferArg` still takes its length in values:
 /// CubeCL divides by this, and a kernel's `len()` is in vectors.
 const LANES: usize = 4;
@@ -255,18 +259,20 @@ impl CubeClKernelBackend {
         check_len(OP, "weight", weight, Some(hidden))?;
         check_len(OP, "out", out, Some(x.len_f32))?;
         let output = x.client.empty(size_of::<f32>() * out.len_f32);
+        let threads = norm_threads(&x.client, rows);
         // SAFETY: lengths were checked above and the kernel stops past `rows`.
         unsafe {
             rmsnorm_rows_kernel::launch_unchecked(
                 &x.client,
                 group_count(OP, rows)?,
-                CubeDim::new_1d(NORM_THREADS),
+                CubeDim::new_1d(threads),
                 BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
                 BufferArg::from_raw_parts(weight.clone_handle(), hidden),
                 BufferArg::from_raw_parts(output.clone(), out.len_f32),
                 rows,
                 hidden,
                 eps,
+                threads as usize,
             );
         }
         swap(out, output);
@@ -289,12 +295,13 @@ impl CubeClKernelBackend {
         check_len(OP, "weight", weight, Some(hidden))?;
         check_len(OP, "residual", residual, Some(x.len_f32))?;
         let output = x.client.empty(size_of::<f32>() * x.len_f32);
+        let threads = norm_threads(&x.client, rows);
         // SAFETY: lengths were checked above and the kernel stops past `rows`.
         unsafe {
             rmsnorm_add_kernel::launch_unchecked(
                 &x.client,
                 group_count(OP, rows)?,
-                CubeDim::new_1d(NORM_THREADS),
+                CubeDim::new_1d(threads),
                 BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
                 BufferArg::from_raw_parts(weight.clone_handle(), hidden),
                 BufferArg::from_raw_parts(residual.clone_handle(), x.len_f32),
@@ -302,6 +309,7 @@ impl CubeClKernelBackend {
                 rows,
                 hidden,
                 eps,
+                threads as usize,
             );
         }
         swap(residual, output);
@@ -381,6 +389,7 @@ impl CubeClKernelBackend {
                 rope.is_some(),
                 after.is_some(),
                 eps,
+                NORM_THREADS as usize,
             );
         }
         Ok(())
@@ -1191,14 +1200,33 @@ fn cube_row() -> usize {
     CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize
 }
 
+/// Threads for a norm of `rows` rows, a power of two. Two rows and more keep the
+/// 64 that their sums have always been split over.
+fn norm_threads(client: &Client, rows: usize) -> u32 {
+    if rows > 1 {
+        return NORM_THREADS;
+    }
+    let hardware = &client.properties().hardware;
+    let most = hardware.max_units_per_cube.min(hardware.max_cube_dim.0);
+    // The largest power of two within `most`.
+    let most = 1 << most.max(1).ilog2();
+    ONE_ROW_NORM_THREADS.min(most).max(NORM_THREADS)
+}
+
 /// `1 / rms` of the row at `start`. Each thread of the cube sums the squares of
 /// a strided slice and the partials are summed by halving, as in
 /// `layer_norm_row_f32`.
 #[cube]
-fn inverse_rms(x: &[f32], start: usize, #[comptime] hidden: usize, eps: f32) -> f32 {
+fn inverse_rms(
+    x: &[f32],
+    start: usize,
+    #[comptime] hidden: usize,
+    eps: f32,
+    #[comptime] room: usize,
+) -> f32 {
     let tid = UNIT_POS as usize;
     let threads = CUBE_DIM as usize;
-    let mut sums = Shared::<[f32]>::new_slice(64usize);
+    let mut sums = Shared::<[f32]>::new_slice(room);
     let mut sum = f32::new(0.0);
     for c in range_stepped(tid, hidden, threads) {
         let v = x[start + c];
@@ -1220,13 +1248,14 @@ fn rmsnorm_add_kernel(
     rows: usize,
     #[comptime] hidden: usize,
     eps: f32,
+    #[comptime] threads: usize,
 ) {
     let row = cube_row();
     if row >= rows {
         terminate!();
     }
     let start = row * hidden;
-    let inv = inverse_rms(x, start, hidden, eps);
+    let inv = inverse_rms(x, start, hidden, eps, threads);
     for c in range_stepped(UNIT_POS as usize, hidden, CUBE_DIM as usize) {
         output[start + c] = residual[start + c] + x[start + c] * inv * weight[c];
     }
@@ -1249,6 +1278,7 @@ fn rmsnorm_into_kernel(
     #[comptime] rotate: bool,
     #[comptime] follows: bool,
     eps: f32,
+    #[comptime] threads: usize,
 ) {
     let row = cube_row();
     if row >= rows {
@@ -1259,7 +1289,7 @@ fn rmsnorm_into_kernel(
         offset = spans[past_at] as usize * width;
     }
     let start = row * hidden;
-    let inv = inverse_rms(x, start, hidden, eps);
+    let inv = inverse_rms(x, start, hidden, eps, threads);
     if rotate {
         // As `rope_tables_rows_f32`: value c turns with value half + c.
         let half = hidden / 2;
@@ -1287,13 +1317,14 @@ fn rmsnorm_rows_kernel(
     rows: usize,
     #[comptime] hidden: usize,
     eps: f32,
+    #[comptime] threads: usize,
 ) {
     let row = cube_row();
     if row >= rows {
         terminate!();
     }
     let start = row * hidden;
-    let inv = inverse_rms(x, start, hidden, eps);
+    let inv = inverse_rms(x, start, hidden, eps, threads);
     for c in range_stepped(UNIT_POS as usize, hidden, CUBE_DIM as usize) {
         output[start + c] = x[start + c] * inv * weight[c];
     }
