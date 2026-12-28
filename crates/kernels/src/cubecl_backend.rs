@@ -35,6 +35,7 @@ const CUBECL_BACKEND: &str = "cubecl";
 
 #[cfg(feature = "_gpu")]
 mod decoder_ops;
+mod dispatch;
 #[cfg(feature = "_gpu")]
 mod encoder_ops;
 #[cfg(feature = "_gpu")]
@@ -52,6 +53,11 @@ mod transducer_gpu;
 #[cfg(all(feature = "_gpu", not(feature = "cubecl-cuda")))]
 mod workgroup_linear;
 #[cfg(feature = "_gpu")]
+#[cfg(feature = "_gpu")]
+use decoder_ops::{cell_count, cell_dim};
+use dispatch::grid;
+#[cfg(feature = "_gpu")]
+use dispatch::wrapped;
 #[cfg(feature = "_gpu")]
 pub use encoder_ops::{Precision, RowsWeight, TextSpans};
 #[cfg(feature = "_gpu")]
@@ -1742,8 +1748,8 @@ fn run_linear_cmma_f16(
     unsafe {
         cast_pad_f16::launch_unchecked(
             client,
-            CubeCount::Static((padded as u32).div_ceil(256), 1, 1),
-            CubeDim::new_1d(256),
+            cell_count(padded)?,
+            cell_dim(),
             BufferArg::from_raw_parts(x_buf.clone_handle(), valid),
             BufferArg::from_raw_parts(x16.clone(), padded),
             valid,
@@ -1770,11 +1776,11 @@ fn run_linear_cmma_f16(
     unsafe {
         gemm_f16_cmma::launch_unchecked(
             client,
-            CubeCount::Static(
-                (out_features / CMMA_TILE) as u32,
-                (rows_p / CMMA_TILE) as u32,
-                1,
-            ),
+            grid(
+                client,
+                "linear_placed_d",
+                [out_features / CMMA_TILE, rows_p / CMMA_TILE, 1],
+            )?,
             CubeDim::new_1d(plane),
             BufferArg::from_raw_parts(x16, padded),
             BufferArg::from_raw_parts(weight.handle.clone(), out_features * in_features),
@@ -1815,11 +1821,6 @@ const RELPOS_QUERIES: u32 = 8;
 /// Threads per softmax-times-V cube; also its reduction width (a power of two).
 #[cfg(feature = "_gpu")]
 const RELPOS_THREADS: u32 = 128;
-
-#[cfg(feature = "_gpu")]
-fn elementwise_count(n: usize) -> CubeCount {
-    CubeCount::Static((n as u32).div_ceil(256), 1, 1)
-}
 
 #[cfg(feature = "_gpu")]
 #[cube(launch_unchecked)]
@@ -1986,8 +1987,8 @@ fn run_conv2d_single_channel_cl_d(
     unsafe {
         conv2d_single_channel_cl_kernel::launch_unchecked(
             client,
-            elementwise_count(n),
-            CubeDim::new_1d(256),
+            cell_count(n)?,
+            cell_dim(),
             BufferArg::from_raw_parts(x.clone_handle(), x.len_f32()),
             BufferArg::from_raw_parts(w.clone_handle(), w.len_f32()),
             BufferArg::from_raw_parts(b.clone_handle(), b.len_f32()),
@@ -2023,8 +2024,8 @@ fn run_depthwise_conv2d_cl_d(
     unsafe {
         depthwise_conv2d_cl_kernel::launch_unchecked(
             client,
-            elementwise_count(n),
-            CubeDim::new_1d(256),
+            cell_count(n)?,
+            cell_dim(),
             BufferArg::from_raw_parts(x.clone_handle(), x.len_f32()),
             BufferArg::from_raw_parts(w.clone_handle(), w.len_f32()),
             BufferArg::from_raw_parts(b.clone_handle(), b.len_f32()),
@@ -2050,8 +2051,8 @@ fn run_relu_d(x: &WgpuDeviceBuffer) -> Result<()> {
     unsafe {
         relu_kernel::launch_unchecked(
             client,
-            elementwise_count(n),
-            CubeDim::new_1d(256),
+            cell_count(n)?,
+            cell_dim(),
             BufferArg::from_raw_parts(x.clone_handle(), n),
             BufferArg::from_raw_parts(output.clone(), n),
         );
@@ -2265,8 +2266,8 @@ fn run_add_scaled_d(x: &WgpuDeviceBuffer, y: &WgpuDeviceBuffer, alpha: f32) -> R
     unsafe {
         add_scaled_kernel::launch_unchecked(
             client,
-            elementwise_count(n),
-            CubeDim::new_1d(256),
+            cell_count(n)?,
+            cell_dim(),
             BufferArg::from_raw_parts(x.clone_handle(), n),
             BufferArg::from_raw_parts(y.clone_handle(), n),
             BufferArg::from_raw_parts(output.clone(), n),
@@ -2285,8 +2286,8 @@ fn run_glu_d(x: &WgpuDeviceBuffer, rows: usize, half: usize, out: &WgpuDeviceBuf
     unsafe {
         glu_kernel::launch_unchecked(
             client,
-            elementwise_count(n),
-            CubeDim::new_1d(256),
+            cell_count(n)?,
+            cell_dim(),
             BufferArg::from_raw_parts(x.clone_handle(), x.len_f32()),
             BufferArg::from_raw_parts(output.clone(), n),
             half,
@@ -2314,8 +2315,8 @@ fn run_depthwise_affine_silu_d(
     unsafe {
         depthwise_affine_silu_kernel::launch_unchecked(
             client,
-            elementwise_count(n),
-            CubeDim::new_1d(256),
+            cell_count(n)?,
+            cell_dim(),
             BufferArg::from_raw_parts(x.clone_handle(), n),
             BufferArg::from_raw_parts(w.clone_handle(), w.len_f32()),
             BufferArg::from_raw_parts(scale.clone_handle(), channels),
@@ -2479,41 +2480,6 @@ fn rmsnorm_naive_f32(
     }
 }
 
-/// Compute `(workgroup_count, workgroup_size)` for a 1-D elementwise
-/// launch sized `total` (in cells), rounded up to whole workgroups. Same
-/// pattern as `prepare_linear_launch`: WGPU caps workgroup size at 256 on
-/// most adapters, so we fan out across workgroups with a fixed 1-D
-/// `CubeDim::new_1d(256)` and the kernel does a tail bounds check.
-#[cfg(feature = "_gpu")]
-fn prepare_elementwise_launch(total: usize) -> Result<(u32, u32)> {
-    const WORKGROUP_SIZE: u32 = 256;
-    let total = u32::try_from(total).map_err(|_| {
-        cubecl_wgpu_err(format!(
-            "elementwise launch cell count {total} exceeds CubeCL u32 launch limit"
-        ))
-    })?;
-    let workgroup_count = total.div_ceil(WORKGROUP_SIZE).max(1);
-    Ok((workgroup_count, WORKGROUP_SIZE))
-}
-
-/// Compute `(workgroup_count, workgroup_size)` for a one-thread-per-row
-/// launch. We use a 1-D launch (`CubeDim::new_1d(WORKGROUP_SIZE)`) and
-/// round up the row count to whole workgroups; the kernel itself bounds-
-/// checks against `output.len()`.
-#[cfg(feature = "_gpu")]
-fn prepare_per_row_launch(rows: usize) -> Result<(u32, u32)> {
-    const WORKGROUP_SIZE: u32 = 64; // rows per layer are typically << #cells;
-    // a smaller workgroup avoids wasting threads
-    // on tail bounds checks.
-    let rows = u32::try_from(rows).map_err(|_| {
-        cubecl_wgpu_err(format!(
-            "per-row launch row count {rows} exceeds CubeCL u32 launch limit"
-        ))
-    })?;
-    let workgroup_count = rows.div_ceil(WORKGROUP_SIZE).max(1);
-    Ok((workgroup_count, WORKGROUP_SIZE))
-}
-
 #[cfg(feature = "_gpu")]
 fn run_add_inplace_d_wgpu(lhs: &WgpuDeviceBuffer, rhs: &WgpuDeviceBuffer) -> Result<()> {
     if lhs.len_f32() != rhs.len_f32() {
@@ -2525,7 +2491,7 @@ fn run_add_inplace_d_wgpu(lhs: &WgpuDeviceBuffer, rhs: &WgpuDeviceBuffer) -> Res
     }
     let len = lhs.len_f32();
     let client = lhs.client();
-    let (workgroup_count, workgroup_size) = prepare_elementwise_launch(len)?;
+    let (workgroups, threads) = (cell_count(len)?, cell_dim());
 
     // Same swap-on-write discipline as `run_linear_d_wgpu`: launch a
     // dedicated out-of-place kernel into a fresh output handle, then
@@ -2537,8 +2503,8 @@ fn run_add_inplace_d_wgpu(lhs: &WgpuDeviceBuffer, rhs: &WgpuDeviceBuffer) -> Res
     unsafe {
         add_out_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
-            CubeDim::new_1d(workgroup_size),
+            workgroups,
+            threads,
             BufferArg::from_raw_parts(lhs_handle, len),
             BufferArg::from_raw_parts(rhs_handle, len),
             BufferArg::from_raw_parts(out_handle.clone(), len),
@@ -2612,13 +2578,13 @@ fn run_copy_into_d_wgpu(
     })?;
     let len = src.len_f32();
     let client = src.client();
-    let (workgroup_count, workgroup_size) = prepare_elementwise_launch(len)?;
+    let (workgroups, threads) = (cell_count(len)?, cell_dim());
 
     unsafe {
         copy_into_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
-            CubeDim::new_1d(workgroup_size),
+            workgroups,
+            threads,
             BufferArg::from_raw_parts(src.clone_handle(), src.len_f32()),
             BufferArg::from_raw_parts(dst.clone_handle(), dst.len_f32()),
             dst_offset_u32,
@@ -2642,15 +2608,15 @@ fn copy_into_f32(src: &[f32], dst: &mut [f32], dst_offset: u32) {
 fn run_gelu_inplace_d_wgpu(x: &WgpuDeviceBuffer) -> Result<()> {
     let len = x.len_f32();
     let client = x.client();
-    let (workgroup_count, workgroup_size) = prepare_elementwise_launch(len)?;
+    let (workgroups, threads) = (cell_count(len)?, cell_dim());
     let in_handle = x.clone_handle();
     let out_handle = client.empty(len * std::mem::size_of::<f32>());
 
     unsafe {
         gelu_out_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
-            CubeDim::new_1d(workgroup_size),
+            workgroups,
+            threads,
             BufferArg::from_raw_parts(in_handle, len),
             BufferArg::from_raw_parts(out_handle.clone(), len),
         );
@@ -2671,7 +2637,7 @@ fn run_mul_inplace_d_wgpu(lhs: &WgpuDeviceBuffer, rhs: &WgpuDeviceBuffer) -> Res
     }
     let len = lhs.len_f32();
     let client = lhs.client();
-    let (workgroup_count, workgroup_size) = prepare_elementwise_launch(len)?;
+    let (workgroups, threads) = (cell_count(len)?, cell_dim());
     let lhs_handle = lhs.clone_handle();
     let rhs_handle = rhs.clone_handle();
     let out_handle = client.empty(len * std::mem::size_of::<f32>());
@@ -2679,8 +2645,8 @@ fn run_mul_inplace_d_wgpu(lhs: &WgpuDeviceBuffer, rhs: &WgpuDeviceBuffer) -> Res
     unsafe {
         mul_out_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
-            CubeDim::new_1d(workgroup_size),
+            workgroups,
+            threads,
             BufferArg::from_raw_parts(lhs_handle, len),
             BufferArg::from_raw_parts(rhs_handle, len),
             BufferArg::from_raw_parts(out_handle.clone(), len),
@@ -2695,15 +2661,15 @@ fn run_mul_inplace_d_wgpu(lhs: &WgpuDeviceBuffer, rhs: &WgpuDeviceBuffer) -> Res
 fn run_silu_inplace_d_wgpu(x: &WgpuDeviceBuffer) -> Result<()> {
     let len = x.len_f32();
     let client = x.client();
-    let (workgroup_count, workgroup_size) = prepare_elementwise_launch(len)?;
+    let (workgroups, threads) = (cell_count(len)?, cell_dim());
     let in_handle = x.clone_handle();
     let out_handle = client.empty(len * std::mem::size_of::<f32>());
 
     unsafe {
         silu_out_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
-            CubeDim::new_1d(workgroup_size),
+            workgroups,
+            threads,
             BufferArg::from_raw_parts(in_handle, len),
             BufferArg::from_raw_parts(out_handle.clone(), len),
         );
@@ -2738,14 +2704,12 @@ fn run_layer_norm_d_wgpu(
     out: &WgpuDeviceBuffer,
 ) -> Result<()> {
     let client = x.client();
-    let rows = u32::try_from(rows)
-        .map_err(|_| cubecl_wgpu_err(format!("layer_norm_d: {rows} rows exceed u32")))?;
     let out_handle = client.empty(out.len_f32() * std::mem::size_of::<f32>());
 
     unsafe {
         layer_norm_row_f32::launch_unchecked(
             client,
-            CubeCount::Static(rows.max(1), 1, 1),
+            grid(client, "layer_norm_d", [rows.max(1), 1, 1])?,
             CubeDim::new_1d(LAYER_NORM_THREADS),
             BufferArg::from_raw_parts(x.clone_handle(), x.len_f32()),
             BufferArg::from_raw_parts(weight.clone_handle(), weight.len_f32()),
@@ -2770,14 +2734,18 @@ fn run_rmsnorm_d_wgpu(
     out: &WgpuDeviceBuffer,
 ) -> Result<()> {
     let client = x.client();
-    let (workgroup_count, workgroup_size) = prepare_per_row_launch(rows)?;
+    // One thread per row. Rows are far fewer than values, so a smaller workgroup
+    // than an elementwise launch has wastes fewer threads past the last one.
+    const ROW_THREADS: u32 = 64;
+    let workgroups = wrapped("rmsnorm_d", rows.div_ceil(ROW_THREADS as usize))?;
+    let threads = CubeDim::new_1d(ROW_THREADS);
     let out_handle = client.empty(out.len_f32() * std::mem::size_of::<f32>());
 
     unsafe {
         rmsnorm_naive_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
-            CubeDim::new_1d(workgroup_size),
+            workgroups,
+            threads,
             BufferArg::from_raw_parts(x.clone_handle(), x.len_f32()),
             BufferArg::from_raw_parts(weight.clone_handle(), weight.len_f32()),
             BufferArg::from_raw_parts(out_handle.clone(), out.len_f32()),
@@ -2802,15 +2770,15 @@ fn run_rope_tables_d_wgpu(
     let total_rows = len / head_dim;
     let total_pairs = total_rows * (head_dim / 2);
     let client = x.client();
-    let (workgroup_count, workgroup_size) = prepare_elementwise_launch(total_pairs)?;
+    let (workgroups, threads) = (cell_count(total_pairs)?, cell_dim());
     let in_handle = x.clone_handle();
     let out_handle = client.empty(len * std::mem::size_of::<f32>());
 
     unsafe {
         rope_tables_rows_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
-            CubeDim::new_1d(workgroup_size),
+            workgroups,
+            threads,
             BufferArg::from_raw_parts(in_handle, len),
             BufferArg::from_raw_parts(cos.clone_handle(), cos.len_f32()),
             BufferArg::from_raw_parts(sin.clone_handle(), sin.len_f32()),
@@ -2834,14 +2802,14 @@ fn run_expand_kv_heads_d_wgpu(
 ) -> Result<()> {
     let len = dst.len_f32();
     let client = src.client();
-    let (workgroup_count, workgroup_size) = prepare_elementwise_launch(len)?;
+    let (workgroups, threads) = (cell_count(len)?, cell_dim());
     let out_handle = client.empty(len * std::mem::size_of::<f32>());
 
     unsafe {
         expand_kv_heads_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
-            CubeDim::new_1d(workgroup_size),
+            workgroups,
+            threads,
             BufferArg::from_raw_parts(src.clone_handle(), src.len_f32()),
             BufferArg::from_raw_parts(out_handle.clone(), len),
             head_dim,
@@ -2884,14 +2852,14 @@ fn run_add_positional_embedding_d_wgpu(
     }
 
     let client = x.client();
-    let (workgroup_count, workgroup_size) = prepare_elementwise_launch(len)?;
+    let (workgroups, threads) = (cell_count(len)?, cell_dim());
     let out_handle = client.empty(len * std::mem::size_of::<f32>());
 
     unsafe {
         add_positional_embedding_out_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
-            CubeDim::new_1d(workgroup_size),
+            workgroups,
+            threads,
             BufferArg::from_raw_parts(x.clone_handle(), x.len_f32()),
             BufferArg::from_raw_parts(pe.clone_handle(), pe.len_f32()),
             BufferArg::from_raw_parts(out_handle.clone(), len),
@@ -3190,7 +3158,7 @@ fn run_attention_encoder_d_wgpu(
             seq * n_head
         ))
     })?;
-    let workgroup_count = total.div_ceil(ENC_ATTN_WG).max(1);
+    let workgroups = wrapped("attention_encoder_d", total.div_ceil(ENC_ATTN_WG) as usize)?;
 
     let client = q.client();
     let out_handle = client.empty(expected * std::mem::size_of::<f32>());
@@ -3198,7 +3166,7 @@ fn run_attention_encoder_d_wgpu(
     unsafe {
         attention_encoder_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
+            workgroups,
             CubeDim::new_1d(ENC_ATTN_WG),
             BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
             BufferArg::from_raw_parts(k.clone_handle(), k.len_f32()),
@@ -3256,14 +3224,17 @@ fn run_attention_encoder_batched_d_wgpu(
             rows * n_head
         ))
     })?;
-    let workgroup_count = total.div_ceil(ENC_ATTN_WG).max(1);
+    let workgroups = wrapped(
+        "attention_encoder_batched_d",
+        total.div_ceil(ENC_ATTN_WG) as usize,
+    )?;
     let client = q.client();
     let out_handle = client.empty(expected * std::mem::size_of::<f32>());
 
     unsafe {
         attention_encoder_batched_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
+            workgroups,
             CubeDim::new_1d(ENC_ATTN_WG),
             BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
             BufferArg::from_raw_parts(k.clone_handle(), k.len_f32()),
@@ -3423,7 +3394,10 @@ fn run_attention_decoder_causal_d_wgpu(
         ))
     })?;
     // Reuse the same workgroup size as the encoder kernel.
-    let workgroup_count = total.div_ceil(ENC_ATTN_WG).max(1);
+    let workgroups = wrapped(
+        "attention_decoder_causal_d",
+        total.div_ceil(ENC_ATTN_WG) as usize,
+    )?;
 
     let client = q.client();
     let out_handle = client.empty(expected * std::mem::size_of::<f32>());
@@ -3431,7 +3405,7 @@ fn run_attention_decoder_causal_d_wgpu(
     unsafe {
         attention_decoder_causal_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
+            workgroups,
             CubeDim::new_1d(ENC_ATTN_WG),
             BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
             BufferArg::from_raw_parts(k.clone_handle(), k.len_f32()),
@@ -3576,9 +3550,6 @@ fn run_attention_decoder_incremental_d_wgpu(
             visible
         ))
     })?;
-    let n_head_u32 = u32::try_from(n_head).map_err(|_| {
-        cubecl_wgpu_err("attention_decoder_incremental_d n_head exceeds u32".to_string())
-    })?;
 
     let client = q.client();
     // Scores scratch: n_head * visible floats, zeroed so uninitialised reads
@@ -3590,7 +3561,7 @@ fn run_attention_decoder_incremental_d_wgpu(
     unsafe {
         attention_decoder_incremental_f32::launch_unchecked(
             client,
-            CubeCount::Static(n_head_u32, 1, 1),
+            wrapped("attention_decoder_incremental_d", n_head)?,
             CubeDim::new_1d(1),
             BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
             BufferArg::from_raw_parts(past_k.clone_handle(), past_k.len_f32().max(1)),
@@ -3731,7 +3702,10 @@ fn run_attention_decoder_incremental_cache_d_wgpu(
     let total = u32::try_from(n_head).map_err(|_| {
         cubecl_wgpu_err("attention_decoder_incremental_cache_d n_head exceeds u32".to_string())
     })?;
-    let workgroup_count = total.div_ceil(ENC_ATTN_WG).max(1);
+    let workgroups = wrapped(
+        "attention_decoder_incremental_cache_d",
+        total.div_ceil(ENC_ATTN_WG) as usize,
+    )?;
 
     let client = q.client();
     let out_handle = client.empty(state * std::mem::size_of::<f32>());
@@ -3739,7 +3713,7 @@ fn run_attention_decoder_incremental_cache_d_wgpu(
     unsafe {
         attention_decoder_incremental_cache_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
+            workgroups,
             CubeDim::new_1d(ENC_ATTN_WG),
             BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
             BufferArg::from_raw_parts(key_cache.clone_handle(), key_cache.len_f32()),
@@ -3895,7 +3869,10 @@ fn run_attention_decoder_incremental_cache_append_d_wgpu(
             "attention_decoder_incremental_cache_append_d n_head exceeds u32".to_string(),
         )
     })?;
-    let workgroup_count = total.div_ceil(ENC_ATTN_WG).max(1);
+    let workgroups = wrapped(
+        "attention_decoder_incremental_cache_append_d",
+        total.div_ceil(ENC_ATTN_WG) as usize,
+    )?;
 
     let client = q.client();
     let out_handle = client.empty(state * std::mem::size_of::<f32>());
@@ -3903,7 +3880,7 @@ fn run_attention_decoder_incremental_cache_append_d_wgpu(
     unsafe {
         attention_decoder_incremental_cache_append_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
+            workgroups,
             CubeDim::new_1d(ENC_ATTN_WG),
             BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
             BufferArg::from_raw_parts(key_cache.clone_handle(), key_cache.len_f32()),
@@ -4072,7 +4049,10 @@ fn run_attention_decoder_cross_d_wgpu(
         ))
     })?;
     // Reuse the same workgroup size as the encoder and decoder self-attention kernels.
-    let workgroup_count = total.div_ceil(ENC_ATTN_WG).max(1);
+    let workgroups = wrapped(
+        "attention_decoder_cross_d",
+        total.div_ceil(ENC_ATTN_WG) as usize,
+    )?;
 
     let client = q.client();
     let out_handle = client.empty(q_expected * std::mem::size_of::<f32>());
@@ -4080,7 +4060,7 @@ fn run_attention_decoder_cross_d_wgpu(
     unsafe {
         attention_decoder_cross_f32::launch_unchecked(
             client,
-            CubeCount::Static(workgroup_count, 1, 1),
+            workgroups,
             CubeDim::new_1d(ENC_ATTN_WG),
             BufferArg::from_raw_parts(q.clone_handle(), q.len_f32()),
             BufferArg::from_raw_parts(k.clone_handle(), k.len_f32()),
@@ -4662,13 +4642,12 @@ fn launch_linear_out_by_in_kernel(
     // Validate shape fits the u32 launch limits (reuses the tiled checks).
     prepare_linear_launch(rows, in_features, out_features)?;
     // Register-blocked grid: one workgroup per RT_BM×RT_BN output block.
-    let cube_count_x = (out_features as u32).div_ceil(RT_BN as u32).max(1);
-    let cube_count_y = (rows as u32).div_ceil(RT_BM as u32).max(1);
+    let groups = [out_features.div_ceil(RT_BN), rows.div_ceil(RT_BM), 1];
 
     unsafe {
         linear_out_by_in_regtiled_f32::launch_unchecked(
             client,
-            CubeCount::Static(cube_count_x, cube_count_y, 1),
+            grid(client, "linear_out_by_in", groups)?,
             // CubeDim x = out-tile axis (tx, RT_BN/RT_TN), y = row-tile axis
             // (ty, RT_BM/RT_TM).
             CubeDim::new_2d((RT_BN / RT_TN) as u32, (RT_BM / RT_TM) as u32),

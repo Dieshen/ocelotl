@@ -7,6 +7,7 @@
 use cubecl::prelude::*;
 use ocelotl_core::Result;
 
+use super::dispatch::grid;
 use super::{CMMA_TILE, CmmaF16Weight, WgpuDeviceBuffer};
 
 /// Values of the inner dimension staged through shared memory at a time.
@@ -185,11 +186,15 @@ pub(super) fn run_linear_cmma_f16(
     unsafe {
         gemm_f16_cmma::launch_unchecked(
             client,
-            CubeCount::Static(
-                out_features.div_ceil(block_cols) as u32,
-                rows.div_ceil(block_rows) as u32,
-                1,
-            ),
+            grid(
+                client,
+                "linear_placed_d",
+                [
+                    out_features.div_ceil(block_cols),
+                    rows.div_ceil(block_rows),
+                    1,
+                ],
+            )?,
             CubeDim::new_1d((row_planes * CMMA_COL_PLANES) as u32 * plane),
             CMMA_LANES,
             BufferArg::from_raw_parts(x_buf.clone_handle(), rows * in_features / CMMA_LANES),

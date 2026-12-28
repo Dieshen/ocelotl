@@ -462,7 +462,7 @@ fn run_rounded(
     )?;
     let shape = (rows, k, width);
     out.set_handle(if int8_linear::fits(client, width, k) {
-        int8_linear::run_gemm_i8(client, x, bytes, shape)
+        int8_linear::run_gemm_i8(client, x, bytes, shape)?
     } else {
         run_linear_dot(client, x, bytes, WEIGHT_BLOCK, shape)?
     });
