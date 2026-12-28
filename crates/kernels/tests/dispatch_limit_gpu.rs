@@ -189,8 +189,8 @@ fn a_layer_norm_of_too_many_rows_is_an_error_or_right() {
     let (w, b) = (data(hidden, 12, 1.0), data(hidden, 13, 0.5));
     let out = gpu.alloc(rows * hidden).unwrap();
     let done = gpu.layer_norm_d(&up(&x), rows, hidden, &up(&w), &up(&b), 1e-5, &out);
-    // CUDA's first axis takes 2^31 workgroups.
-    if cfg!(feature = "cubecl-cuda") {
+    // The first axis takes far more on CUDA and ROCm.
+    if cfg!(any(feature = "cubecl-cuda", feature = "cubecl-hip")) {
         done.unwrap();
         let mut want = vec![0.0; rows * hidden];
         ocelotl_kernels::layer_norm_scalar(&x, rows, hidden, &w, &b, 1e-5, &mut want);
