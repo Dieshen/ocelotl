@@ -61,4 +61,7 @@ bit-identical to an earlier version's.
 compiled kernel. Which one is not known. The day also saw one GPU page fault, in the copy engine and probably while
 weights were loading. Both were the first run of a newly built ROCm binary. Two cases do not show that this matters.
 
+30 new processes at 5fa34fe were clean: 911 tensors read back from the card, 45 compiled kernels and the logits were
+the same in all of them. That puts the rate under about 10% of processes, at 95% confidence. It is not a fix.
+
 **What to do.** Nothing in ocelotl detects it. On that card Vulkan has not shown it and reads prompts faster.

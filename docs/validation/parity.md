@@ -801,7 +801,8 @@ gate keeps 512 rows and its logits did not change by a bit.
 
 On an RX 6600M the same test gives 0 for more than 8 rows and at most 3.0e-11 for
 fewer, on ROCm and Vulkan. `skipped_rounded_rows_change_no_logits` (5fa34fe) does it
-with rounding: 0 for 699, 350 and 9 rows on both. The gate's logits are those of
+with rounding: 0 for 699, 350 and 9 rows on both, and on the RTX 4080 Laptop with
+CUDA. The gate's logits are those of
 b64cbb0 on both, but on ROCm only in two runs of three: the first was wrong
 throughout ([known issues](../known-issues.md)).
 

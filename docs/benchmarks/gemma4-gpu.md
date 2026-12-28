@@ -101,7 +101,19 @@ another card so far, an RTX 4080 Laptop (12 GB, driver 581.80, CUDA 13.0), CUDA,
 - The laptop was throttled by heat in nearly every run (86 to 88 C), and the last build ran at 4 to 12% higher
   clocks. Read the ratios, about 1.4 for each step, and not the speeds.
 - llama.cpp b11606, in the first table of this section, runs all layers for all rows. 7b923e6 skips them too, so
-  a newer build is likely to be faster than that table says on CUDA. Not measured.
+  a newer build is likely to be faster than that table says on CUDA.
+
+llama.cpp b13368 on the same laptop, its official CUDA 12.4 build, averages of three rounds. ocelotl is 46ad2e0,
+timed in a session of its own with a cooler card, so these are close estimates:
+
+| Q4_K_M, average tokens/s | ocelotl | llama.cpp, `-fa 0` | llama.cpp, `-fa 1` |
+|---|---:|---:|---:|
+| 1,024-token prompt | 6,021 | 7,544 | **8,460** |
+| writing after 128 | 50.8 | 93.8 | **97.6** |
+| writing after 1,024 | 48.3 | 90.9 | **92.5** |
+
+**So llama.cpp reads 1.4 times and writes 1.9 times as fast.** Every other llama.cpp speed on this page is without
+flash attention, which is not its best.
 
 ### On an AMD card, without tensor cores
 
@@ -113,12 +125,12 @@ the versions taking turns; they agree to 1 token/s.
 | before (eea95ec) | 113 | 65 | |
 | the embedders' row kernel in f32 (30b9f10) | 471 | 525 | not rounded |
 | **signed bytes and the integer dot instruction** (0aa2037) | **1,121** | **808** | rounded as on CUDA |
-| llama.cpp 7b923e6, 60 prompts | 1,749 | crashed | |
+| llama.cpp 7b923e6, flash attention off, 60 prompts | 1,749 | crashed | |
 | signed bytes, timed again the next day (43b4be9) | 1,134 | 811 | the same |
 | **rows stop early** (baf675d) | **1,872** | **1,355** | the same |
 
 With 4,096 tokens the last two are 1,060 and 1,816 tokens/s on Vulkan, 777 and 1,324 on ROCm. llama.cpp was not
-timed again beside them.
+timed again beside them, and flash attention may make it faster, as it does on CUDA (above).
 
 - So the old kernel was slow, not f32. The likely reason, not profiled: neighbouring threads read the same bank
   of shared memory, which the embedders' kernel is laid out to avoid.
