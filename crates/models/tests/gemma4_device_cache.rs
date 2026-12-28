@@ -126,15 +126,31 @@ impl Reported {
 #[test]
 #[ignore = "needs a GPU and a pinned Gemma4 GGUF"]
 fn skipped_rows_change_no_logits() {
-    let model = model(false);
+    // Kept: all but one, half, the fewest that many-row kernels take, the most
+    // that few-row kernels take, and one.
+    check_skipped_rows(&model(false), &[1, 350, 691, 692, 699]);
+}
+
+/// The same with rounding, for as many kept rows as round. The logit gate reads
+/// half of each text this way.
+#[test]
+#[ignore = "needs a GPU and the pinned Q4_K_M Gemma4 GGUF"]
+fn skipped_rounded_rows_change_no_logits() {
+    let model = model(true);
+    if !model.rounds_prompts() {
+        println!("this device does not round: nothing tested");
+        return;
+    }
+    check_skipped_rows(&model, &[1, 350, 691]);
+}
+
+fn check_skipped_rows(model: &Gemma4DeviceModel, firsts: &[usize]) {
     let vocab = model.config().tokenizer_token_count;
     // Past the 512-row window, where the first kept row starts one of its own.
     let tokens = text(700);
     let whole = model.prefill_logits_from(&tokens, 0).unwrap();
     assert_eq!(whole.len(), tokens.len() * vocab);
-    // Kept: all but one, half, the fewest that many-row kernels take, the most
-    // that few-row kernels take, and one.
-    for first in [1, 350, 691, 692, 699] {
+    for &first in firsts {
         let logits = model.prefill_logits_from(&tokens, first).unwrap();
         assert_eq!(logits.len(), (tokens.len() - first) * vocab);
         // Up to 8 rows go through f32 kernels where tensor cores take more rows
