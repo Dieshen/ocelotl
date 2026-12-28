@@ -23,6 +23,10 @@ use ocelotl_models::gemma::{Gemma4Config, load_gemma4_text_model_from_gguf};
 
 /// llama.cpp's limit for a backend's matrix product against its CPU.
 const NMSE: f64 = 5e-4;
+/// The limit for a rounded prompt cut in pieces. Chosen, not measured, between
+/// two numbers from an RX 6600: correct runs sit near 1e-12, and positions one
+/// too low gave one cut only 3.07e-4, which passes [`NMSE`].
+const PIECES_NMSE: f64 = 1e-6;
 /// A top token may differ only where the whole pass prefers its own by less
 /// than this. Chosen, not measured.
 const TIE_NATS: f32 = 0.01;
@@ -72,8 +76,12 @@ fn compare(got: &[f32], want: &[f32]) -> (f64, f32) {
 
 /// The NMSE of `got`, after checking it and the top token.
 fn check(what: &str, got: &[f32], want: &[f32]) -> f64 {
+    check_within(NMSE, what, got, want)
+}
+
+fn check_within(limit: f64, what: &str, got: &[f32], want: &[f32]) -> f64 {
     let (nmse, lead) = compare(got, want);
-    assert!(nmse <= NMSE, "{what}: NMSE {nmse:e}");
+    assert!(nmse <= limit, "{what}: NMSE {nmse:e}");
     let (g, w) = (top(got), top(want));
     if g != w {
         println!("{what}: top token {g}, not {w}, which leads by {lead:.4} nats");
@@ -202,7 +210,7 @@ fn rounded_pieces_give_the_logits_of_whole_passes() {
             let logits = model.extend(&mut cache, &tokens[at..at + n]).unwrap();
             let want = &whole[(at + n - 1) * vocab..][..vocab];
             let what = format!("cut {cuts:?}, the {n} rows from {at}");
-            worst = worst.max(check(&what, &logits, want));
+            worst = worst.max(check_within(PIECES_NMSE, &what, &logits, want));
         }
         println!("cut {cuts:?}: worst NMSE {worst:.2e}");
     }

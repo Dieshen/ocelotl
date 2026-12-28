@@ -789,8 +789,9 @@ What the last one prints:
 Broken on purpose, on both runtimes: positions one too low after the first piece
 fail the first two at the first written token (8.0e-2, 9.0e-2), and a scale
 that also covers other blocks of the piece fails the third (2.5e-2, 3.5e-2). The
-third is a weak check of positions: that shift gave one of its cuts only 3.1e-4
-on Vulkan, and another cut failed it.
+third has its own limit, 1e-6, chosen and not measured: under 5e-4 the shifted
+positions passed one of its cuts on Vulkan, at 3.07e-4. Under 1e-6 that cut
+fails by itself on both runtimes.
 
 The distance to Google's original weights was not measured on this card.
 
