@@ -83,6 +83,26 @@ about 1,895 on Vulkan. So the CubeCL move changed the speed by a few percent at 
 A layer's attention at 1,024 rows went from 1.6 to 0.3 ms with a window of 512, and from 4.4 to 0.6 ms
 without one. The old kernel recomputed every softmax weight for every output column.
 
+### Signed bytes, and rows that stop early
+
+Q4_K_M prompts multiply in signed bytes on CUDA since 5bd32b2. On the RTX 4080 SUPER, three runs of 60 s,
+taking turns: 6,050, 6,035 and 5,973 tokens/s before (eea95ec), 7,352, 7,393 and 6,662 with it.
+
+Since baf675d the last 18 of 42 layers run only for the rows whose logits are asked for. That is measured on
+another card so far, an RTX 4080 Laptop (12 GB, driver 581.80, CUDA 13.0), CUDA, 60 s a run, taking turns:
+
+| 1,024-token prompt, average tokens/s | round 1 | round 2 | round 3 |
+|---|---:|---:|---:|
+| before both (eea95ec) | 1,766 | 1,671 | 1,658 |
+| signed bytes (5bd32b2) | 2,387 | 2,286 | 2,320 |
+| the same, after a refactor (b64cbb0) | 2,492 | 2,213 | 2,251 |
+| **rows stop early** (baf675d) | **3,186** | **3,225** | **3,327** |
+
+- The laptop was throttled by heat in nearly every run (86 to 88 C), and the last build ran at 4 to 12% higher
+  clocks. Read the ratios, about 1.4 for each step, and not the speeds.
+- llama.cpp b11606, in the first table of this section, runs all layers for all rows. 7b923e6 skips them too, so
+  a newer build is likely to be faster than that table says on CUDA. Not measured.
+
 ### On an AMD card, without tensor cores
 
 RX 6600M 8 GB, ROCm 7.2.4 and RADV, Linux, 2026-12-27, Q4_K_M. Two runs of 60 s for each ocelotl number,

@@ -39,7 +39,13 @@ versions may make breaking changes.
 - Q8_0 embedders on the GPU multiply bytes: 1.5 to 2.0 times as fast on Vulkan, 1.1 to
   1.4 on ROCm, 1.3 to 1.7 on CUDA. Inputs are now rounded to 8 bits, as on the CPU, which costs about one
   top-10 match in a hundred.
-- Gemma4 E4B Q4_K_M, 1,024-token prompt on an RTX 4080 SUPER: about 6,000 tokens/s
+- Gemma4 E4B Q4_K_M prompts multiply in signed bytes on CUDA, and on Vulkan and ROCm
+  devices with an integer dot instruction and no tensor cores. That is about 1.2 times
+  as fast on an RTX 4080 SUPER, and 10 to 12 times on an RX 6600M. It costs a little
+  accuracy; see `docs/validation/parity.md`. Q8_0 files are not rounded.
+- Gemma4 prompt rows skip the layers that make no keys and values unless their logits
+  are asked for: about 1.4 times as fast on an RTX 4080 Laptop, CUDA.
+- Before those two, a 1,024-token Q4_K_M prompt on an RTX 4080 SUPER: about 6,000 tokens/s
   on CUDA and 5,200 on Vulkan. Vulkan needs `VK_NV_cooperative_matrix2` for that; other
   devices keep the earlier kernel. See `docs/benchmarks/gemma4-gpu.md`.
 
