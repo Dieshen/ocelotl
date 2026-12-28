@@ -114,6 +114,11 @@ the versions taking turns; they agree to 1 token/s.
 | the embedders' row kernel in f32 (30b9f10) | 471 | 525 | not rounded |
 | **signed bytes and the integer dot instruction** (0aa2037) | **1,121** | **808** | rounded as on CUDA |
 | llama.cpp 7b923e6, 60 prompts | 1,749 | crashed | |
+| signed bytes, timed again the next day (43b4be9) | 1,134 | 811 | the same |
+| **rows stop early** (baf675d) | **1,872** | **1,355** | the same |
+
+With 4,096 tokens the last two are 1,060 and 1,816 tokens/s on Vulkan, 777 and 1,324 on ROCm. llama.cpp was not
+timed again beside them.
 
 - So the old kernel was slow, not f32. The likely reason, not profiled: neighbouring threads read the same bank
   of shared memory, which the embedders' kernel is laid out to avoid.

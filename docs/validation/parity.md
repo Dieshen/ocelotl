@@ -799,6 +799,12 @@ one too low (5.0e-3) and per-layer inputs one row early (3.3e-1) both fail it.
 With rounding, a prompt's last row now goes through those 18 layers unrounded. The
 gate keeps 512 rows and its logits did not change by a bit.
 
+On an RX 6600M the same test gives 0 for more than 8 rows and at most 3.0e-11 for
+fewer, on ROCm and Vulkan. `skipped_rounded_rows_change_no_logits` (5fa34fe) does it
+with rounding: 0 for 699, 350 and 9 rows on both. The gate's logits are those of
+b64cbb0 on both, but on ROCm only in two runs of three: the first was wrong
+throughout ([known issues](../known-issues.md)).
+
 **On an AMD card** (2026-12-24, commit 1b7c096, RX 6600, ROCm 7.2.4 and Vulkan,
 Q4_K_M). The layer check and the cached steps pass on both. The worst cached step
 is 3.2e-10 on ROCm and 4.3e-10 on Vulkan. That is far below the 1.6e-5 above,
