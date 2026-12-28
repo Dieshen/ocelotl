@@ -168,3 +168,92 @@ fn written_token_ops_timing() {
         );
     }
 }
+
+/// What keeps a replayed token slower than its kernels: a stand-in for one, with
+/// a matrix of its own for every product, then with the output matrix and its
+/// read back, and then with time in which the GPU waits for the host. Read the
+/// card's power limit and clock beside it: a laptop's may depend on that wait.
+#[test]
+#[ignore = "needs an idle GPU with 3.5 GB free"]
+fn waiting_for_the_host_timing() {
+    const LAYERS: usize = 42;
+    const SMALL: usize = 16;
+    const SECONDS: f64 = 20.0;
+    const VOCAB: usize = 262_144;
+    const PARTS: usize = 8;
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let ones = |n: usize| gpu.upload(&vec![0.5_f32; n]).unwrap();
+    let place = |format, block_bytes: usize, k: usize, n: usize| {
+        let packed = vec![0x11_u8; k / 256 * block_bytes * n];
+        gpu.place_packed_linear(format, &packed, n, k).unwrap()
+    };
+    // As in the Q4_K_M file, whose 10,240 to 2,560 matrices are Q6_K.
+    let shapes = [
+        (PackedFormat::Q4K, 144, 2560, 2048),
+        (PackedFormat::Q4K, 144, 2048, 2560),
+        (PackedFormat::Q4K, 144, 2560, 10240),
+        (PackedFormat::Q4K, 144, 2560, 10240),
+        (PackedFormat::Q6K, 210, 10240, 2560),
+    ];
+    let layers: Vec<Vec<_>> = (0..LAYERS)
+        .map(|_| shapes.iter().map(|s| place(s.0, s.1, s.2, s.3)).collect())
+        .collect();
+    let inputs = shapes.map(|s| ones(s.2));
+    let output_matrix: Vec<_> = (0..PARTS)
+        .map(|_| place(PackedFormat::Q4K, 144, 2560, VOCAB / PARTS))
+        .collect();
+    let (hidden, scale) = (ones(2560), ones(2560));
+
+    // The tensors a token ends with: one small one, or the logits.
+    let token = |logits: bool| {
+        let small = gpu.alloc(2560)?;
+        for weights in &layers {
+            for (x, weight) in inputs.iter().zip(weights) {
+                let out = gpu.alloc(weight.out_features())?;
+                gpu.linear_placed_d(x, 1, weight, None, &out)?;
+            }
+            for _ in 0..SMALL {
+                gpu.rmsnorm_rows_d(&hidden, 2560, &scale, 1e-6, &small)?;
+            }
+        }
+        if !logits {
+            return Ok(vec![small]);
+        }
+        output_matrix
+            .iter()
+            .map(|part| {
+                let out = gpu.alloc(part.out_features())?;
+                gpu.linear_placed_d(&hidden, 1, part, None, &out)?;
+                Ok(out)
+            })
+            .collect::<ocelotl_core::Result<Vec<_>>>()
+    };
+    let recorded = [false, true].map(|logits| gpu.record(|| token(logits)).unwrap());
+    for round in 1..=2 {
+        for (name, (recording, made)) in ["layers", "with logits"].iter().zip(&recorded) {
+            for wait in [0.0, 1.5] {
+                let mut times = Vec::new();
+                let started = Instant::now();
+                while started.elapsed().as_secs_f64() < SECONDS {
+                    let token = Instant::now();
+                    recording.replay().unwrap();
+                    gpu.read_each_d(made, |_, values| assert!(values[0].is_finite()))
+                        .unwrap();
+                    // Busy, as the host is with the logits and the next inputs.
+                    let read = Instant::now();
+                    while read.elapsed().as_secs_f64() * 1e3 < wait {
+                        std::hint::spin_loop();
+                    }
+                    times.push(token.elapsed().as_secs_f64() * 1e3);
+                }
+                times.sort_by(f64::total_cmp);
+                let median = times[times.len() / 2];
+                println!(
+                    "round {round}, {name:11}, host {wait:.1} ms: {median:6.2} ms a token, {:6.2} \
+                     without the host's",
+                    median - wait
+                );
+            }
+        }
+    }
+}
