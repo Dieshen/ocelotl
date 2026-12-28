@@ -38,6 +38,8 @@ mod decoder_ops;
 #[cfg(feature = "_gpu")]
 mod encoder_ops;
 #[cfg(feature = "_gpu")]
+mod int8_linear;
+#[cfg(feature = "_gpu")]
 mod packed_linear;
 #[cfg(feature = "_gpu")]
 mod packed_rows;

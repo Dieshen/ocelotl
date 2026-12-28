@@ -5,7 +5,9 @@
 //! buffer and runs the ordinary linear kernel on it: f16 on tensor
 //! cores where the device has them, else f32. f16 needs activations below
 //! 65,504; place with [`CubeClKernelBackend::without_cmma`] where they are not.
-//! The loader's
+//! Weights placed with [`CubeClKernelBackend::place_rounded_linear`] multiply in
+//! signed bytes instead, on tensor cores where `int8_linear` can and with the
+//! integer dot instruction on Vulkan and ROCm devices without any. The loader's
 //! `GgufQuantizedRows` is the reference for the block formats, held to this by
 //! `ocelotl-models`' `packed_linear_gpu` test.
 
@@ -15,6 +17,10 @@ use cubecl::prelude::*;
 use ocelotl_core::Result;
 
 use super::decoder_ops::{cell_count, cell_dim};
+use super::encoder_ops::{
+    Precision, RowsWeight, has_byte_dot, round_rows, run_linear_dot, run_linear_rows,
+};
+use super::int8_linear::{self, Rounded, WEIGHT_BLOCK};
 use super::packed_rows::run_packed_rows;
 use super::{
     CmmaF16Weight, CubeClKernelBackend, WgpuDeviceBuffer, cmma_f16_fits, cubecl_wgpu_err,
@@ -66,6 +72,9 @@ pub(super) struct PackedWeight {
     pub(super) format: PackedFormat,
     /// Multiply in f16 on tensor cores rather than in f32.
     tensor_core: bool,
+    /// Multiply in signed bytes, each block of the weights in one of these
+    /// scales.
+    block_scales: Option<cubecl::server::Handle>,
 }
 
 impl CubeClKernelBackend {
@@ -108,8 +117,94 @@ impl CubeClKernelBackend {
                 words: bytes.len() / 4,
                 format,
                 tensor_core,
+                block_scales: None,
             },
         ))
+    }
+
+    /// [`Self::place_packed_linear`], for a weight whose products of more than 8
+    /// rows may round it and its inputs to signed bytes. That is faster on CUDA,
+    /// and with the integer dot instruction on Vulkan and ROCm devices without
+    /// tensor cores. [`Self::rounds_inputs`] tells whether this one's do.
+    /// Elsewhere, for other formats than Q4_K and Q6_K, and on a backend
+    /// `without_cmma`, it is placed as ever.
+    pub fn place_rounded_linear(
+        &self,
+        format: PackedFormat,
+        data: &[u8],
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<DeviceLinear> {
+        let placed = self.place_packed_linear(format, data, out_features, in_features)?;
+        let six = match format {
+            PackedFormat::Q4K => false,
+            PackedFormat::Q6K => true,
+            PackedFormat::Q5K | PackedFormat::Q8_0 => return Ok(placed),
+        };
+        let weight: &PackedWeight = placed.backend_data().expect("just placed");
+        let tensor_cores = int8_linear::fits(&weight.client, out_features, in_features);
+        // CUDA has tensor cores for everything the models here place.
+        let dot =
+            has_byte_dot(&weight.client) && weight.client.name() != "cuda" && !weight.tensor_core;
+        if !self.allow_cmma || !(tensor_cores || dot) {
+            return Ok(placed);
+        }
+        let blocks = out_features * in_features / WEIGHT_BLOCK;
+        let data = (weight.handle.clone(), weight.words);
+        let weight = PackedWeight {
+            client: weight.client.clone(),
+            handle: weight.handle.clone(),
+            block_scales: Some(int8_linear::weight_scales(
+                &weight.client,
+                data,
+                blocks,
+                six,
+            )?),
+            ..*weight
+        };
+        Ok(DeviceLinear::backend(
+            format.kind(),
+            out_features,
+            in_features,
+            weight,
+        ))
+    }
+
+    /// Whether products of many rows with this weight round both to signed bytes:
+    /// the inputs with one scale per 32 values, the weights with one per 256.
+    pub fn rounds_inputs(&self, weight: &DeviceLinear) -> bool {
+        weight
+            .backend_data::<PackedWeight>()
+            .is_some_and(|w| w.block_scales.is_some())
+    }
+
+    /// `x` through each of `weights` in turn, as `linear_placed_d` without a
+    /// bias. Inputs that have to be rounded are rounded once for all of them.
+    pub fn linear_placed_each_d(
+        &self,
+        x: &DeviceTensor,
+        rows: usize,
+        weights: &[&DeviceLinear],
+    ) -> Result<Vec<DeviceTensor>> {
+        let mut rounded = None;
+        weights
+            .iter()
+            .map(|weight| {
+                let out = self.alloc(rows * weight.out_features())?;
+                match weight.backend_data::<PackedWeight>() {
+                    Some(w) if w.block_scales.is_some() && rows > FEW_ROWS => {
+                        crate::validate_linear_placed_shapes(x, rows, weight, None, &out)?;
+                        let op = "linear_placed_each_d";
+                        let x = super::decoder_ops::resident(op, "x", x)?;
+                        let out = super::decoder_ops::resident(op, "out", &out)?;
+                        let shape = (rows, weight.in_features(), weight.out_features());
+                        run_rounded(x, &mut rounded, w, shape, out)?;
+                    }
+                    _ => self.linear_placed_d(x, rows, weight, None, &out)?,
+                }
+                Ok(out)
+            })
+            .collect()
     }
 
     /// Upload `values` values as GGUF blocks and unpack them on the device to
@@ -141,6 +236,7 @@ impl CubeClKernelBackend {
             words: bytes.len() / 4,
             format,
             tensor_core: false,
+            block_scales: None,
         };
         let out = self.alloc(values)?;
         super::decoder_ops::resident("upload_packed", "out", &out)?
@@ -343,6 +439,36 @@ fn unpack<F: Float + CubeElement>(
 /// SUPER that is faster at 8 rows and slower at 16, on CUDA and on Vulkan.
 const FEW_ROWS: usize = 8;
 
+/// `x · weight` in signed bytes. `rounded` is `x`, once something rounded it.
+fn run_rounded(
+    x: &WgpuDeviceBuffer,
+    rounded: &mut Option<Rounded>,
+    weight: &PackedWeight,
+    (rows, k, width): (usize, usize, usize),
+    out: &WgpuDeviceBuffer,
+) -> Result<()> {
+    let scales = weight.block_scales.clone().expect("a rounded weight");
+    if rounded.is_none() {
+        *rounded = Some(round_rows(x)?);
+    }
+    let x = rounded.clone().expect("just made");
+    let client = &weight.client;
+    let bytes = int8_linear::weight_bytes(
+        client,
+        (weight.handle.clone(), weight.words),
+        scales,
+        width * k / WEIGHT_BLOCK,
+        weight.format == PackedFormat::Q6K,
+    )?;
+    let shape = (rows, k, width);
+    out.set_handle(if int8_linear::fits(client, width, k) {
+        int8_linear::run_gemm_i8(client, x, bytes, shape)
+    } else {
+        run_linear_dot(client, x, bytes, WEIGHT_BLOCK, shape)?
+    });
+    Ok(())
+}
+
 pub(super) fn run_packed_linear(
     x_buf: &WgpuDeviceBuffer,
     rows: usize,
@@ -354,6 +480,10 @@ pub(super) fn run_packed_linear(
 ) -> Result<()> {
     if rows <= FEW_ROWS && bias_buf.is_none() && out_features <= 65_535 {
         return run_packed_rows(x_buf, rows, weight, in_features, out_features, out_buf);
+    }
+    if weight.block_scales.is_some() && bias_buf.is_none() {
+        let shape = (rows, in_features, out_features);
+        return run_rounded(x_buf, &mut None, weight, shape, out_buf);
     }
     let elements = in_features * out_features;
     if weight.tensor_core {
@@ -370,6 +500,11 @@ pub(super) fn run_packed_linear(
             bias_buf,
             out_buf,
         );
+    }
+    if bias_buf.is_none() {
+        let handle = unpack::<f32>(weight, elements, 1.0)?;
+        let dense = RowsWeight::unpacked(handle, in_features, out_features, Precision::F32);
+        return run_linear_rows(x_buf, &dense, rows, out_buf);
     }
     let dense = WgpuDeviceBuffer {
         client: weight.client.clone(),

@@ -8,7 +8,9 @@
 //!
 //! The CPU side runs the packed weights dequantized to f32. Its usual kernels
 //! copy llama.cpp and round the activations to 8 bits too. The GPU does not, so
-//! here neither side does: that would hide the errors looked for.
+//! here neither side does: that would hide the errors looked for. The exception
+//! is Q4_K and Q6_K on CUDA and on cards without tensor cores, which round weights and inputs by a rule of their
+//! own; there the CPU side does the same rounding, written separately.
 //!
 //! Limits are llama.cpp's for a backend against its CPU
 //! (`tests/test-backend-ops.cpp`, b11606): NMSE `5e-4` after a matrix product.
@@ -25,11 +27,12 @@ use std::sync::{Arc, Mutex};
 
 use ocelotl_core::{Result, TokenId};
 use ocelotl_kernels::bf16::{Bf16Activations, Bf16MatrixRef};
+use ocelotl_kernels::cubecl_backend::GPU_F32_KIND;
 use ocelotl_kernels::k_quant::{GgmlKQuantKind, GgmlKQuantMatrixRef};
 use ocelotl_kernels::q8_0::{Q8_0Activations, Q8_0MatrixRef};
 use ocelotl_kernels::{
     CpuKernelBackend, CpuKernelMode, CubeClKernelBackend, DeviceTensor, KernelBackend,
-    KernelContext,
+    KernelContext, LinearWeight,
 };
 use ocelotl_loader::{
     GgmlTensorType, GgufQuantizedRows, LoadedGgufKQuantTensorBytes, inspect_gguf,
@@ -49,6 +52,30 @@ const FAULT_LAYER: usize = 20;
 struct ExactLinears {
     cpu: CpuKernelBackend,
     peaks: Mutex<BTreeMap<(usize, usize), f32>>,
+    /// Round Q4_K and Q6_K layers as the GPU does for a prompt.
+    rounds: bool,
+}
+
+/// Whether prompts are rounded here: on CUDA, and on Vulkan and ROCm cards
+/// without tensor cores.
+fn should_round() -> bool {
+    let small = LinearWeight::F32(vec![0.0; 256]);
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let kind = gpu.place_linear(&small, 16, 16).unwrap().kind();
+    cfg!(feature = "cubecl-cuda")
+        || cfg!(any(feature = "cubecl-vulkan", feature = "cubecl-hip")) && kind == GPU_F32_KIND
+}
+
+/// `values` to 8 bits and back, each `group` of them with one scale.
+fn round_to_bytes(values: &mut [f32], group: usize) {
+    for group in values.chunks_exact_mut(group) {
+        let scale = group.iter().fold(0.0_f32, |m, v| m.max(v.abs())) / 127.0;
+        if scale > 0.0 {
+            for v in group {
+                *v = (*v / scale).round() * scale;
+            }
+        }
+    }
 }
 
 impl ExactLinears {
@@ -74,12 +101,23 @@ impl ExactLinears {
             tensor_type,
             data: data.to_vec(),
         })?;
+        // The output matrix, wider than any layer's, is not rounded.
+        let rounds = self.rounds
+            && outputs < 100_000
+            && matches!(tensor_type, GgmlTensorType::Q4K | GgmlTensorType::Q6K);
+        let mut x = x.to_vec();
+        if rounds {
+            round_to_bytes(&mut x, 32);
+        }
         // One output feature per task, transposed into `out` afterwards.
         let columns: Vec<f32> = (0..outputs)
             .into_par_iter()
             .map(|o| {
                 let mut w = Vec::with_capacity(width);
                 weights.dequantize_row_into(o, &mut w)?;
+                if rounds {
+                    round_to_bytes(&mut w, 256);
+                }
                 Ok(x.chunks_exact(width)
                     .map(|row| dot(row, &w))
                     .collect::<Vec<_>>())
@@ -410,6 +448,7 @@ fn every_gpu_layer_matches_the_cpu_layer() {
     let cpu = Arc::new(ExactLinears {
         cpu: CpuKernelBackend::with_mode_and_threads(CpuKernelMode::Scalar, 16).unwrap(),
         peaks: Mutex::default(),
+        rounds: should_round(),
     });
     let model = load_gemma4_text_model_from_gguf(&path, config, cpu.clone()).unwrap();
     let started = std::time::Instant::now();
@@ -424,6 +463,9 @@ fn every_gpu_layer_matches_the_cpu_layer() {
     };
 
     let model = Gemma4DeviceModel::place(model, CubeClKernelBackend::new_gpu(0)).unwrap();
+    // `rounds` above is a guess at this, made before there was a GPU model.
+    let packed = path.to_str().unwrap().contains("Q4_K");
+    assert_eq!(model.rounds_prompts(), packed && should_round());
     let layers = model.config().block_count;
     let mut failed = Vec::new();
     let mut worst: BTreeMap<String, (f64, usize, f64, usize)> = BTreeMap::new();

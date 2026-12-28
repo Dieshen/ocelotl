@@ -4,6 +4,12 @@
 //! `OCELOTL_GEMMA4_GGUF_PATH=... cargo test --release -p ocelotl-models
 //! --features cubecl-vulkan --test gemma4_device_cache -- --ignored --nocapture
 //! --test-threads 1`
+//!
+//! Prompts of more than 8 rows may be multiplied in signed bytes where written
+//! tokens are not (docs/validation/parity.md). The tests that hold a written
+//! token to a whole pass place the model without that, so they judge the cache
+//! and nothing else. The rounded model is held to itself, piece by piece, and
+//! what the rounding does to a written token is printed.
 
 #![cfg(feature = "_gpu")]
 
@@ -17,17 +23,30 @@ use ocelotl_models::gemma::{Gemma4Config, load_gemma4_text_model_from_gguf};
 
 /// llama.cpp's limit for a backend's matrix product against its CPU.
 const NMSE: f64 = 5e-4;
+/// The limit for a rounded prompt cut in pieces. Chosen, not measured, between
+/// two numbers from an RX 6600: correct runs sit near 1e-12, and positions one
+/// too low gave one cut only 3.07e-4, which passes [`NMSE`].
+const PIECES_NMSE: f64 = 1e-6;
 /// A top token may differ only where the whole pass prefers its own by less
 /// than this. Chosen, not measured.
 const TIE_NATS: f32 = 0.01;
 
-fn model() -> Gemma4DeviceModel {
+/// The model as everyone else gets it if `rounded`, else without signed bytes.
+fn model(rounded: bool) -> Gemma4DeviceModel {
     let path = std::env::var("OCELOTL_GEMMA4_GGUF_PATH").expect("GGUF path");
     let mut config = Gemma4Config::try_from(&inspect_gguf(path.as_ref()).unwrap()).unwrap();
     config.multimodal = false;
     let cpu = std::sync::Arc::new(CpuKernelBackend::scalar());
     let model = load_gemma4_text_model_from_gguf(&path, config, cpu).unwrap();
-    Gemma4DeviceModel::place(model, CubeClKernelBackend::new_gpu(0)).unwrap()
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    if rounded {
+        let model = Gemma4DeviceModel::place(model, gpu).unwrap();
+        println!("prompts in signed bytes: {}", model.rounds_prompts());
+        return model;
+    }
+    let model = Gemma4DeviceModel::place_unrounded(model, gpu).unwrap();
+    assert!(!model.rounds_prompts());
+    model
 }
 
 /// Ordinary vocabulary without repeats, after the start token.
@@ -43,28 +62,69 @@ fn top(logits: &[f32]) -> usize {
         .unwrap()
 }
 
-/// The NMSE of `got`, after checking it and the top token.
-fn check(what: &str, got: &[f32], want: &[f32]) -> f64 {
+/// The NMSE of `got`, and by how much `want` prefers its own top token to that
+/// of `got`: 0 where they agree.
+fn compare(got: &[f32], want: &[f32]) -> (f64, f32) {
     let error: f64 = got
         .iter()
         .zip(want)
         .map(|(g, w)| f64::from(g - w).powi(2))
         .sum();
     let nmse = error / want.iter().map(|w| f64::from(*w).powi(2)).sum::<f64>();
-    assert!(nmse <= NMSE, "{what}: NMSE {nmse:e}");
+    (nmse, want[top(want)] - want[top(got)])
+}
+
+/// The NMSE of `got`, after checking it and the top token.
+fn check(what: &str, got: &[f32], want: &[f32]) -> f64 {
+    check_within(NMSE, what, got, want)
+}
+
+fn check_within(limit: f64, what: &str, got: &[f32], want: &[f32]) -> f64 {
+    let (nmse, lead) = compare(got, want);
+    assert!(nmse <= limit, "{what}: NMSE {nmse:e}");
     let (g, w) = (top(got), top(want));
     if g != w {
-        let lead = want[w] - want[g];
         println!("{what}: top token {g}, not {w}, which leads by {lead:.4} nats");
         assert!(lead < TIE_NATS, "{what}: another top token");
     }
     nmse
 }
 
+/// Differences that are printed, not judged.
+#[derive(Default)]
+struct Reported {
+    nmse: Vec<f64>,
+    leads: Vec<f32>,
+}
+
+impl Reported {
+    fn add(&mut self, got: &[f32], want: &[f32]) {
+        let (nmse, lead) = compare(got, want);
+        self.nmse.push(nmse);
+        if top(got) != top(want) {
+            self.leads.push(lead);
+        }
+    }
+
+    fn print(mut self, what: &str) {
+        self.nmse.sort_by(f64::total_cmp);
+        let count = self.nmse.len();
+        println!(
+            "{what}: {count} tokens, NMSE median {:.2e}, worst {:.2e}, {} over {NMSE:.0e}; {} other \
+             top tokens, the whole pass preferring its own by at most {:.3} nats",
+            self.nmse[count / 2],
+            self.nmse[count - 1],
+            self.nmse.iter().filter(|nmse| **nmse > NMSE).count(),
+            self.leads.len(),
+            self.leads.iter().copied().fold(0.0, f32::max),
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU and a pinned Gemma4 GGUF"]
 fn cached_steps_give_the_logits_of_whole_passes() {
-    let model = model();
+    let model = model(false);
     let vocab = model.config().tokenizer_token_count;
 
     // One new token at a time, across the 512-row window and a block of 64.
@@ -123,6 +183,67 @@ fn cached_steps_give_the_logits_of_whole_passes() {
     }
 }
 
+/// A prompt cut into pieces that all round is the whole pass that rounds: every
+/// row brings its own scales, so nothing depends on where a piece ends.
+#[test]
+#[ignore = "needs a GPU and a pinned Gemma4 GGUF"]
+fn rounded_pieces_give_the_logits_of_whole_passes() {
+    // The fewest rows that round.
+    const FEWEST: usize = 9;
+    let model = model(true);
+    let vocab = model.config().tokenizer_token_count;
+    let tokens = text(700);
+    let whole = model.prefill_logits_from(&tokens, 0).unwrap();
+    let cuts = [
+        &[350, 350][..],
+        &[513, 100, 87],
+        &[FEWEST, 682, FEWEST],
+        &[64, 65, 571],
+    ];
+    for cuts in cuts {
+        assert!(cuts.iter().all(|n| *n >= FEWEST));
+        assert_eq!(cuts.iter().sum::<usize>(), tokens.len());
+        let mut cache = model.new_cache(900).unwrap();
+        let mut worst = 0.0_f64;
+        for n in cuts {
+            let at = cache.len();
+            let logits = model.extend(&mut cache, &tokens[at..at + n]).unwrap();
+            let want = &whole[(at + n - 1) * vocab..][..vocab];
+            let what = format!("cut {cuts:?}, the {n} rows from {at}");
+            worst = worst.max(check_within(PIECES_NMSE, &what, &logits, want));
+        }
+        println!("cut {cuts:?}: worst NMSE {worst:.2e}");
+    }
+}
+
+/// Reported only: how far a written token, which is not rounded, is from the
+/// whole pass, which is. Both read a rounded prompt.
+#[test]
+#[ignore = "needs a GPU and the pinned Q4_K_M Gemma4 GGUF"]
+fn written_tokens_against_rounded_whole_passes() {
+    let model = model(true);
+    let vocab = model.config().tokenizer_token_count;
+    let (prompt, steps) = (1024, 256);
+    let tokens = text(prompt + steps);
+    let whole = model.prefill_logits_from(&tokens, prompt).unwrap();
+    let mut cache = model.new_cache(tokens.len()).unwrap();
+    model.extend(&mut cache, &tokens[..prompt]).unwrap();
+    let mut reported = Reported::default();
+    for (token, want) in tokens[prompt..].iter().zip(whole.chunks_exact(vocab)) {
+        reported.add(&model.extend(&mut cache, &[*token]).unwrap(), want);
+    }
+    reported.print("single tokens after 1024");
+
+    let mut reported = Reported::default();
+    // The first row is the prompt's own, rounded on both sides.
+    write_texts(&model, |_, token, got, want| {
+        if token > 0 {
+            reported.add(got, want);
+        }
+    });
+    reported.print("written text");
+}
+
 /// Text written through the cache, for the prompts llama.cpp's CPU completed.
 ///
 /// Gated: every token is the one a whole pass over the same text picks, and
@@ -132,6 +253,16 @@ fn cached_steps_give_the_logits_of_whole_passes() {
 #[test]
 #[ignore = "needs a GPU and the pinned Q4_K_M Gemma4 GGUF"]
 fn written_text_is_what_whole_passes_write() {
+    let mut worst = 0.0_f64;
+    write_texts(&model(false), |prompt, token, got, want| {
+        worst = worst.max(check(&format!("prompt {prompt}, token {token}"), got, want));
+    });
+    println!("worst NMSE against whole passes: {worst:.2e}");
+}
+
+/// Complete the fixture's prompts and give `see` the prompt, the token, and the
+/// logits it was picked from: the cache's, then a whole pass's.
+fn write_texts(model: &Gemma4DeviceModel, mut see: impl FnMut(usize, usize, &[f32], &[f32])) {
     const END_OF_TURN: usize = 106;
     let fixture = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -144,11 +275,9 @@ fn written_text_is_what_whole_passes_write() {
         ids.map(|id| id.as_u64().unwrap() as usize).collect()
     };
     let limit = fixture["n_predict"].as_u64().unwrap() as usize;
-    let model = model();
     let vocab = model.config().tokenizer_token_count;
     let prompts = fixture["prompts"].as_array().unwrap();
     assert_eq!(prompts.len(), 8);
-    let mut worst = 0.0_f64;
     for (number, prompt) in prompts.iter().enumerate() {
         let reference = ids(&prompt["tokens"]);
         let mut text: Vec<TokenId> = ids(&prompt["prompt_tokens"])
@@ -169,7 +298,7 @@ fn written_text_is_what_whole_passes_write() {
         let whole = model.prefill_logits_from(&text, start - 1).unwrap();
         assert_eq!(whole.len(), steps.len() * vocab);
         for (i, (got, want)) in steps.iter().zip(whole.chunks_exact(vocab)).enumerate() {
-            worst = worst.max(check(&format!("prompt {number}, token {i}"), got, want));
+            see(number, i, got, want);
         }
         if number == 0 {
             assert_eq!(written[..2], [9079, 236_761], "expected \" Paris.\"");
@@ -193,7 +322,6 @@ fn written_text_is_what_whole_passes_write() {
             );
         }
     }
-    println!("worst NMSE against whole passes: {worst:.2e}");
 }
 
 /// Tokens written a second, at least `SECONDS` of steady work for each context.
@@ -201,7 +329,7 @@ fn written_text_is_what_whole_passes_write() {
 #[ignore = "needs an idle GPU and the pinned Q4_K_M Gemma4 GGUF"]
 fn cached_decode_timing() {
     const SECONDS: f64 = 60.0;
-    let model = model();
+    let model = model(true);
     for context in [128, 1024, 4096] {
         let room = 512;
         let mut cache = model.new_cache(context + room).unwrap();

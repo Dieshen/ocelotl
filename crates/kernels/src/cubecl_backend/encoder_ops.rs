@@ -12,6 +12,7 @@ use half::f16;
 use ocelotl_core::Result;
 
 use super::decoder_ops::{cell_count, cell_dim, check_len, resident, swap};
+use super::int8_linear::Rounded;
 use super::packed_linear::signed_byte;
 use super::{
     CubeClKernelBackend, WgpuDeviceBuffer, cubecl_wgpu_err, gpu_device, tree_max_shared,
@@ -131,7 +132,7 @@ fn tile_groups(rows: usize, cols: usize, block: (usize, usize)) -> Result<CubeCo
 /// Whether to multiply bytes: where [`dp4a`] becomes the hardware's instruction,
 /// and shared memory holds [`LinearTiles::pick_bytes`]. For WGSL, CubeCL spells
 /// it out, at half the speed of multiplying floats.
-fn has_byte_dot(client: &Client) -> bool {
+pub(super) fn has_byte_dot(client: &Client) -> bool {
     matches!(client.name(), "wgpu<spirv>" | "cuda" | "hip")
         && client.properties().hardware.max_shared_memory_size >= 32 * 1024
 }
@@ -159,6 +160,22 @@ pub struct RowsWeight {
 }
 
 impl RowsWeight {
+    /// `[out_features][in_features]` values on the device, in `precision`.
+    pub(super) fn unpacked(
+        handle: cubecl::server::Handle,
+        in_features: usize,
+        out_features: usize,
+        precision: Precision,
+    ) -> Self {
+        Self {
+            handle,
+            scales: None,
+            in_features,
+            out_features,
+            precision,
+        }
+    }
+
     /// The precision it was placed with, which may be wider than the one asked.
     pub fn precision(&self) -> Precision {
         self.precision
@@ -552,81 +569,7 @@ impl CubeClKernelBackend {
         }
         let rows = x.len_f32 / in_features;
         check_len(OP, "out", out, rows.checked_mul(out_features))?;
-        let hardware = &x.client.properties().hardware;
-        let LinearTiles { block, tile, stage } =
-            LinearTiles::pick(rows, hardware.max_shared_memory_size, weight.precision);
-        if let Some(scales) = weight.scales.as_ref().filter(|_| has_byte_dot(&x.client)) {
-            return linear_rows_dot(x, weight, scales, rows, out);
-        }
-        if rows == 1 && weight.scales.is_none() && out_features <= 65_535 {
-            linear_one_row(x, weight, out);
-            return Ok(());
-        }
-        let (down, across) = (block.0 / tile.0, block.1 / tile.1);
-        let (values, blocks) = (
-            in_features * out_features,
-            in_features * out_features / QK8_0,
-        );
-        // The kernel is compiled to read either the first of these or the other
-        // two. What it does not read is bound to a buffer that is there.
-        let array = |handle: &cubecl::server::Handle, len: usize| {
-            // SAFETY: each length below is what that buffer holds, or fewer.
-            unsafe { BufferArg::from_raw_parts(handle.clone(), len) }
-        };
-        let weights = || array(&weight.handle, values);
-        let words = || array(&weight.handle, values / LANES);
-        let scales = || array(weight.scales.as_ref().unwrap_or(&weight.handle), blocks);
-        let output = x.client.empty(size_of::<f32>() * out.len_f32);
-        // SAFETY: lengths were checked above, and the kernel bounds every row
-        // and output it reads or writes.
-        unsafe {
-            match weight.precision {
-                Precision::F32 => linear_rows_kernel::launch_unchecked::<f32>(
-                    &x.client,
-                    tile_groups(rows, out_features, block)?,
-                    CubeDim::new_2d(across as u32, down as u32),
-                    LANES,
-                    BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
-                    weights(),
-                    words(),
-                    scales(),
-                    BufferArg::from_raw_parts(output.clone(), out.len_f32),
-                    rows,
-                    in_features / LANES,
-                    out_features,
-                    block.0,
-                    block.1,
-                    tile.0,
-                    tile.1,
-                    down * across,
-                    stage,
-                    weight.scales.is_some(),
-                ),
-                Precision::F16 => linear_rows_kernel::launch_unchecked::<f16>(
-                    &x.client,
-                    tile_groups(rows, out_features, block)?,
-                    CubeDim::new_2d(across as u32, down as u32),
-                    LANES,
-                    BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
-                    weights(),
-                    words(),
-                    scales(),
-                    BufferArg::from_raw_parts(output.clone(), out.len_f32),
-                    rows,
-                    in_features / LANES,
-                    out_features,
-                    block.0,
-                    block.1,
-                    tile.0,
-                    tile.1,
-                    down * across,
-                    stage,
-                    weight.scales.is_some(),
-                ),
-            }
-        }
-        swap(out, output);
-        Ok(())
+        run_linear_rows(x, weight, rows, out)
     }
 
     /// The device counterpart of [`crate::CpuKernelBackend::attention_full`]:
@@ -828,6 +771,91 @@ fn linear_one_row_kernel<W: Float, N: Size>(
     }
 }
 
+/// [`CubeClKernelBackend::linear_rows_d`], whose lengths have been checked.
+pub(super) fn run_linear_rows(
+    x: &WgpuDeviceBuffer,
+    weight: &RowsWeight,
+    rows: usize,
+    out: &WgpuDeviceBuffer,
+) -> Result<()> {
+    let (in_features, out_features) = (weight.in_features, weight.out_features);
+    let hardware = &x.client.properties().hardware;
+    let LinearTiles { block, tile, stage } =
+        LinearTiles::pick(rows, hardware.max_shared_memory_size, weight.precision);
+    if let Some(scales) = weight.scales.as_ref().filter(|_| has_byte_dot(&x.client)) {
+        return linear_rows_dot(x, weight, scales, rows, out);
+    }
+    if rows == 1 && weight.scales.is_none() && out_features <= 65_535 {
+        linear_one_row(x, weight, out);
+        return Ok(());
+    }
+    let (down, across) = (block.0 / tile.0, block.1 / tile.1);
+    let (values, blocks) = (
+        in_features * out_features,
+        in_features * out_features / QK8_0,
+    );
+    // The kernel is compiled to read either the first of these or the other
+    // two. What it does not read is bound to a buffer that is there.
+    let array = |handle: &cubecl::server::Handle, len: usize| {
+        // SAFETY: each length below is what that buffer holds, or fewer.
+        unsafe { BufferArg::from_raw_parts(handle.clone(), len) }
+    };
+    let weights = || array(&weight.handle, values);
+    let words = || array(&weight.handle, values / LANES);
+    let scales = || array(weight.scales.as_ref().unwrap_or(&weight.handle), blocks);
+    let output = x.client.empty(size_of::<f32>() * out.len_f32);
+    // SAFETY: lengths were checked above, and the kernel bounds every row
+    // and output it reads or writes.
+    unsafe {
+        match weight.precision {
+            Precision::F32 => linear_rows_kernel::launch_unchecked::<f32>(
+                &x.client,
+                tile_groups(rows, out_features, block)?,
+                CubeDim::new_2d(across as u32, down as u32),
+                LANES,
+                BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                weights(),
+                words(),
+                scales(),
+                BufferArg::from_raw_parts(output.clone(), out.len_f32),
+                rows,
+                in_features / LANES,
+                out_features,
+                block.0,
+                block.1,
+                tile.0,
+                tile.1,
+                down * across,
+                stage,
+                weight.scales.is_some(),
+            ),
+            Precision::F16 => linear_rows_kernel::launch_unchecked::<f16>(
+                &x.client,
+                tile_groups(rows, out_features, block)?,
+                CubeDim::new_2d(across as u32, down as u32),
+                LANES,
+                BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                weights(),
+                words(),
+                scales(),
+                BufferArg::from_raw_parts(output.clone(), out.len_f32),
+                rows,
+                in_features / LANES,
+                out_features,
+                block.0,
+                block.1,
+                tile.0,
+                tile.1,
+                down * across,
+                stage,
+                weight.scales.is_some(),
+            ),
+        }
+    }
+    swap(out, output);
+    Ok(())
+}
+
 /// [`CubeClKernelBackend::linear_rows_d`] for Q8_0 weights where bytes multiply
 /// fast: round the inputs to 8 bits too, in blocks of 32. `out` has been checked
 /// to hold `rows` rows.
@@ -838,17 +866,71 @@ fn linear_rows_dot(
     rows: usize,
     out: &WgpuDeviceBuffer,
 ) -> Result<()> {
-    let (in_features, out_features) = (weight.in_features, weight.out_features);
-    let vectors = in_features / (LANES * LANES);
+    let weight_bytes = Rounded {
+        bytes: weight.handle.clone(),
+        scales: scales.clone(),
+    };
+    let shape = (rows, weight.in_features, weight.out_features);
+    let output = run_linear_dot(&x.client, round_rows(x)?, weight_bytes, QK8_0, shape)?;
+    swap(out, output);
+    Ok(())
+}
+
+/// `x[rows][k] · w[width][k]ᵀ` with the integer dot instruction, for a device
+/// that [`has_byte_dot`]. Inputs share a scale by 32, weights by `group`, which
+/// is a multiple of that and divides `k`.
+pub(super) fn run_linear_dot(
+    client: &Client,
+    x: Rounded,
+    w: Rounded,
+    group: usize,
+    (rows, k, width): (usize, usize, usize),
+) -> Result<cubecl::server::Handle> {
+    let vectors = k / (LANES * LANES);
     let LinearTiles { block, tile, stage } = LinearTiles::pick_bytes(rows, vectors);
     let (down, across) = (block.0 / tile.0, block.1 / tile.1);
-    let (blocks, weights) = (x.len_f32 / QK8_0, in_features * out_features);
-    let client = &x.client;
-    let bytes = client.empty(x.len_f32);
-    let x_scales = client.empty(blocks * size_of::<f32>());
-    let output = client.empty(size_of::<f32>() * out.len_f32);
-    // SAFETY: each length is what its buffer holds, and the kernels bound every
-    // block, row and output they read or write.
+    let output = client.empty(size_of::<f32>() * rows * width);
+    // SAFETY: each length is what its buffer holds, and the kernel bounds every
+    // row and output it reads or writes.
+    unsafe {
+        linear_dot_kernel::launch_unchecked(
+            client,
+            tile_groups(rows, width, block)?,
+            CubeDim::new_2d(across as u32, down as u32),
+            LANES,
+            BufferArg::from_raw_parts(x.bytes, rows * k / LANES),
+            BufferArg::from_raw_parts(x.scales, rows * k / QK8_0),
+            BufferArg::from_raw_parts(w.bytes, width * k / LANES),
+            BufferArg::from_raw_parts(w.scales, width * k / group),
+            BufferArg::from_raw_parts(output.clone(), rows * width),
+            rows,
+            vectors,
+            width,
+            block.0,
+            block.1,
+            tile.0,
+            tile.1,
+            down * across,
+            stage,
+            group / QK8_0,
+            // CubeCL spells the dot out for LLVM, which then takes seconds a
+            // pipeline to compile this unrolled, for code that is no faster.
+            client.name() != "hip",
+        );
+    }
+    Ok(output)
+}
+
+/// `x` in signed bytes, each 32 values with one scale. A NaN or an infinity among
+/// them ends up in the scale, so it reaches every product of its group.
+pub(super) fn round_rows(x: &WgpuDeviceBuffer) -> Result<Rounded> {
+    let (client, blocks) = (&x.client, x.len_f32 / QK8_0);
+    let rounded = Rounded {
+        bytes: client.empty(x.len_f32),
+        scales: client.empty(blocks * size_of::<f32>()),
+    };
+    // SAFETY: each length is what its buffer holds, and the kernel stops at
+    // `blocks`.
     unsafe {
         round_rows_kernel::launch_unchecked(
             client,
@@ -856,36 +938,12 @@ fn linear_rows_dot(
             cell_dim(),
             LANES,
             BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
-            BufferArg::from_raw_parts(bytes.clone(), x.len_f32 / LANES),
-            BufferArg::from_raw_parts(x_scales.clone(), blocks),
+            BufferArg::from_raw_parts(rounded.bytes.clone(), x.len_f32 / LANES),
+            BufferArg::from_raw_parts(rounded.scales.clone(), blocks),
             blocks,
         );
-        linear_dot_kernel::launch_unchecked(
-            client,
-            tile_groups(rows, out_features, block)?,
-            CubeDim::new_2d(across as u32, down as u32),
-            LANES,
-            BufferArg::from_raw_parts(bytes, x.len_f32 / LANES),
-            BufferArg::from_raw_parts(x_scales, blocks),
-            BufferArg::from_raw_parts(weight.handle.clone(), weights / LANES),
-            BufferArg::from_raw_parts(scales.clone(), weights / QK8_0),
-            BufferArg::from_raw_parts(output.clone(), out.len_f32),
-            rows,
-            vectors,
-            out_features,
-            block.0,
-            block.1,
-            tile.0,
-            tile.1,
-            down * across,
-            stage,
-            // CubeCL spells the dot out for LLVM, which then takes seconds a
-            // pipeline to compile this unrolled, for code that is no faster.
-            client.name() != "hip",
-        );
     }
-    swap(out, output);
-    Ok(())
+    Ok(rounded)
 }
 
 /// Up to this many rows a causal text is attended by [`few_rows_attention`].
@@ -1411,7 +1469,7 @@ fn round_rows_kernel<N: Size>(
 }
 
 /// [`linear_rows_kernel`] on bytes. A vector here holds sixteen values, and
-/// every two of them share a scale.
+/// every two of them share a scale: of the weights, `pairs_per_scale` pairs do.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn linear_dot_kernel<N: Size>(
@@ -1429,6 +1487,7 @@ fn linear_dot_kernel<N: Size>(
     #[comptime] tile_cols: usize,
     #[comptime] threads: usize,
     #[comptime] stage: usize,
+    #[comptime] pairs_per_scale: usize,
     #[comptime] unrolled: bool,
 ) {
     let tid = UNIT_POS as usize;
@@ -1490,7 +1549,8 @@ fn linear_dot_kernel<N: Size>(
                 let (line, k) = (e / pairs, step * pairs + e % pairs);
                 let mut value = f32::new(0.0);
                 if k < in_vectors / 2 && col0 + line < out_features {
-                    value = w_scales[(col0 + line) * (in_vectors / 2) + k];
+                    let scales = comptime!(in_vectors / 2 / pairs_per_scale);
+                    value = w_scales[(col0 + line) * scales + k / pairs_per_scale];
                 }
                 wf[staged(e % pairs, line, block_cols, tile_cols)] = value;
             }

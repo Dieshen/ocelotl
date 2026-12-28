@@ -482,9 +482,11 @@ cargo test --release -p ocelotl --features cubecl-vulkan --lib -- --ignored --no
 cargo test --release -p ocelotl-models --features cubecl-vulkan --test gemma4_device_layers every_gpu_layer -- --ignored --nocapture
 cargo test --release -p ocelotl-models --features cubecl-vulkan --test gemma4_device_cache cached_steps -- --ignored --nocapture
 cargo test --release -p ocelotl-models --features cubecl-vulkan --test gemma4_device_cache written_text -- --ignored --nocapture
+cargo test --release -p ocelotl-models --features cubecl-vulkan --test gemma4_device_cache rounded_pieces -- --ignored --nocapture
+cargo test --release -p ocelotl-models --features cubecl-vulkan --test gemma4_device_cache written_tokens -- --ignored --nocapture
 ```
 
-The last two check the key/value cache, a token at a time.
+The last four check the key/value cache. `written_tokens` only prints what it measures.
 
 The first of the CPU tests checks the decoder against llama.cpp's own `Mean PPL(base)` and takes
 seconds. The second scores all 16 chunks (8,176 tokens) and gates them on

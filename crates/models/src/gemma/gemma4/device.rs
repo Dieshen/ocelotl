@@ -193,21 +193,27 @@ fn unsupported(what: &str) -> OcelotlError {
 }
 
 /// Place one projection: packed when the model kept it packed, else its dense
-/// `[in][out]` weights as f32.
+/// `[in][out]` weights as f32. `round` lets prompts multiply it in signed bytes.
 fn place_projection(
     backend: &CubeClKernelBackend,
+    round: bool,
     native: Option<Gemma4NativeProjection>,
     dense_in_by_out: &[f32],
     out_features: usize,
     in_features: usize,
 ) -> Result<Projection> {
     Ok(match native {
-        Some(p) => Projection::Packed(backend.place_packed_linear(
-            packed_format(&p.kind)?,
-            &p.data,
-            p.output_features,
-            p.input_features,
-        )?),
+        // What the rounding costs: docs/validation/parity.md, "Q4_K_M in signed
+        // bytes on CUDA".
+        Some(p) => {
+            let format = packed_format(&p.kind)?;
+            let (rows, columns) = (p.output_features, p.input_features);
+            Projection::Packed(if round {
+                backend.place_rounded_linear(format, &p.data, rows, columns)?
+            } else {
+                backend.place_packed_linear(format, &p.data, rows, columns)?
+            })
+        }
         None => Projection::Dense(backend.place_rows_weight(
             &transpose_2d(dense_in_by_out, in_features, out_features),
             in_features,
@@ -230,12 +236,28 @@ impl Gemma4DeviceModel {
     /// Move `model`'s weights to the GPU. The host copies are dropped as each
     /// is placed, except the two embedding tables. Only a quantization whose
     /// GPU logits have been validated is accepted.
+    ///
+    /// On CUDA, and on Vulkan and ROCm cards without tensor cores, prompts
+    /// multiply Q4_K and Q6_K layers in signed bytes; the output matrix, written
+    /// tokens and other formats are not rounded.
     pub fn place(model: Gemma4TextModel, backend: CubeClKernelBackend) -> Result<Self> {
         let b = backend.clone();
-        b.place_for_good(|| Self::place_weights(model, backend))
+        b.place_for_good(|| Self::place_weights(model, backend, true))
     }
 
-    fn place_weights(model: Gemma4TextModel, backend: CubeClKernelBackend) -> Result<Self> {
+    /// [`Self::place`] without the signed bytes, so that a prompt and written
+    /// tokens go through the same arithmetic. For tests of the cache.
+    #[doc(hidden)]
+    pub fn place_unrounded(model: Gemma4TextModel, backend: CubeClKernelBackend) -> Result<Self> {
+        let b = backend.clone();
+        b.place_for_good(|| Self::place_weights(model, backend, false))
+    }
+
+    fn place_weights(
+        model: Gemma4TextModel,
+        backend: CubeClKernelBackend,
+        round: bool,
+    ) -> Result<Self> {
         ensure_gpu_validated(&model.config.quantization)?;
         let Gemma4TextModel {
             config,
@@ -244,6 +266,9 @@ impl Gemma4DeviceModel {
             ..
         } = model;
         let b = &backend;
+        let place = |native, dense: &[f32], out_features, in_features| {
+            place_projection(b, round, native, dense, out_features, in_features)
+        };
         let (h, f) = (config.embedding_length, config.feed_forward_length);
         let epl = config.embedding_length_per_layer_input;
         let mut layers = Vec::with_capacity(config.block_count);
@@ -254,20 +279,8 @@ impl Gemma4DeviceModel {
             let kv = match kv_source {
                 Some(_) => None,
                 None => Some(DeviceKvProjections {
-                    k: place_projection(
-                        b,
-                        att.attn_k[i].take(),
-                        &w.attn_k_w,
-                        attention.k_width,
-                        h,
-                    )?,
-                    v: place_projection(
-                        b,
-                        att.attn_v[i].take(),
-                        &w.attn_v_w,
-                        attention.v_width,
-                        h,
-                    )?,
+                    k: place(att.attn_k[i].take(), &w.attn_k_w, attention.k_width, h)?,
+                    v: place(att.attn_v[i].take(), &w.attn_v_w, attention.v_width, h)?,
                     k_norm: b.upload(&w.attn_k_norm_w)?,
                     v_norm: b.upload(&vec![1.0; attention.key_length])?,
                 }),
@@ -279,30 +292,23 @@ impl Gemma4DeviceModel {
                 window: config.attention_sliding_window.filter(|_| !global),
                 kv_source,
                 attn_norm: b.upload(&w.attn_norm_w)?,
-                q: place_projection(b, att.attn_q[i].take(), &w.attn_q_w, attention.q_width, h)?,
+                q: place(att.attn_q[i].take(), &w.attn_q_w, attention.q_width, h)?,
                 kv,
-                o: place_projection(b, att.attn_o[i].take(), &w.attn_o_w, h, attention.q_width)?,
+                o: place(att.attn_o[i].take(), &w.attn_o_w, h, attention.q_width)?,
                 q_norm: b.upload(&w.attn_q_norm_w)?,
                 attn_post_norm: b.upload(&w.attn_post_norm_w)?,
                 ffn_norm: b.upload(&w.ffn_norm_w)?,
-                gate: place_projection(b, native.ffn_gate[i].take(), &w.ffn_gate_w, f, h)?,
-                up: place_projection(b, native.ffn_up[i].take(), &w.ffn_up_w, f, h)?,
-                down: place_projection(b, native.ffn_down[i].take(), &w.ffn_down_w, h, f)?,
+                gate: place(native.ffn_gate[i].take(), &w.ffn_gate_w, f, h)?,
+                up: place(native.ffn_up[i].take(), &w.ffn_up_w, f, h)?,
+                down: place(native.ffn_down[i].take(), &w.ffn_down_w, h, f)?,
                 ffn_post_norm: b.upload(&w.ffn_post_norm_w)?,
-                ple_gate: place_projection(
-                    b,
+                ple_gate: place(
                     native.per_layer_inp_gate[i].take(),
                     &w.per_layer_inp_gate_w,
                     epl,
                     h,
                 )?,
-                ple_proj: place_projection(
-                    b,
-                    native.per_layer_proj[i].take(),
-                    &w.per_layer_proj_w,
-                    h,
-                    epl,
-                )?,
+                ple_proj: place(native.per_layer_proj[i].take(), &w.per_layer_proj_w, h, epl)?,
                 ple_post_norm: b.upload(&w.per_layer_post_norm_w)?,
                 output_scale: w.layer_output_scale,
             });
@@ -577,10 +583,14 @@ impl Gemma4DeviceModel {
         let normed = norm(hidden, h, &layer.attn_norm)?;
         observe("attn_norm", &normed)?;
         let turn = |heads| Some((&rope.cos, &rope.sin, heads));
+        let own = layer.kv.as_ref();
+        let weights = [Some(&layer.q), own.map(|kv| &kv.k), own.map(|kv| &kv.v)];
+        let weights: Vec<_> = weights.into_iter().flatten().collect();
+        let mut projected = project_each(b, &normed, rows, &weights)?.into_iter();
+        let mut projected = || projected.next().expect("one for each weight");
         let q = b.alloc(rows * q_heads * head_dim)?;
-        let projected = project(&normed, &layer.q)?;
         b.rmsnorm_into_d(
-            &projected,
+            &projected(),
             head_dim,
             &layer.q_norm,
             eps,
@@ -591,7 +601,7 @@ impl Gemma4DeviceModel {
         observe("Qcur_pos", &q)?;
         let produced = match &layer.kv {
             Some(own) => {
-                let (k, v) = (project(&normed, &own.k)?, project(&normed, &own.v)?);
+                let (k, v) = (projected(), projected());
                 let fresh = match kv {
                     Some(_) => None,
                     None => Some(DeviceKv {
@@ -641,10 +651,12 @@ impl Gemma4DeviceModel {
 
         let normed = norm(hidden, h, &layer.ffn_norm)?;
         observe("ffn_norm", &normed)?;
-        let gate = project(&normed, &layer.gate)?;
-        b.gelu_gate_d(&gate, &project(&normed, &layer.up)?)?;
+        let wide = project_each(b, &normed, rows, &[&layer.gate, &layer.up])?;
+        let gate = &wide[0];
+        b.gelu_gate_d(gate, &wide[1])?;
         debug_assert_eq!(gate.len(), rows * f);
-        let down = project(&gate, &layer.down)?;
+        let down = project(gate, &layer.down)?;
+        drop(wide);
         observe("ffn_out", &down)?;
         b.rmsnorm_add_d(&down, h, &layer.ffn_post_norm, eps, hidden)?;
         observe("pe_in", hidden)?;
@@ -657,6 +669,14 @@ impl Gemma4DeviceModel {
         b.add_scale_inplace_d(hidden, &post, layer.output_scale)?;
         observe("l_out", hidden)?;
         Ok(produced)
+    }
+
+    /// Whether prompts round the layers' weights and inputs to 8 bits.
+    #[doc(hidden)]
+    pub fn rounds_prompts(&self) -> bool {
+        self.layers.iter().any(
+            |layer| matches!(&layer.gate, Projection::Packed(w) if self.backend.rounds_inputs(w)),
+        )
     }
 
     /// Logits of rows `first..rows` from the last layer's output.
@@ -731,6 +751,26 @@ fn project(
         Projection::Dense(w) => b.linear_rows_d(x, w, &out)?,
     }
     Ok(out)
+}
+
+/// `x` through each of `weights`, sharing what they all do to it first.
+fn project_each(
+    b: &CubeClKernelBackend,
+    x: &DeviceTensor,
+    rows: usize,
+    weights: &[&Projection],
+) -> Result<Vec<DeviceTensor>> {
+    let packed: Option<Vec<_>> = weights
+        .iter()
+        .map(|w| match w {
+            Projection::Packed(w) => Some(w),
+            Projection::Dense(_) => None,
+        })
+        .collect();
+    match packed {
+        Some(packed) => b.linear_placed_each_d(x, rows, &packed),
+        None => weights.iter().map(|w| project(b, x, rows, w)).collect(),
+    }
 }
 
 /// The tables of the global and of the sliding-window layers.

@@ -759,6 +759,52 @@ most likely because this card has no tensor cores: whole passes and single rows 
 in f32, where the RTX 4080 SUPER's whole passes use f16. The logit gate, the
 written text and Q8_0 were not run there.
 
+**The same card, prompts in signed bytes** (2026-12-27, commit 0aa2037, Q4_K_M).
+Cards without tensor cores round Q4_K and Q6_K as CUDA does, and multiply with
+the integer dot instruction. The layer check passes, the CPU side rounding too:
+the worst stage is 7.4e-5 on Vulkan and 7.3e-5 on ROCm.
+
+*The cache tests and the rounding.* With rounded prompts the tests above no longer
+compare like with like: a whole pass rounds, a written token does not. They
+missed the unchanged 5e-4 limit on this card, at the first step checked or the
+second (6.7e-4 to 1.8e-3). So since 2026-12-28 they place the model without
+rounding, which nothing else does, and two tests cover the model as it is used:
+
+| test | prompts | judged | worst on Vulkan | on ROCm |
+|---|---|---|---:|---:|
+| cached steps against whole passes | f32 | yes | 4.3e-10 | 3.2e-10 |
+| written text against whole passes | f32 | yes | 6.8e-10 | 1.2e-10 |
+| a prompt cut in pieces of 9 rows and more, each piece's last logits against the whole pass | signed bytes | yes | 6.6e-13 | 6.5e-13 |
+| written tokens against whole passes | signed bytes whole, f32 written | **no** | 1.4e-2 | 1.3e-2 |
+
+What the last one prints:
+
+| tokens | error, median / worst | over 5e-4 | other top token | whole pass prefers its own by at most |
+|---|---|---:|---:|---:|
+| 256 after 1,024 of random vocabulary, Vulkan | 1.1e-3 / 1.4e-2 | 249 | 16 | 0.43 nats |
+| the same, ROCm | 1.1e-3 / 1.3e-2 | 250 | 14 | 0.12 nats |
+| 902 of written text, Vulkan | 1.6e-4 / 4.4e-3 | 137 | 5 | 0.32 nats |
+| the same, ROCm | 1.6e-4 / 3.6e-3 | 136 | 7 | 0.31 nats |
+
+Broken on purpose, on both runtimes: positions one too low after the first piece
+fail the first two at the first written token (8.0e-2, 9.0e-2), and a scale
+that also covers other blocks of the piece fails the third (2.5e-2, 3.5e-2). The
+third has its own limit, 1e-6, chosen and not measured: under 5e-4 the shifted
+positions passed one of its cuts on Vulkan, at 3.07e-4. Under 1e-6 that cut
+fails by itself on both runtimes.
+
+**The logit gate on the same card** passes (2026-12-28, commit b64cbb0, Q4_K_M,
+llama.cpp b11606's CPU as the reference). The two Vulkan runs gave identical
+logits. ROCm ran once.
+
+| | mean KLD | p99 | max | top-1 disagreements |
+|---|---:|---:|---:|---:|
+| limit | 0.0211 | 0.1996 | 4.10 | 564 |
+| Vulkan | 0.0138 | 0.1391 | 1.96 | 411 |
+| ROCm | 0.0141 | 0.1422 | 2.01 | 437 |
+
+The distance to Google's original weights was not measured on this card.
+
 **Layer check.** The gate cannot see a 10% error in one layer, so
 `gemma4_device_layers.rs` compares each of the 42 GPU layers with the CPU's on
 the CPU layer's own inputs (576 tokens). The limit is a normalized mean squared
