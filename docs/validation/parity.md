@@ -793,6 +793,16 @@ third has its own limit, 1e-6, chosen and not measured: under 5e-4 the shifted
 positions passed one of its cuts on Vulkan, at 3.07e-4. Under 1e-6 that cut
 fails by itself on both runtimes.
 
+**The logit gate on the same card** passes (2026-12-28, commit b64cbb0, Q4_K_M,
+llama.cpp b11606's CPU as the reference). The two Vulkan runs gave identical
+logits. ROCm ran once.
+
+| | mean KLD | p99 | max | top-1 disagreements |
+|---|---:|---:|---:|---:|
+| limit | 0.0211 | 0.1996 | 4.10 | 564 |
+| Vulkan | 0.0138 | 0.1391 | 1.96 | 411 |
+| ROCm | 0.0141 | 0.1422 | 2.01 | 437 |
+
 The distance to Google's original weights was not measured on this card.
 
 **Layer check.** The gate cannot see a 10% error in one layer, so
