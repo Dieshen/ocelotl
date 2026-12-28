@@ -18,9 +18,9 @@ use super::{
     CubeClKernelBackend, WgpuDeviceBuffer, cubecl_wgpu_err, gpu_device, tree_max_shared,
     tree_sum_shared,
 };
-use crate::DeviceTensor;
 use crate::encoder::FullAttentionShape;
 use crate::q8_0::{Q8_0_BLOCK_BYTES, QK8_0};
+use crate::{DeviceTensor, KernelBackend};
 
 const NORM_THREADS: u32 = 64;
 /// Values per vector load. An `BufferArg` still takes its length in values:
@@ -428,6 +428,41 @@ impl CubeClKernelBackend {
         }
         swap(gate, output);
         Ok(())
+    }
+
+    /// A copy of `x` from row `first` on. `width`, the values in a row, is a
+    /// multiple of four.
+    pub fn rows_from_d(
+        &self,
+        x: &DeviceTensor,
+        width: usize,
+        first: usize,
+    ) -> Result<DeviceTensor> {
+        const OP: &str = "rows_from_d";
+        let x = resident(OP, "x", x)?;
+        let skipped = first.checked_mul(width).filter(|n| *n < x.len_f32);
+        let (Some(skipped), true) = (skipped, width != 0 && width % LANES == 0) else {
+            return Err(cubecl_wgpu_err(format!(
+                "{OP}: row {first} of {} values, {width} in a row",
+                x.len_f32
+            )));
+        };
+        check_len(OP, "x", x, Some(x.len_f32 / width * width))?;
+        let len = x.len_f32 - skipped;
+        let out = self.alloc(len)?;
+        // SAFETY: `skipped + len` is the length of `x`.
+        unsafe {
+            copy_from_kernel::launch_unchecked(
+                &x.client,
+                cell_count(len / LANES)?,
+                cell_dim(),
+                LANES,
+                BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(resident(OP, "out", &out)?.clone_handle(), len),
+                skipped / LANES,
+            );
+        }
+        Ok(out)
     }
 
     /// Upload a `[out][in]` weight, `in_features` a multiple of four.
@@ -1399,6 +1434,15 @@ fn gelu_tanh<N: Size>(v: Vector<f32, N>) -> Vector<f32, N> {
     // `1 + t` need not be exactly 0, so bound what it multiplies too.
     let v = <Vector<f32, N> as FloatOps>::max(v, low);
     Vector::new(0.5) * v * (one + t)
+}
+
+/// `skipped` in vectors.
+#[cube(launch_unchecked)]
+fn copy_from_kernel<N: Size>(x: &[Vector<f32, N>], out: &mut [Vector<f32, N>], skipped: usize) {
+    let i = ABSOLUTE_POS;
+    if i < out.len() {
+        out[i] = x[skipped + i];
+    }
 }
 
 /// Widths in vectors.
