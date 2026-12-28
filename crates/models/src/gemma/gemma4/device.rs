@@ -752,15 +752,14 @@ impl Gemma4DeviceModel {
                 .iter()
                 .map(|part| project(b, &normed, scored, part))
                 .collect::<Result<_>>()?;
-            for (part, out) in parts.iter().zip(queued) {
-                let width = part.out_features();
-                let values = out.to_host_owned()?;
+            b.read_each_d(&queued, |i, values| {
+                let width = parts[i].out_features();
                 logits
                     .par_chunks_mut(vocab)
                     .zip(values.par_chunks(width))
                     .for_each(|(row, part)| row[column..column + width].copy_from_slice(part));
                 column += width;
-            }
+            })?;
         }
         // An activation past f16's range turns into NaN here and nowhere sooner.
         // In chunks: one value at a time costs more to hand out than to compute.

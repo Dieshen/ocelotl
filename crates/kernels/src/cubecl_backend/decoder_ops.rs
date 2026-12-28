@@ -52,6 +52,47 @@ pub(super) fn swap(buf: &WgpuDeviceBuffer, handle: cubecl::server::Handle) {
 }
 
 impl CubeClKernelBackend {
+    /// Read `tensors` in one request and pass each one's index and values to
+    /// `take`. One wait for the device in place of one for each tensor.
+    pub fn read_each_d(
+        &self,
+        tensors: &[DeviceTensor],
+        mut take: impl FnMut(usize, &[f32]),
+    ) -> Result<()> {
+        const OP: &str = "read_each_d";
+        let buffers: Vec<_> = tensors
+            .iter()
+            .map(|tensor| resident(OP, "tensor", tensor))
+            .collect::<Result<_>>()?;
+        let Some(first) = buffers.first() else {
+            return Ok(());
+        };
+        let handles = buffers.iter().map(|buffer| buffer.clone_handle()).collect();
+        let read = first
+            .client
+            .read(handles)
+            .map_err(|e| cubecl_wgpu_err(format!("{OP}: {e:?}")))?;
+        if read.len() != buffers.len() {
+            return Err(cubecl_wgpu_err(format!(
+                "{OP}: {} tensors came back of {}",
+                read.len(),
+                buffers.len()
+            )));
+        }
+        for (i, (bytes, buffer)) in read.iter().zip(&buffers).enumerate() {
+            let values = f32::from_bytes(bytes);
+            if values.len() != buffer.len_f32 {
+                return Err(cubecl_wgpu_err(format!(
+                    "{OP}: tensor {i} has {} values, expected {}",
+                    values.len(),
+                    buffer.len_f32
+                )));
+            }
+            take(i, values);
+        }
+        Ok(())
+    }
+
     /// `x *= alpha`.
     pub fn scale_inplace_d(&self, x: &DeviceTensor, alpha: f32) -> Result<()> {
         let x = resident("scale_inplace_d", "x", x)?;
