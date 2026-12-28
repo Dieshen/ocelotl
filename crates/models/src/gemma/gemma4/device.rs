@@ -168,6 +168,8 @@ pub struct Gemma4DeviceModel {
     config: Gemma4Config,
     backend: CubeClKernelBackend,
     layers: Vec<DeviceLayer>,
+    /// From this layer to the last, all read another layer's keys and values.
+    first_borrower: usize,
     token_embd_rows: GgufQuantizedRows,
     per_layer_token_embd_rows: GgufQuantizedRows,
     per_layer_model_proj: Projection,
@@ -340,7 +342,9 @@ impl Gemma4DeviceModel {
             .ok_or_else(|| unsupported("a dense per-layer token embedding"))?;
         row_format(&token_embd_rows)?;
         row_format(&per_layer_token_embd_rows)?;
+        let last_owner = layers.iter().rposition(|layer| layer.kv_source.is_none());
         Ok(Self {
+            first_borrower: last_owner.map_or(0, |index| index + 1),
             token_embd_rows,
             per_layer_token_embd_rows,
             prefill_ropes: host_ropes(&config, &weights.rope_freqs, MAX_PREFILL_ROWS)?,
@@ -391,17 +395,21 @@ impl Gemma4DeviceModel {
             }));
         }
         validate_first_position(tokens, first_position)?;
-        let (hidden, prompt) = self.start(tokens)?;
+        let (mut hidden, mut prompt) = self.start(tokens)?;
         let mut kv: Vec<Option<DeviceKv>> = Vec::with_capacity(self.layers.len());
         for index in 0..self.layers.len() {
+            if index == self.first_borrower {
+                let (global, window) = &self.prefill_ropes;
+                self.keep_rows_from(first_position, &mut hidden, &mut prompt, (global, window))?;
+            }
             let source = self.layers[index]
                 .kv_source
                 .and_then(|source| kv[source].as_ref());
             let produced = self.layer(index, &hidden, &prompt, source, &mut |_, _| Ok(()))?;
             kv.push(produced);
-            self.limit_queue(index, tokens.len())?;
+            self.limit_queue(index, prompt.rows)?;
         }
-        self.logits(&hidden, tokens.len(), first_position)
+        self.logits(&hidden, prompt.rows, first_position - prompt.past)
     }
 
     /// An empty cache for up to `capacity` tokens.
@@ -462,20 +470,63 @@ impl Gemma4DeviceModel {
         let mut last = None;
         for part in tokens.chunks(MAX_PREFILL_ROWS) {
             let ropes = (&cache.global_rope, &cache.window_rope);
-            let (hidden, prompt) = self.start_after(part, past, ropes)?;
+            let (mut hidden, mut prompt) = self.start_after(part, past, ropes)?;
+            past += part.len();
             for index in 0..self.layers.len() {
+                if index == self.first_borrower {
+                    // Nothing reads what these layers make of the earlier parts.
+                    if past < cache.len + tokens.len() {
+                        break;
+                    }
+                    self.keep_rows_from(part.len() - 1, &mut hidden, &mut prompt, ropes)?;
+                }
                 let held = self.layers[index].kv_source.unwrap_or(index);
                 let kv = cache.layers[held].as_ref();
                 self.layer(index, &hidden, &prompt, kv, &mut |_, _| Ok(()))?;
-                self.limit_queue(index, part.len())?;
+                self.limit_queue(index, prompt.rows)?;
             }
-            past += part.len();
-            last = Some((hidden, part.len()));
+            last = Some((hidden, prompt.rows));
         }
         let (hidden, rows) = last.expect("validated as not empty");
         let logits = self.logits(&hidden, rows, rows - 1)?;
         cache.len = past;
         Ok(logits)
+    }
+
+    /// Go on with only the rows from `first` on, once no later layer makes keys
+    /// and values. Rows see each other only through those, so a row whose logits
+    /// nobody asked for has nothing left to do.
+    fn keep_rows_from(
+        &self,
+        first: usize,
+        hidden: &mut DeviceTensor,
+        prompt: &mut DevicePrompt,
+        (global, window): (&HostRope, &HostRope),
+    ) -> Result<()> {
+        if first == 0 {
+            return Ok(());
+        }
+        let (cfg, b) = (&self.config, &self.backend);
+        let (rows, past) = (prompt.rows - first, prompt.past + first);
+        *hidden = b.rows_from_d(hidden, cfg.embedding_length, first)?;
+        let width = cfg.block_count * cfg.embedding_length_per_layer_input;
+        *prompt = DevicePrompt {
+            rows,
+            past,
+            spans: b.text_spans_after(rows, past)?,
+            per_layer_inputs: b.rows_from_d(&prompt.per_layer_inputs, width, first)?,
+            global_rope: self.upload_rope(global, past, rows)?,
+            window_rope: self.upload_rope(window, past, rows)?,
+        };
+        Ok(())
+    }
+
+    fn upload_rope(&self, host: &HostRope, past: usize, rows: usize) -> Result<RopeTables> {
+        let here = past * host.half..(past + rows) * host.half;
+        Ok(RopeTables {
+            cos: self.backend.upload(&host.cos[here.clone()])?,
+            sin: self.backend.upload(&host.sin[here])?,
+        })
     }
 
     /// Keep the GPU's queue short after layer `index` of a pass over `rows`.
@@ -521,14 +572,8 @@ impl Gemma4DeviceModel {
         let token_inputs = scaled_rows(b, table, tokens, (epl as f32).sqrt())?;
         b.add_scale_inplace_d(&per_layer_inputs, &token_inputs, 1.0 / 2.0_f32.sqrt())?;
 
-        let rope = |host: &HostRope| -> Result<RopeTables> {
-            let here = past * host.half..(past + rows) * host.half;
-            Ok(RopeTables {
-                cos: b.upload(&host.cos[here.clone()])?,
-                sin: b.upload(&host.sin[here])?,
-            })
-        };
-        let (global_rope, window_rope) = (rope(global)?, rope(window)?);
+        let global_rope = self.upload_rope(global, past, rows)?;
+        let window_rope = self.upload_rope(window, past, rows)?;
         Ok((
             hidden,
             DevicePrompt {

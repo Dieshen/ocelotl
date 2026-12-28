@@ -121,6 +121,55 @@ impl Reported {
     }
 }
 
+/// The layers after the last keys and values skip rows whose logits nobody asked
+/// for. Asking for all of them is the pass that skips nothing.
+#[test]
+#[ignore = "needs a GPU and a pinned Gemma4 GGUF"]
+fn skipped_rows_change_no_logits() {
+    // Kept: all but one, half, the fewest that many-row kernels take, the most
+    // that few-row kernels take, and one.
+    check_skipped_rows(&model(false), &[1, 350, 691, 692, 699]);
+}
+
+/// The same with rounding, for as many kept rows as round. The logit gate reads
+/// half of each text this way.
+#[test]
+#[ignore = "needs a GPU and the pinned Q4_K_M Gemma4 GGUF"]
+fn skipped_rounded_rows_change_no_logits() {
+    let model = model(true);
+    if !model.rounds_prompts() {
+        println!("this device does not round: nothing tested");
+        return;
+    }
+    check_skipped_rows(&model, &[1, 350, 691]);
+}
+
+fn check_skipped_rows(model: &Gemma4DeviceModel, firsts: &[usize]) {
+    let vocab = model.config().tokenizer_token_count;
+    // Past the 512-row window, where the first kept row starts one of its own.
+    let tokens = text(700);
+    let whole = model.prefill_logits_from(&tokens, 0).unwrap();
+    assert_eq!(whole.len(), tokens.len() * vocab);
+    for &first in firsts {
+        let logits = model.prefill_logits_from(&tokens, first).unwrap();
+        assert_eq!(logits.len(), (tokens.len() - first) * vocab);
+        // Up to 8 rows go through f32 kernels where tensor cores take more rows
+        // in f16, so those differ as a written token does.
+        let limit = if tokens.len() - first > 8 {
+            PIECES_NMSE
+        } else {
+            NMSE
+        };
+        let mut worst = 0.0_f64;
+        let wanted = whole[first * vocab..].chunks_exact(vocab);
+        for (i, (got, want)) in logits.chunks_exact(vocab).zip(wanted).enumerate() {
+            let what = format!("from {first}, row {}", first + i);
+            worst = worst.max(check_within(limit, &what, got, want));
+        }
+        println!("rows from {first}: worst NMSE {worst:.2e}");
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU and a pinned Gemma4 GGUF"]
 fn cached_steps_give_the_logits_of_whole_passes() {
@@ -191,9 +240,10 @@ fn rounded_pieces_give_the_logits_of_whole_passes() {
     // The fewest rows that round.
     const FEWEST: usize = 9;
     let model = model(true);
-    let vocab = model.config().tokenizer_token_count;
     let tokens = text(700);
-    let whole = model.prefill_logits_from(&tokens, 0).unwrap();
+    // The layers after the last keys and values run for one row, which does not
+    // round, so the whole pass has to be one that ends at the same row.
+    let mut wholes = std::collections::HashMap::new();
     let cuts = [
         &[350, 350][..],
         &[513, 100, 87],
@@ -208,7 +258,9 @@ fn rounded_pieces_give_the_logits_of_whole_passes() {
         for n in cuts {
             let at = cache.len();
             let logits = model.extend(&mut cache, &tokens[at..at + n]).unwrap();
-            let want = &whole[(at + n - 1) * vocab..][..vocab];
+            let want = wholes
+                .entry(at + n)
+                .or_insert_with_key(|end| model.prefill(&tokens[..*end]).unwrap());
             let what = format!("cut {cuts:?}, the {n} rows from {at}");
             worst = worst.max(check_within(PIECES_NMSE, &what, &logits, want));
         }

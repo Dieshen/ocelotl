@@ -752,6 +752,60 @@ kernels compute it, so it has its own checks, run on Vulkan and CUDA:
 
 Neither side is better here: four prompts part for each, all at near ties.
 
+**Q4_K_M in signed bytes on CUDA** (2026-12-27, commit 5bd32b2). Products of
+more than 8 rows round Q4_K and Q6_K weights to signed bytes, with one scale for
+256 values, and their inputs with one for 32. Q8_0 files, the output matrix and
+written tokens do not round. It costs a little accuracy, against Google's
+original weights as above:
+
+| Q4_K_M against the original | mean KLD | p99 KLD | max KLD | top-1 disagreements |
+|---|---|---|---|---|
+| CUDA, not rounded | 0.127567 | 0.968940 | 5.72 | 1,402 |
+| **CUDA, signed bytes** | **0.130242** | 0.958320 | 6.13 | 1,405 |
+| llama.cpp CPU | 0.132826 | 1.032337 | 7.82 | 1,440 |
+
+On the mean, the paired 95% interval of the first difference is +0.0015 to
++0.0039, so the loss is real; that of the second row to llama.cpp's CPU is
+-0.0046 to -0.0006, so it is still the closer of the two. The project owner
+accepted the loss (2026-12-27). Q8_0 is not rounded because it would double its
+distance to the original, from 0.0027 to 0.0055 with the inputs alone.
+
+One scale for a whole row of inputs gave 0.1758, worse than llama.cpp, and one for
+128 gave 0.1345.
+
+The gate against llama.cpp's CPU passes: mean 0.013527, p99 0.129091, max 2.44,
+412 top-1 disagreements. The logits have the same fingerprints on two cards, an
+RTX 4080 SUPER (driver 617.14) and an RTX 4080 Laptop (581.80, CUDA 13.0), where
+compared, and on the second at b64cbb0 as at the commit below. The layer check
+passes with the CPU side rounding too (worst 7.2e-5). On the laptop, at b64cbb0,
+902 written tokens against rounded whole passes: error median 1.7e-4, worst
+6.4e-3, another top token in 8.
+
+Vulkan with tensor cores does not round.
+
+**Rows that stop early** (2026-12-28, commit baf675d). The last 18 of the 42
+layers make no keys or values, so a row whose logits nobody asked for stops
+before them. `skipped_rows_change_no_logits` holds that to the pass that asks for
+every row, without rounding. On the RTX 4080 Laptop:
+
+| rows kept of 700 | limit | CUDA | Vulkan |
+|---|---:|---:|---:|
+| 699, 350, 9 | 1e-6 | 0 | 0 |
+| 8 | 5e-4 | 4.0e-7 | 1.1e-6 |
+| 1 | 5e-4 | 3.9e-7 | 2.0e-7 |
+
+Up to 8 rows take f32 kernels where more take f16, hence their own limit. Positions
+one too low (5.0e-3) and per-layer inputs one row early (3.3e-1) both fail it.
+With rounding, a prompt's last row now goes through those 18 layers unrounded. The
+gate keeps 512 rows and its logits did not change by a bit.
+
+On an RX 6600M the same test gives 0 for more than 8 rows and at most 3.0e-11 for
+fewer, on ROCm and Vulkan. `skipped_rounded_rows_change_no_logits` (5fa34fe) does it
+with rounding: 0 for 699, 350 and 9 rows on both, and on the RTX 4080 Laptop with
+CUDA. The gate's logits are those of
+b64cbb0 on both, but on ROCm only in two runs of three: the first was wrong
+throughout ([known issues](../known-issues.md)).
+
 **On an AMD card** (2026-12-24, commit 1b7c096, RX 6600, ROCm 7.2.4 and Vulkan,
 Q4_K_M). The layer check and the cached steps pass on both. The worst cached step
 is 3.2e-10 on ROCm and 4.3e-10 on Vulkan. That is far below the 1.6e-5 above,

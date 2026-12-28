@@ -131,6 +131,18 @@ fn elementwise_decoder_ops_match_the_cpu() {
         assert!(result.is_err(), "column {bad}");
     }
 
+    // More rows than one workgroup copies.
+    let (rows, width) = (150, 12);
+    let x = data(rows * width, 11, 1.0);
+    for first in [0, 1, 77, rows - 1] {
+        let got = gpu.rows_from_d(&up(&x), width, first).unwrap();
+        assert_eq!(got.to_host_owned().unwrap(), x[first * width..], "{first}");
+    }
+    for (width, first) in [(width, rows), (width, usize::MAX), (10, 0), (0, 0), (16, 0)] {
+        let result = gpu.rows_from_d(&up(&x), width, first);
+        assert!(result.is_err(), "row {first} of {width}");
+    }
+
     let (a, b) = (data(3000, 5, 1.0), data(3000, 7, 1.0));
     let want: Vec<f32> = a.iter().zip(&b).map(|(a, b)| (a + b) * 0.3).collect();
     let sum = up(&a);

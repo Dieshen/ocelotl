@@ -48,3 +48,20 @@ around it.
 
 `gemma4_device_timing.rs` compares repeated passes exactly and can fail on Vulkan because of this. The
 comparison stays exact.
+
+## ROCm: a process can give wrong logits from start to end
+
+*Open. Found 2026-12-28 on one machine: RX 6600M, ROCm 7.2.4, Linux, CubeCL 0.11.4.*
+
+**Effect.** One run of the Q4_K_M logit gate at baf675d was wrong in all 16 texts: mean KLD 0.1848 against a limit
+of 0.0211, with 1,655 other top tokens. **Nothing reported an error.** The same binary then passed twice, with logits
+bit-identical to an earlier version's.
+
+**What is known.** The damage lasted as long as the process, so it was in something kept, such as the weights or a
+compiled kernel. Which one is not known. The day also saw one GPU page fault, in the copy engine and probably while
+weights were loading. Both were the first run of a newly built ROCm binary. Two cases do not show that this matters.
+
+30 new processes at 5fa34fe were clean: 911 tensors read back from the card, 45 compiled kernels and the logits were
+the same in all of them. That puts the rate under about 10% of processes, at 95% confidence. It is not a fix.
+
+**What to do.** Nothing in ocelotl detects it. On that card Vulkan has not shown it and reads prompts faster.
