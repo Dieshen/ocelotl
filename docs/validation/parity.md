@@ -764,12 +764,35 @@ Cards without tensor cores round Q4_K and Q6_K as CUDA does, and multiply with
 the integer dot instruction. The layer check passes, the CPU side rounding too:
 the worst stage is 7.4e-5 on Vulkan and 7.3e-5 on ROCm.
 
-`gemma4_device_cache` misses its 5e-4 limit, at the first step it checks or the
-second: 1.0e-3 and 1.8e-3 on Vulkan, 1.3e-3 and 6.7e-4 on ROCm. The tests stop
-there, so these are not the worst steps. The rounding is the cause: whole passes
-round and single tokens do not, and the commit before (30b9f10), with the same
-code but no rounding, passes both tests at 6.8e-10 or better. The distance to
-Google's original weights was not measured on this card.
+*The cache tests and the rounding.* With rounded prompts the tests above no longer
+compare like with like: a whole pass rounds, a written token does not. They
+missed the unchanged 5e-4 limit on this card, at the first step checked or the
+second (6.7e-4 to 1.8e-3). So since 2026-12-28 they place the model without
+rounding, which nothing else does, and two tests cover the model as it is used:
+
+| test | prompts | judged | worst on Vulkan | on ROCm |
+|---|---|---|---:|---:|
+| cached steps against whole passes | f32 | yes | 4.3e-10 | 3.2e-10 |
+| written text against whole passes | f32 | yes | 6.8e-10 | 1.2e-10 |
+| a prompt cut in pieces of 9 rows and more, each piece's last logits against the whole pass | signed bytes | yes | 6.6e-13 | 6.5e-13 |
+| written tokens against whole passes | signed bytes whole, f32 written | **no** | 1.4e-2 | 1.3e-2 |
+
+What the last one prints:
+
+| tokens | error, median / worst | over 5e-4 | other top token | whole pass prefers its own by at most |
+|---|---|---:|---:|---:|
+| 256 after 1,024 of random vocabulary, Vulkan | 1.1e-3 / 1.4e-2 | 249 | 16 | 0.43 nats |
+| the same, ROCm | 1.1e-3 / 1.3e-2 | 250 | 14 | 0.12 nats |
+| 902 of written text, Vulkan | 1.6e-4 / 4.4e-3 | 137 | 5 | 0.32 nats |
+| the same, ROCm | 1.6e-4 / 3.6e-3 | 136 | 7 | 0.31 nats |
+
+Broken on purpose, on both runtimes: positions one too low after the first piece
+fail the first two at the first written token (8.0e-2, 9.0e-2), and a scale
+that also covers other blocks of the piece fails the third (2.5e-2, 3.5e-2). The
+third is a weak check of positions: that shift gave one of its cuts only 3.1e-4
+on Vulkan, and another cut failed it.
+
+The distance to Google's original weights was not measured on this card.
 
 **Layer check.** The gate cannot see a 10% error in one layer, so
 `gemma4_device_layers.rs` compares each of the 42 GPU layers with the CPU's on

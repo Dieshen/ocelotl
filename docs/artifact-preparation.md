@@ -482,6 +482,8 @@ cargo test --release -p ocelotl --features cubecl-vulkan --lib -- --ignored --no
 cargo test --release -p ocelotl-models --features cubecl-vulkan --test gemma4_device_layers every_gpu_layer -- --ignored --nocapture
 cargo test --release -p ocelotl-models --features cubecl-vulkan --test gemma4_device_cache cached_steps -- --ignored --nocapture
 cargo test --release -p ocelotl-models --features cubecl-vulkan --test gemma4_device_cache written_text -- --ignored --nocapture
+cargo test --release -p ocelotl-models --features cubecl-vulkan --test gemma4_device_cache rounded_pieces -- --ignored --nocapture
+cargo test --release -p ocelotl-models --features cubecl-vulkan --test gemma4_device_cache written_tokens -- --ignored --nocapture
 ```
 
 The last two check the key/value cache, a token at a time.
