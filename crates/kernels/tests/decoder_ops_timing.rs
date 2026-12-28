@@ -165,3 +165,107 @@ fn written_token_ops_timing() {
         );
     }
 }
+
+/// What replaying a written token's launches as one recording can save, on our
+/// own launches: a stand-in for a token, with a matrix of its own for every
+/// product, so that none comes from the GPU's cache. Launched and replayed take
+/// turns for `SECONDS` each, long enough for the clock to settle.
+///
+/// "Small" is every launch but the big products. Its replayed time is what the
+/// small kernels need by themselves; only fewer of them can save that.
+#[test]
+#[ignore = "needs an idle GPU with 3 GB free"]
+fn replayed_token_timing() {
+    const LAYERS: usize = 42;
+    /// Launches of a layer besides its five big products: 18 in the 24 layers
+    /// with keys and values of their own, else 14, attention's two among them.
+    const SMALL: usize = (24 * 18 + 18 * 14) / LAYERS;
+    const SECONDS: f64 = 20.0;
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let ones = |n: usize| gpu.upload(&vec![0.5_f32; n]).unwrap();
+    let shapes = [
+        (2560, 2048),
+        (2048, 2560),
+        (2560, 10240),
+        (2560, 10240),
+        (10240, 2560),
+    ];
+    let place = |(k, n): (usize, usize)| {
+        let packed = vec![0x11_u8; k / 256 * 144 * n];
+        gpu.place_packed_linear(PackedFormat::Q4K, &packed, n, k)
+            .unwrap()
+    };
+    let weights: Vec<Vec<_>> = (0..LAYERS)
+        .map(|_| shapes.iter().map(|shape| place(*shape)).collect())
+        .collect();
+    let inputs = shapes.map(|(k, _)| ones(k));
+    let outputs = shapes.map(|(_, n)| ones(n));
+    let (hidden, scale, normed, tiny) = (ones(2560), ones(2560), ones(2560), ones(16));
+
+    let products = |layer: usize| {
+        for (i, weight) in weights[layer].iter().enumerate() {
+            gpu.linear_placed_d(&inputs[i], 1, weight, None, &outputs[i])?;
+        }
+        Ok(())
+    };
+    let small =
+        || (0..SMALL).try_for_each(|_| gpu.rmsnorm_rows_d(&hidden, 2560, &scale, 1e-6, &normed));
+    let empty = || (0..SMALL).try_for_each(|_| gpu.scale_inplace_d(&tiny, 1.0));
+    type Token<'a> = Box<dyn FnMut() -> ocelotl_core::Result<()> + 'a>;
+    let tokens: [(&str, Token); 4] = [
+        (
+            "whole token",
+            Box::new(|| (0..LAYERS).try_for_each(|layer| products(layer).and_then(|()| small()))),
+        ),
+        (
+            "big products",
+            Box::new(|| (0..LAYERS).try_for_each(products)),
+        ),
+        (
+            "small, as norms",
+            Box::new(|| (0..LAYERS).try_for_each(|_| small())),
+        ),
+        (
+            "small, empty",
+            Box::new(|| (0..LAYERS).try_for_each(|_| empty())),
+        ),
+    ];
+    let fence = ones(16);
+    let time = |run: &mut dyn FnMut() -> ocelotl_core::Result<()>| {
+        let (mut queued, mut whole) = (Vec::new(), Vec::new());
+        let started = Instant::now();
+        while started.elapsed().as_secs_f64() < SECONDS {
+            let token = Instant::now();
+            run().unwrap();
+            queued.push(token.elapsed().as_secs_f64() * 1e3);
+            // Every token ends with a read, as writing one does.
+            gpu.scale_inplace_d(&fence, 1.0).unwrap();
+            fence.to_host_owned().unwrap();
+            whole.push(token.elapsed().as_secs_f64() * 1e3);
+        }
+        [queued, whole].map(|mut times| {
+            times.sort_by(f64::total_cmp);
+            times[times.len() / 2]
+        })
+    };
+    println!(
+        "{} launches: 210 big, {} small",
+        210 + LAYERS * SMALL,
+        LAYERS * SMALL
+    );
+    for (name, mut launch) in tokens {
+        // SAFETY: the tensors and weights outlive this loop, all on one thread.
+        let mut replay = match unsafe { gpu.record_for_timing(&mut launch) } {
+            Ok(replay) => replay,
+            Err(e) => panic!("{name}: {e:?}"),
+        };
+        for round in 1..=2 {
+            let [queue, launched] = time(&mut launch);
+            let [submit, replayed] = time(&mut replay);
+            println!(
+                "{name:16} round {round}: launched {launched:6.2} ms (queued in {queue:5.2}), \
+                 replayed {replayed:6.2} ms (submitted in {submit:5.2})"
+            );
+        }
+    }
+}

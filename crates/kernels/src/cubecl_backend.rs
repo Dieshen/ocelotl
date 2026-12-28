@@ -149,6 +149,36 @@ impl CubeClKernelBackend {
             .map_err(|e| cubecl_wgpu_err(format!("waiting for the device failed: {e:?}")))
     }
 
+    /// Run `launches` once to warm up, record them, and return a closure that
+    /// replays the recording. For timing only: `launches` may start kernels and
+    /// nothing else, no reads or uploads.
+    ///
+    /// # Safety
+    ///
+    /// Every tensor and weight that `launches` uses must outlive the closure, and
+    /// everything has to happen on this thread.
+    #[cfg(feature = "_gpu")]
+    #[doc(hidden)]
+    pub unsafe fn record_for_timing(
+        &self,
+        launches: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<impl FnMut() -> Result<()> + use<>> {
+        let failed = |what: &str, e: cubecl::server::ServerError| {
+            cubecl_wgpu_err(format!("{what} a recording failed: {e:?}"))
+        };
+        let client = gpu_device().client();
+        client.graph_prepare().map_err(|e| failed("preparing", e))?;
+        launches()?;
+        cubecl::future::block_on(client.sync()).map_err(|e| failed("warming up", e))?;
+        client.start_capture().map_err(|e| failed("starting", e))?;
+        let recorded = launches();
+        // Always closes the window, whatever happened inside.
+        let graph = client.stop_capture().map_err(|e| failed("ending", e))?;
+        recorded?;
+        // SAFETY: the caller keeps the buffers alive and stays on this thread.
+        Ok(move || unsafe { graph.replay() }.map_err(|e| failed("replaying", e)))
+    }
+
     /// Give device memory that nothing uses back to the driver, such as that of
     /// a model that was dropped.
     #[cfg(feature = "_gpu")]
