@@ -361,12 +361,17 @@ fn write_texts(model: &Gemma4DeviceModel, mut see: impl FnMut(usize, usize, &[f3
 }
 
 /// Tokens written a second, at least `SECONDS` of steady work for each context.
+/// `OCELOTL_TIMING_CONTEXT=4096` times that one alone, on a card still cool.
 #[test]
 #[ignore = "needs an idle GPU and the pinned Q4_K_M Gemma4 GGUF"]
 fn cached_decode_timing() {
     const SECONDS: f64 = 60.0;
     let model = model(true);
-    for context in [128, 1024, 4096] {
+    let contexts = match std::env::var("OCELOTL_TIMING_CONTEXT") {
+        Ok(only) => vec![only.parse().expect("a number of tokens")],
+        Err(_) => vec![128, 1024, 4096],
+    };
+    for context in contexts {
         let room = 512;
         let mut cache = model.new_cache(context + room).unwrap();
         let started = Instant::now();
