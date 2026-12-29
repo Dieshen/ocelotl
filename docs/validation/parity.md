@@ -827,6 +827,15 @@ position, one rope table or the copy of the input each fails it. The token that
 `extend_top` returns is the one the logits give (`the_top_token_is_that_of_the_logits`,
 CUDA, and Vulkan and ROCm on the AMD card).
 
+`extend_best` returns the 40 largest logits a sort of all of them gives, launched and
+replayed, after 500 tokens, for 100 written ones and for another 100 at once
+(`the_best_tokens_are_those_of_the_logits`). The kernel is held to a sort on the host
+with equal values, values below zero, all of the largest in one group, a short last
+group and values that are not finite (`the_best_of_groups_are_those_of_a_sort`). Both
+pass at f7d564e on CUDA, and on Vulkan and ROCm on the AMD card; on NVIDIA's Vulkan at
+214ea3c, before the host's merge changed. Dropping the order of equals or the last round
+of the sort fails the second.
+
 Passes over many rows keep their kernels. The gate at 7bb1a02 gives the logits of
 b64cbb0 in all 16 chunks on that AMD card, on Vulkan and on ROCm.
 

@@ -118,12 +118,34 @@ With all kernels, both of these, and llama.cpp b13368 (CUDA, `-fa 1`) taking tur
 - **The top token saves more than the time it takes to read the logits.** While the host copies and searches them
   the GPU waits, 1.5 ms or so. This laptop then lowers the card's power limit from 105 to 80 W, and the whole token
   gets slower. A card with a fixed limit should gain only the wait.
-- With `extend` and sampling on the host that wait is still there.
+- With `extend` and sampling on the host that wait is still there; `extend_best`, below, is for that.
 - On an RX 6600M the top token on the device brings 47.0 to 49.9 on Vulkan and 45.5 to 47.2 on ROCm (after 128, one
   run each). Replaying is worth 1.5 to 2% there, so leave it off. On NVIDIA's Vulkan neither was timed.
 - While a step is being recorded, once for each cache and for some milliseconds, work of another thread fails with an
   error if it shares one of CubeCL's 128 device streams with the cache. That takes 128 threads that have used the
   device. So it is off by default.
+
+### The best tokens on the device, for a sampler
+
+*2026-12-29, f7d564e.* `extend_best(cache, tokens, k)` returns the `k` largest logits, exactly and in order, for `k` up
+to 1,024. The device sorts each group of 1,024 logits and the host merges the groups. `sample_best` in
+`ocelotl-runtime` then draws from them: top-p, then the temperature, as llama.cpp does. Q4_K_M after 1,024 tokens,
+60 s a run, three rounds taking turns, average tokens/s:
+
+| | all logits | **best 40** | top token |
+|---|---:|---:|---:|
+| RTX 4080 Laptop, CUDA, replayed | 75.8, 75.1, 75.3 | **92.3, 91.8, 91.6** | 93.1, 92.4, 92.9 |
+| RX 6600M, Vulkan, launched | 48.1, 48.0, 47.9 | **50.6, 50.2, 50.1** | 51.0, 50.7, 50.7 |
+
+- The 40 best cost 1% more than the top one on both cards: 0.1 to 0.3 ms a token. On the RX 6600M the sort takes 0.17 ms
+  of the device's time, against 0.02 for the top token.
+- "All logits" is from the commit before (214ea3c), and its host only looks for the largest. A top-k over all of them
+  on the host takes longer than that.
+- The runs pick the largest of the 40; the time of `sample_best` itself is not in them.
+- The first version merged by sorting all 10,240 candidates on the host: 0.84 ms inside a step on the RX 6600M's
+  machine, and only 82.8 tokens/s on the laptop, whose power limit fell again. Using the order the groups arrive in
+  takes 0.011 ms.
+- On ROCm and NVIDIA's Vulkan the results were checked, not the speed.
 
 ### What made the difference
 

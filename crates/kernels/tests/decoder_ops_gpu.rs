@@ -10,7 +10,7 @@
 
 #![cfg(feature = "_gpu")]
 
-use ocelotl_kernels::cubecl_backend::{DeviceQueue, TOP_GROUP, top_of};
+use ocelotl_kernels::cubecl_backend::{DeviceQueue, TOP_GROUP, best_of, top_of};
 use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend, DeviceTensor, KernelBackend, mlp};
 
@@ -222,6 +222,83 @@ fn the_top_of_groups_is_the_first_of_the_largest() {
         .unwrap();
     assert_eq!(top(&below), Some((want, below[want])));
     assert_eq!(top_of(&[]), None);
+}
+
+/// The host's part alone, so without a GPU.
+#[test]
+fn the_best_of_sorted_groups_are_merged_in_order() {
+    // Two values and their places for each group, and its count of broken ones.
+    let groups = [
+        [5.0, 3.0, 7.0, 1.0, 0.0],
+        [9.0, 5.0, 2.0, 4.0, 0.0],
+        [5.0, f32::MIN, 0.0, -1.0, 0.0],
+    ];
+    let (second, equal) = ((TOP_GROUP + 2, 9.0), (7, 5.0));
+    assert_eq!(best_of(groups.as_flattened(), 2), Some(vec![second, equal]));
+    assert_eq!(best_of(&groups[2], 2), Some(vec![(0, 5.0)]));
+    // Equals that are both kept: the one from the earlier group first.
+    let equals = [[5.0, 3.0, 7.0, 1.0, 0.0], [5.0, 4.0, 2.0, 6.0, 0.0]];
+    let later = (TOP_GROUP + 2, 5.0);
+    assert_eq!(best_of(equals.as_flattened(), 2), Some(vec![equal, later]));
+    // Also where nothing of the group would be kept.
+    let mut broken = groups;
+    broken[2][4] = 1.0;
+    assert_eq!(best_of(broken.as_flattened(), 2), None);
+    assert_eq!(best_of(&[], 2), Some(vec![]));
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_best_of_groups_are_those_of_a_sort() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let best = |x: &[f32], keep: usize| {
+        let groups = gpu.group_bests_d(&gpu.upload(x).unwrap(), keep).unwrap();
+        best_of(&groups.to_host_owned().unwrap(), keep)
+    };
+    let sorted = |x: &[f32], keep: usize| {
+        let mut all: Vec<_> = x.iter().copied().enumerate().collect();
+        // Stable: of equals the first stays first.
+        all.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        all.truncate(keep);
+        all
+    };
+    // The last group is shorter than most of the `keep`s.
+    let len = 3 * TOP_GROUP + 7;
+    let x = data(len, 23, 1.0);
+    let below: Vec<f32> = x.iter().map(|v| v - 5.0).collect();
+    // Few different values, so the last one kept has equals that are not.
+    let equals: Vec<f32> = x.iter().map(|v| (v * 4.0).round()).collect();
+    let rising: Vec<f32> = (0..len).map(|i| i as f32).collect();
+    let falling: Vec<f32> = (0..len).map(|i| -(i as f32)).collect();
+    // All of the largest in the second group.
+    let mut together = x.clone();
+    for (i, value) in together[TOP_GROUP + 300..][..64].iter_mut().enumerate() {
+        *value = 2.0 + (i * 37 % 64) as f32;
+    }
+    for (what, x) in [
+        ("random", &x),
+        ("below zero", &below),
+        ("equals", &equals),
+        ("rising", &rising),
+        ("falling", &falling),
+        ("together", &together),
+    ] {
+        for keep in [1, 2, 40, 257, TOP_GROUP] {
+            assert_eq!(best(x, keep), Some(sorted(x, keep)), "{what}, {keep}");
+        }
+    }
+    // Fewer values than wanted.
+    assert_eq!(best(&x[..5], 40), Some(sorted(&x[..5], 40)));
+    for at in [0, 255, 256, 1023, 1024, len - 1] {
+        for broken in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut x = x.clone();
+            x[at] = broken;
+            assert_eq!(best(&x, 40), None, "{broken} at {at}");
+        }
+    }
+    let x = gpu.upload(&x).unwrap();
+    assert!(gpu.group_bests_d(&x, 0).is_err());
+    assert!(gpu.group_bests_d(&x, TOP_GROUP + 1).is_err());
 }
 
 /// Needs a device that records: CUDA, ROCm, and Vulkan through CubeCL.
