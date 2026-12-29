@@ -1238,6 +1238,23 @@ decode is token- and frame-exact or it fails.
 - **Word error rate, measured**: 23 NOTSOFAR windows give a transcript identical
   to the host decode's (31.59%).
 
+## Sortformer Speaker Cache
+
+`sortformer::speaker_cache` chooses which earlier frames a streaming Sortformer sees
+again. It is a selection, so the contract is exact.
+
+- **Against NVIDIA's code, default-on** (`crates/models/tests/sortformer_speaker_cache.rs`):
+  the frames, their order and their probabilities must equal NeMo's after every step of 14
+  synthetic recordings, at the model card's offline and low-latency sizes. Hugging Face
+  Transformers' separate version keeps the same frames.
+- **Ties**: of equal scores the lower place wins, as in NVIDIA's NeMo-Speech.cpp. NeMo
+  leaves this to `torch.topk`. In the fixture it changes only the order.
+- **Tripwires**: frames off by one, no silence between speakers, a wrong update size, the
+  higher place winning ties, probabilities from an earlier step before the first overflow,
+  and no boost for new frames each fail.
+- **Not covered**: averaging the network's 10 ms outputs to 80 ms frames, probabilities
+  from the real network, and how much the order of the cache matters to it.
+
 ## Parakeet Mel Frontend, f64 FFT
 
 The frontend's per-frame transform is a 512-point radix-2 FFT in f64 instead of
