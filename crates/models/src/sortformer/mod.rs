@@ -1,5 +1,7 @@
 //! Sortformer (NVIDIA) speaker diarization: who spoke when.
 //!
-//! Only the speaker cache is here so far. The network that feeds it is not.
+//! Two ends of it are here: what the network hears, and which earlier frames it is
+//! given again. The network between them is not.
 
+pub mod audio;
 pub mod speaker_cache;

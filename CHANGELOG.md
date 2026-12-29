@@ -28,6 +28,8 @@ versions may make breaking changes.
 - `sortformer::speaker_cache`: which earlier frames a streaming Sortformer sees again,
   the first part of speaker diarization. It keeps the frames NeMo keeps on 14 synthetic
   recordings. The network is not here yet, so it cannot tell speakers apart by itself.
+- `sortformer::audio`: the log-mel that speaker diarization listens to, with the framing of
+  NeMo and the filterbank of the model file.
 - `cubecl-cuda` feature: the GPU kernels and the Gemma4 GPU model on CUDA. It
   needs the CUDA toolkit. Checked with Gemma4, Parakeet and the kernel tests; the
   embedders have not been checked on it.
