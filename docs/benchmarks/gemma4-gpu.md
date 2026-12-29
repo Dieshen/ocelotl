@@ -76,6 +76,43 @@ RTX 4080 Laptop 12 GB, CUDA 13.0, three rounds taking turns, average tokens/s:
 The norm and the attention were timed there only together, and in a development build that also replays a
 recorded token and finds the top token on the device: 84.3 to 92.3 after 128, 79.3 to 91.1 after 1,024.
 
+### A replayed step, and the top token on the device
+
+*2026-12-29, 1c57afc.* Two things a caller has to ask for:
+
+- `new_cache(n)?.record_steps()` records what the device does for a token and replays it for the next ones, in
+  one call in place of about 900. The logits are the same to the bit.
+- `extend_top` returns the token with the largest logit, found on the device, in place of all 262,144 logits.
+
+RTX 4080 Laptop, CUDA, Q4_K_M, average tokens/s after 128 tokens, three rounds taking turns (8a81501, before the
+new norm and attention):
+
+| | tokens/s | median step |
+|---|---:|---:|
+| launched, all logits | 64.2 | 15.5 ms |
+| replayed, all logits | 70.3 | 14.3 ms |
+| **replayed, top token** | **84.6** | 11.9 ms |
+
+With all kernels, both of these, and llama.cpp b13368 (CUDA, `-fa 1`) taking turns with it at 1,024:
+
+| after | ocelotl | llama.cpp | |
+|---|---:|---:|---|
+| 128 | 92.3 | 97.6 | three rounds; llama.cpp's from another session |
+| **1,024** | **91.1** | **96.3** | three rounds taking turns: 0.95 of its speed |
+| 4,096 | 86.9 | 94.9 | one run each |
+
+- **The top token saves more than the time it takes to read the logits.** While the host copies and searches them
+  the GPU waits, 1.5 ms or so. This laptop then lowers the card's power limit from 105 to 80 W, and the whole token
+  gets slower. A card with a fixed limit should gain only the wait.
+- With `extend` and sampling on the host that wait is still there.
+- On an RX 6600M the top token on the device brings 47.0 to 49.9 on Vulkan and 45.5 to 47.2 on ROCm (after 128, one
+  run each). Replaying is worth 1.5 to 2% there, so leave it off. On NVIDIA's Vulkan neither was timed.
+- While a step is being recorded, once for each cache and for some milliseconds, work of another thread fails with an
+  error if it shares one of CubeCL's 128 device streams with the cache. That takes 128 threads that have used the
+  device. So it is off by default.
+
+### What made the difference
+
 - **How a kernel reads mattered more than how much it computes.** Attention gave each thread a key of its own, so
   threads side by side read 4 KB apart. With 32 threads along one key, a head of 512 over 1,024 keys went from 187
   to 30 us on Vulkan, and on CUDA from 74 to about 34.

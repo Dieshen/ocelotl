@@ -11,11 +11,14 @@
 //! whole by the llama.cpp gate (docs/validation/parity.md).
 
 use ocelotl_core::RuntimeError;
-use ocelotl_kernels::cubecl_backend::{PackedFormat, Precision, RowsWeight, TextSpans};
+use ocelotl_kernels::cubecl_backend::{
+    DeviceQueue, PackedFormat, Precision, Recording, RowsWeight, TOP_GROUP, TextSpans, top_of,
+};
 use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::rope::rope_tables_ggml;
 use ocelotl_kernels::{CubeClKernelBackend, DeviceLinear, DeviceTensor};
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 
@@ -34,6 +37,9 @@ const FEW_ROWS: usize = 8;
 const LAYERS_QUEUED: usize = 7;
 /// Logits one CPU task takes.
 const HOST_CHUNK: usize = 8192;
+/// The parts of the output matrix end where a group of `group_tops_d` does, so that
+/// the groups of all parts are those of the whole row.
+const _: () = assert!(LM_HEAD_ROWS % TOP_GROUP == 0);
 
 /// One weight matrix, `[out][in]`.
 enum Projection {
@@ -94,6 +100,7 @@ pub struct DeviceKv {
     pub v: DeviceTensor,
 }
 
+#[derive(Clone)]
 struct RopeTables {
     cos: DeviceTensor,
     sin: DeviceTensor,
@@ -115,6 +122,46 @@ pub struct Gemma4DeviceCache {
     layers: Vec<Option<DeviceKv>>,
     global_rope: HostRope,
     window_rope: HostRope,
+    /// Everything that touches the cache runs here, whichever thread asks.
+    queue: DeviceQueue,
+    step: Step,
+}
+
+/// How a cache takes a single token.
+enum Step {
+    /// Launch by launch.
+    Launched,
+    /// The same, to be recorded after this many more.
+    RecordAfter(usize),
+    Recorded(Box<RecordedStep>),
+    /// Launch by launch, because recording or replaying it failed.
+    Refused(String),
+}
+
+/// Single tokens a cache takes before the step is recorded, which costs about
+/// two more: a caller that asks for one token does not pay that.
+const LAUNCHED_STEPS: usize = 1;
+
+/// The launches from a token's inputs to its logits.
+struct RecordedStep {
+    /// The model whose weights it reads.
+    model: u64,
+    recording: Recording,
+    /// Rewritten for every token.
+    inputs: RowInputs,
+    /// What the device leaves: a part of the logits in each,
+    logits: Vec<DeviceTensor>,
+    /// and the largest of each group of them.
+    tops: Vec<DeviceTensor>,
+}
+
+/// What the host sends for some rows.
+struct RowInputs {
+    embeddings: DeviceTensor,
+    per_layer_embeddings: DeviceTensor,
+    spans: TextSpans,
+    global_rope: RopeTables,
+    window_rope: RopeTables,
 }
 
 impl Gemma4DeviceCache {
@@ -129,6 +176,26 @@ impl Gemma4DeviceCache {
 
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Record what the device does for a single token and replay it for the next
+    /// ones, in place of asking for each launch again. The logits are the same.
+    ///
+    /// Off by default. While the step is being recorded, some milliseconds once
+    /// for each cache, work of another thread fails if its queue shares a device
+    /// stream with this one's ([`CubeClKernelBackend::record`]).
+    pub fn record_steps(mut self) -> Self {
+        self.step = Step::RecordAfter(LAUNCHED_STEPS);
+        self
+    }
+
+    /// Whether single tokens are replayed by now, or why they cannot be.
+    pub fn replays_steps(&self) -> std::result::Result<bool, &str> {
+        match &self.step {
+            Step::Launched | Step::RecordAfter(_) => Ok(false),
+            Step::Recorded(_) => Ok(true),
+            Step::Refused(error) => Err(error),
+        }
     }
 
     /// Forget everything after the first `len` tokens.
@@ -165,6 +232,8 @@ pub type StageObserver<'a> = dyn FnMut(&str, &DeviceTensor) -> Result<()> + 'a;
 
 /// A [`Gemma4TextModel`] with its weights on the GPU.
 pub struct Gemma4DeviceModel {
+    /// Not that of any other model of this process.
+    id: u64,
     config: Gemma4Config,
     backend: CubeClKernelBackend,
     layers: Vec<DeviceLayer>,
@@ -181,6 +250,8 @@ pub struct Gemma4DeviceModel {
     lm_head: Vec<Projection>,
 }
 
+static MODELS_PLACED: AtomicU64 = AtomicU64::new(0);
+
 impl std::fmt::Debug for Gemma4DeviceModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Gemma4DeviceModel")
@@ -188,6 +259,12 @@ impl std::fmt::Debug for Gemma4DeviceModel {
             .field("quantization", &self.config.quantization)
             .finish_non_exhaustive()
     }
+}
+
+fn not_finite() -> OcelotlError {
+    OcelotlError::Runtime(RuntimeError {
+        message: "the GPU pass produced logits that are not finite".to_string(),
+    })
 }
 
 fn unsupported(what: &str) -> OcelotlError {
@@ -344,6 +421,7 @@ impl Gemma4DeviceModel {
         row_format(&per_layer_token_embd_rows)?;
         let last_owner = layers.iter().rposition(|layer| layer.kv_source.is_none());
         Ok(Self {
+            id: MODELS_PLACED.fetch_add(1, Ordering::Relaxed),
             first_borrower: last_owner.map_or(0, |index| index + 1),
             token_embd_rows,
             per_layer_token_embd_rows,
@@ -448,12 +526,50 @@ impl Gemma4DeviceModel {
             layers,
             global_rope,
             window_rope,
+            queue: DeviceQueue::current(),
+            step: Step::Launched,
         })
     }
 
     /// Read `tokens` after those in `cache`, and return the logits that follow
     /// the last of them, `[vocab]`. On an error the cache keeps what it held.
     pub fn extend(&self, cache: &mut Gemma4DeviceCache, tokens: &[TokenId]) -> Result<Vec<f32>> {
+        self.extend_with(
+            cache,
+            tokens,
+            |step| self.read_logits(1, |b, take| b.read_each_d(&step.logits, take)),
+            |hidden| self.logits(hidden, 1, 0),
+        )
+    }
+
+    /// [`Self::extend`], but only the token with the largest logit, the first of
+    /// equals, and that logit. The device finds it, which spares it a wait while the
+    /// host reads all of them.
+    pub fn extend_top(
+        &self,
+        cache: &mut Gemma4DeviceCache,
+        tokens: &[TokenId],
+    ) -> Result<(TokenId, f32)> {
+        self.extend_with(
+            cache,
+            tokens,
+            |step| self.read_top(&step.tops),
+            |hidden| {
+                let tops = self.tops(&self.queue_logits(hidden)?)?;
+                self.read_top(&tops)
+            },
+        )
+    }
+
+    /// Read `tokens`, then what `replayed` takes from a replayed step, or what
+    /// `launched` makes of the last row of the last layer.
+    fn extend_with<T>(
+        &self,
+        cache: &mut Gemma4DeviceCache,
+        tokens: &[TokenId],
+        replayed: impl FnOnce(&RecordedStep) -> Result<T>,
+        launched: impl FnOnce(&DeviceTensor) -> Result<T>,
+    ) -> Result<T> {
         validate_prompt_tokens(&self.config, tokens)?;
         if tokens.len() > cache.capacity - cache.len {
             return Err(OcelotlError::InvalidRequest(InvalidRequestError {
@@ -466,6 +582,111 @@ impl Gemma4DeviceModel {
                 ),
             }));
         }
+        cache.queue.run(|| match tokens {
+            [token] if self.replays(cache, *token) => self.replay(cache, *token, replayed),
+            _ => self.launch(cache, tokens, launched),
+        })
+    }
+
+    /// Whether the cache has a recording of this model, once it is time for one.
+    fn replays(&self, cache: &mut Gemma4DeviceCache, token: TokenId) -> bool {
+        match &mut cache.step {
+            Step::RecordAfter(0) => {
+                cache.step = match self.record_step(cache, token) {
+                    Ok(step) => Step::Recorded(Box::new(step)),
+                    Err(error) => Step::Refused(error.to_string()),
+                };
+            }
+            Step::RecordAfter(more) => *more -= 1,
+            _ => {}
+        }
+        matches!(&cache.step, Step::Recorded(step) if step.model == self.id)
+    }
+
+    /// One token, by the recording that [`Self::replays`] saw.
+    fn replay<T>(
+        &self,
+        cache: &mut Gemma4DeviceCache,
+        token: TokenId,
+        read: impl FnOnce(&RecordedStep) -> Result<T>,
+    ) -> Result<T> {
+        let past = cache.len;
+        let Step::Recorded(step) = &mut cache.step else {
+            unreachable!("only called for a recorded step");
+        };
+        let ropes = (&cache.global_rope, &cache.window_rope);
+        let made = self
+            .rewrite(&mut step.inputs, token, past, ropes)
+            .and_then(|()| step.recording.replay())
+            .and_then(|()| read(step));
+        match &made {
+            Ok(_) => cache.len = past + 1,
+            Err(error) => cache.step = Step::Refused(error.to_string()),
+        }
+        made
+    }
+
+    /// Record the step that takes `token`. That does the step, but leaves its
+    /// logits nowhere: replay the recording for them. The replay writes the same
+    /// keys and values to the same place.
+    fn record_step(&self, cache: &Gemma4DeviceCache, token: TokenId) -> Result<RecordedStep> {
+        let b = &self.backend;
+        let past = cache.len;
+        let ropes = (&cache.global_rope, &cache.window_rope);
+        let inputs = self.row_inputs(&[token], past, ropes)?;
+        let (recording, (logits, tops)) = b.record(|| {
+            // The layers give this tensor new memory; the input has to keep its own.
+            let hidden = b.share_d(&inputs.embeddings)?;
+            let prompt = self.prompt(&hidden, &inputs, past, 1)?;
+            for index in 0..self.layers.len() {
+                let held = self.layers[index].kv_source.unwrap_or(index);
+                let kv = cache.layers[held].as_ref();
+                self.layer(index, &hidden, &prompt, kv, &mut |_, _| Ok(()))?;
+            }
+            let logits = self.queue_logits(&hidden)?;
+            let tops = self.tops(&logits)?;
+            Ok((logits, tops))
+        })?;
+        Ok(RecordedStep {
+            model: self.id,
+            recording,
+            inputs,
+            logits,
+            tops,
+        })
+    }
+
+    /// Put the inputs of `token` after `past` others where those of the token
+    /// before it are.
+    fn rewrite(
+        &self,
+        inputs: &mut RowInputs,
+        token: TokenId,
+        past: usize,
+        (global, window): (&HostRope, &HostRope),
+    ) -> Result<()> {
+        let b = &self.backend;
+        let (embeddings, per_layer) = self.embedding_scales();
+        let values = scaled_values(&self.token_embd_rows, &[token], embeddings)?;
+        b.overwrite_d(&inputs.embeddings, &values)?;
+        let values = scaled_values(&self.per_layer_token_embd_rows, &[token], per_layer)?;
+        b.overwrite_d(&inputs.per_layer_embeddings, &values)?;
+        inputs.spans.move_to(past)?;
+        for (host, tables) in [(global, &inputs.global_rope), (window, &inputs.window_rope)] {
+            let here = past * host.half..(past + 1) * host.half;
+            b.overwrite_d(&tables.cos, &host.cos[here.clone()])?;
+            b.overwrite_d(&tables.sin, &host.sin[here])?;
+        }
+        Ok(())
+    }
+
+    /// `extend_with` launch by launch, for tokens that fit.
+    fn launch<T>(
+        &self,
+        cache: &mut Gemma4DeviceCache,
+        tokens: &[TokenId],
+        finish: impl FnOnce(&DeviceTensor) -> Result<T>,
+    ) -> Result<T> {
         let mut past = cache.len;
         let mut last = None;
         for part in tokens.chunks(MAX_PREFILL_ROWS) {
@@ -487,10 +708,14 @@ impl Gemma4DeviceModel {
             }
             last = Some((hidden, prompt.rows));
         }
-        let (hidden, rows) = last.expect("validated as not empty");
-        let logits = self.logits(&hidden, rows, rows - 1)?;
+        let (mut hidden, rows) = last.expect("validated as not empty");
+        if rows > 1 {
+            let width = self.config.embedding_length;
+            hidden = self.backend.rows_from_d(&hidden, width, rows - 1)?;
+        }
+        let made = finish(&hidden)?;
         cache.len = past;
-        Ok(logits)
+        Ok(made)
     }
 
     /// Go on with only the rows from `first` on, once no later layer makes keys
@@ -549,16 +774,59 @@ impl Gemma4DeviceModel {
         &self,
         tokens: &[TokenId],
         past: usize,
-        (global, window): (&HostRope, &HostRope),
+        ropes: (&HostRope, &HostRope),
     ) -> Result<(DeviceTensor, DevicePrompt)> {
+        let inputs = self.row_inputs(tokens, past, ropes)?;
+        let prompt = self.prompt(&inputs.embeddings, &inputs, past, tokens.len())?;
+        Ok((inputs.embeddings, prompt))
+    }
+
+    /// What the token embeddings and the per-layer ones are multiplied by.
+    fn embedding_scales(&self) -> (f32, f32) {
+        let cfg = &self.config;
+        (
+            (cfg.embedding_length as f32).sqrt(),
+            (cfg.embedding_length_per_layer_input as f32).sqrt(),
+        )
+    }
+
+    fn row_inputs(
+        &self,
+        tokens: &[TokenId],
+        past: usize,
+        (global, window): (&HostRope, &HostRope),
+    ) -> Result<RowInputs> {
+        let b = &self.backend;
+        let rows = tokens.len();
+        let (embeddings, per_layer) = self.embedding_scales();
+        Ok(RowInputs {
+            embeddings: scaled_rows(b, &self.token_embd_rows, tokens, embeddings)?,
+            per_layer_embeddings: scaled_rows(
+                b,
+                &self.per_layer_token_embd_rows,
+                tokens,
+                per_layer,
+            )?,
+            spans: b.text_spans_after(rows, past)?,
+            global_rope: self.upload_rope(global, past, rows)?,
+            window_rope: self.upload_rope(window, past, rows)?,
+        })
+    }
+
+    /// The state every layer reads, from `inputs` and their embeddings. Starts
+    /// kernels and sends nothing, so that it can be recorded.
+    fn prompt(
+        &self,
+        embeddings: &DeviceTensor,
+        inputs: &RowInputs,
+        past: usize,
+        rows: usize,
+    ) -> Result<DevicePrompt> {
         let cfg = &self.config;
         let b = &self.backend;
-        let (rows, h) = (tokens.len(), cfg.embedding_length);
-        let epl = cfg.embedding_length_per_layer_input;
-        let hidden = scaled_rows(b, &self.token_embd_rows, tokens, (h as f32).sqrt())?;
-
+        let (h, epl) = (cfg.embedding_length, cfg.embedding_length_per_layer_input);
         let width = cfg.block_count * epl;
-        let projected = project(b, &hidden, rows, &self.per_layer_model_proj)?;
+        let projected = project(b, embeddings, rows, &self.per_layer_model_proj)?;
         b.scale_inplace_d(&projected, 1.0 / (h as f32).sqrt())?;
         let per_layer_inputs = b.alloc(rows * width)?;
         b.rmsnorm_rows_d(
@@ -568,23 +836,19 @@ impl Gemma4DeviceModel {
             cfg.rms_norm_eps,
             &per_layer_inputs,
         )?;
-        let table = &self.per_layer_token_embd_rows;
-        let token_inputs = scaled_rows(b, table, tokens, (epl as f32).sqrt())?;
-        b.add_scale_inplace_d(&per_layer_inputs, &token_inputs, 1.0 / 2.0_f32.sqrt())?;
-
-        let global_rope = self.upload_rope(global, past, rows)?;
-        let window_rope = self.upload_rope(window, past, rows)?;
-        Ok((
-            hidden,
-            DevicePrompt {
-                rows,
-                past,
-                spans: b.text_spans_after(rows, past)?,
-                per_layer_inputs,
-                global_rope,
-                window_rope,
-            },
-        ))
+        b.add_scale_inplace_d(
+            &per_layer_inputs,
+            &inputs.per_layer_embeddings,
+            1.0 / 2.0_f32.sqrt(),
+        )?;
+        Ok(DevicePrompt {
+            rows,
+            past,
+            spans: inputs.spans.clone(),
+            per_layer_inputs,
+            global_rope: inputs.global_rope.clone(),
+            window_rope: inputs.window_rope.clone(),
+        })
     }
 
     /// The layer whose keys and values layer `index` reads, if not its own.
@@ -727,19 +991,15 @@ impl Gemma4DeviceModel {
     /// Logits of rows `first..rows` from the last layer's output.
     #[doc(hidden)]
     pub fn logits(&self, hidden: &DeviceTensor, rows: usize, first: usize) -> Result<Vec<f32>> {
-        let cfg = &self.config;
         let b = &self.backend;
-        let (h, vocab) = (cfg.embedding_length, cfg.tokenizer_token_count);
-        let normed = b.alloc(rows * h)?;
-        b.rmsnorm_rows_d(hidden, h, &self.output_norm, cfg.rms_norm_eps, &normed)?;
+        let h = self.config.embedding_length;
+        let normed = self.output_normed(hidden, rows)?;
         let scored = rows - first;
         let normed = if first == 0 {
             normed
         } else {
             b.upload(&normed.to_host_owned()?[first * h..])?
         };
-        let mut logits = vec![0.0_f32; scored * vocab];
-        let mut column = 0;
         // Waiting for each part before asking for the next leaves the GPU idle,
         // but the parts of many rows are too big to hold together.
         let together = if scored <= FEW_ROWS {
@@ -747,27 +1007,86 @@ impl Gemma4DeviceModel {
         } else {
             1
         };
-        for parts in self.lm_head.chunks(together) {
-            let queued: Vec<_> = parts
-                .iter()
-                .map(|part| project(b, &normed, scored, part))
-                .collect::<Result<_>>()?;
-            b.read_each_d(&queued, |i, values| {
-                let width = parts[i].out_features();
-                logits
-                    .par_chunks_mut(vocab)
-                    .zip(values.par_chunks(width))
-                    .for_each(|(row, part)| row[column..column + width].copy_from_slice(part));
-                column += width;
-            })?;
-        }
+        self.read_logits(scored, |b, take| {
+            for parts in self.lm_head.chunks(together) {
+                let queued: Vec<_> = parts
+                    .iter()
+                    .map(|part| project(b, &normed, scored, part))
+                    .collect::<Result<_>>()?;
+                b.read_each_d(&queued, &mut *take)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Every part of the logits of one row, on the device and before the cap.
+    fn queue_logits(&self, hidden: &DeviceTensor) -> Result<Vec<DeviceTensor>> {
+        let normed = self.output_normed(hidden, 1)?;
+        self.lm_head
+            .iter()
+            .map(|part| project(&self.backend, &normed, 1, part))
+            .collect()
+    }
+
+    /// The largest of each group of those logits.
+    fn tops(&self, logits: &[DeviceTensor]) -> Result<Vec<DeviceTensor>> {
+        logits
+            .iter()
+            .map(|part| self.backend.group_tops_d(part))
+            .collect()
+    }
+
+    /// The largest logit of a row, from its `tops`. The cap comes after: it keeps
+    /// the order, and rounding only ever makes equals of two.
+    fn read_top(&self, tops: &[DeviceTensor]) -> Result<(TokenId, f32)> {
+        let mut groups = Vec::new();
+        self.backend
+            .read_each_d(tops, |_, part| groups.extend_from_slice(part))?;
+        let (at, logit) = top_of(&groups).ok_or_else(not_finite)?;
+        let logit = match self.config.final_logit_softcap {
+            Some(cap) => cap * (logit / cap).tanh(),
+            None => logit,
+        };
+        Ok((TokenId(at as u32), logit))
+    }
+
+    fn output_normed(&self, hidden: &DeviceTensor, rows: usize) -> Result<DeviceTensor> {
+        let (b, h) = (&self.backend, self.config.embedding_length);
+        let normed = b.alloc(rows * h)?;
+        b.rmsnorm_rows_d(
+            hidden,
+            h,
+            &self.output_norm,
+            self.config.rms_norm_eps,
+            &normed,
+        )?;
+        Ok(normed)
+    }
+
+    /// The logits of `scored` rows, from the parts of the output matrix that
+    /// `read` passes on in order.
+    fn read_logits(
+        &self,
+        scored: usize,
+        read: impl FnOnce(&CubeClKernelBackend, &mut dyn FnMut(usize, &[f32])) -> Result<()>,
+    ) -> Result<Vec<f32>> {
+        let cfg = &self.config;
+        let vocab = cfg.tokenizer_token_count;
+        let mut logits = vec![0.0_f32; scored * vocab];
+        let mut column = 0;
+        read(&self.backend, &mut |_, values| {
+            let width = values.len() / scored;
+            logits
+                .par_chunks_mut(vocab)
+                .zip(values.par_chunks(width))
+                .for_each(|(row, part)| row[column..column + width].copy_from_slice(part));
+            column += width;
+        })?;
         // An activation past f16's range turns into NaN here and nowhere sooner.
         // In chunks: one value at a time costs more to hand out than to compute.
         let finite = |part: &[f32]| part.iter().all(|logit| logit.is_finite());
         if !logits.par_chunks(HOST_CHUNK).all(finite) {
-            return Err(OcelotlError::Runtime(RuntimeError {
-                message: "the GPU pass produced logits that are not finite".to_string(),
-            }));
+            return Err(not_finite());
         }
         if let Some(cap) = cfg.final_logit_softcap {
             logits.par_chunks_mut(HOST_CHUNK).for_each(|part| {
@@ -817,6 +1136,15 @@ fn project_each(
     }
 }
 
+fn scaled_values(table: &GgufQuantizedRows, tokens: &[TokenId], scale: f32) -> Result<Vec<f32>> {
+    let mut values = Vec::with_capacity(tokens.len() * table.row_len());
+    for token in tokens {
+        table.dequantize_row_into(token.0 as usize, &mut values)?;
+    }
+    values.iter_mut().for_each(|v| *v *= scale);
+    Ok(values)
+}
+
 /// The tables of the global and of the sliding-window layers.
 fn host_ropes(
     cfg: &Gemma4Config,
@@ -862,12 +1190,7 @@ fn scaled_rows(
     scale: f32,
 ) -> Result<DeviceTensor> {
     if tokens.len() <= FEW_ROWS {
-        let mut values = Vec::with_capacity(tokens.len() * table.row_len());
-        for token in tokens {
-            table.dequantize_row_into(token.0 as usize, &mut values)?;
-        }
-        values.iter_mut().for_each(|v| *v *= scale);
-        return b.upload(&values);
+        return b.upload(&scaled_values(table, tokens, scale)?);
     }
     let mut packed = Vec::with_capacity(table.byte_len() / table.row_count() * tokens.len());
     for token in tokens {

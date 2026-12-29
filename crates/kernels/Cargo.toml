@@ -10,7 +10,7 @@ readme = "../../README.md"
 
 [features]
 default = []
-cubecl = ["dep:cubecl"]
+cubecl = ["dep:cubecl", "dep:cubecl-environment"]
 # `_gpu` is the internal umbrella both GPU runtimes enable; the device code is
 # gated on it so a single cfg covers WGPU, HIP and CUDA. Pick exactly one runtime.
 _gpu = []
@@ -29,6 +29,8 @@ cubecl-cuda = ["cubecl", "cubecl/cuda", "cubecl/cuda-cpp", "cubecl/std", "dep:ll
 
 [dependencies]
 cubecl = { version = "0.11.4", default-features = false, optional = true }
+# Part of CubeCL, which does not pass on its stream ids.
+cubecl-environment = { version = "0.11.4", default-features = false, optional = true }
 half = "2.7"
 # Not used directly. CubeCL asks for any 231, and its HIP backend does not build
 # with a later one than this.

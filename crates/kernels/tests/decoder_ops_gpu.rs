@@ -10,6 +10,7 @@
 
 #![cfg(feature = "_gpu")]
 
+use ocelotl_kernels::cubecl_backend::{DeviceQueue, TOP_GROUP, top_of};
 use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend, DeviceTensor, KernelBackend, mlp};
 
@@ -182,5 +183,132 @@ fn rope_rejects_tables_shorter_than_the_rows_it_rotates() {
         (&full, &full, head_dim, 0),
     ] {
         assert!(gpu.rope_tables_d(&x, cos, sin, head_dim, heads).is_err());
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_top_of_groups_is_the_first_of_the_largest() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let top = |x: &[f32]| {
+        let groups = gpu.group_tops_d(&gpu.upload(x).unwrap()).unwrap();
+        assert_eq!(groups.len(), x.len().div_ceil(TOP_GROUP) * 3);
+        top_of(&groups.to_host_owned().unwrap())
+    };
+    let len = 3 * TOP_GROUP + 77;
+    let x = data(len, 21, 1.0);
+    // At the ends of threads' shares, of a group, and of the values.
+    for at in [0, 255, 256, 1023, 1024, 2047, 3000, len - 1] {
+        let mut x = x.clone();
+        x[at] = 2.0;
+        assert_eq!(top(&x), Some((at, 2.0)));
+        // An equal one later, in the same group or another, is not the first.
+        for later in [at + 1, at + 256, at + 300, len - 1] {
+            if later > at && later < len {
+                let mut x = x.clone();
+                x[later] = 2.0;
+                assert_eq!(top(&x), Some((at, 2.0)), "{at} and {later}");
+            }
+        }
+        for broken in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            x[at] = broken;
+            assert_eq!(top(&x), None, "{broken} at {at}");
+        }
+    }
+    // All below zero, where a result nothing wrote would win.
+    let below: Vec<f32> = x.iter().map(|v| v - 5.0).collect();
+    let want = (0..len)
+        .max_by(|a, b| below[*a].total_cmp(&below[*b]))
+        .unwrap();
+    assert_eq!(top(&below), Some((want, below[want])));
+    assert_eq!(top_of(&[]), None);
+}
+
+/// Needs a device that records: CUDA, ROCm, and Vulkan through CubeCL.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_recording_replays_on_what_its_inputs_hold_now() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let len = 3000;
+    let input = gpu.upload(&data(len, 1, 1.0)).unwrap();
+    let factor = gpu.upload(&data(len, 2, 1.0)).unwrap();
+    // `(input + factor) * 0.5`, through a tensor that starts as the input.
+    let launches = || {
+        let x = gpu.share_d(&input)?;
+        gpu.add_scale_inplace_d(&x, &factor, 0.5)?;
+        Ok(x)
+    };
+    let (recording, out) = gpu.record(launches).unwrap();
+    let want = |x: &[f32]| -> Vec<f32> {
+        let factor = factor.to_host_owned().unwrap();
+        x.iter().zip(factor).map(|(x, f)| (x + f) * 0.5).collect()
+    };
+    for seed in 3..6 {
+        let x = data(len, seed, 1.0);
+        gpu.overwrite_d(&input, &x).unwrap();
+        // Other work of the same sizes, which would land on the recording's
+        // memory if that were given away.
+        for other in 0..8 {
+            let other = gpu.upload(&data(len, 100 + other, 9.0)).unwrap();
+            gpu.scale_inplace_d(&other, 2.0).unwrap();
+        }
+        recording.replay().unwrap();
+        assert_nmse(
+            "replayed",
+            &out.to_host_owned().unwrap(),
+            &want(&x),
+            NMSE_DEFAULT,
+        );
+    }
+    assert!(gpu.overwrite_d(&input, &[0.0]).is_err());
+
+    // Another thread has another queue: refused there, fine in this one.
+    let queue = DeviceQueue::current();
+    std::thread::scope(|threads| {
+        let other = threads.spawn(|| {
+            assert!(recording.replay().is_err());
+            queue.run(|| recording.replay()).unwrap();
+        });
+        other.join().unwrap();
+    });
+}
+
+/// Whatever ends a recording early, the queue works as before afterwards.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_recording_that_fails_leaves_the_queue_usable() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let x = gpu.upload(&data(3000, 1, 1.0)).unwrap();
+    let works = |what: &str| {
+        let y = gpu.upload(&data(3000, 7, 1.0)).unwrap();
+        gpu.scale_inplace_d(&y, 2.0).unwrap();
+        let want: Vec<f32> = data(3000, 7, 1.0).iter().map(|v| v * 2.0).collect();
+        assert_nmse(what, &y.to_host_owned().unwrap(), &want, NMSE_DEFAULT);
+        gpu.record(|| gpu.scale_inplace_d(&y, 1.0)).unwrap();
+    };
+    for fail_at in [1, 2] {
+        let mut call = 0;
+        let failed = gpu.record(|| {
+            call += 1;
+            gpu.scale_inplace_d(&x, 1.0)?;
+            if call == fail_at {
+                gpu.scale_inplace_d(&DeviceTensor::from_host(vec![1.0]), 1.0)?;
+            }
+            Ok(())
+        });
+        assert!(failed.is_err());
+        works(&format!("after an error in call {fail_at}"));
+
+        let mut call = 0;
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gpu.record(|| {
+                call += 1;
+                gpu.scale_inplace_d(&x, 1.0)?;
+                assert_ne!(call, fail_at, "on purpose");
+                Ok(())
+            })
+        }));
+        assert!(panicked.is_err());
+        works(&format!("after a panic in call {fail_at}"));
     }
 }

@@ -48,6 +48,10 @@ versions may make breaking changes.
   devices with an integer dot instruction and no tensor cores. That is about 1.2 times
   as fast on an RTX 4080 SUPER, and 10 to 12 times on an RX 6600M. It costs a little
   accuracy; see `docs/validation/parity.md`. Q8_0 files are not rounded.
+- `Gemma4DeviceModel::extend_top` finds the most likely token on the device, and
+  `Gemma4DeviceCache::record_steps` replays a written token's launches (for CUDA, off by
+  default). With both, an RTX 4080 Laptop writes 91 tokens/s after 1,024, against 96 for
+  llama.cpp.
 - Gemma4 writes faster, through new kernels for one row: Q4_K_M after 1,024 tokens goes
   from 29 to 46 tokens/s on an RX 6600M with Vulkan, from 24 to 44 with ROCm, and from 49
   to 61 or more on an RTX 4080 Laptop with CUDA.
