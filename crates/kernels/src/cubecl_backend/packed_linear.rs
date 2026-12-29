@@ -14,6 +14,7 @@
 use std::sync::Mutex;
 
 use cubecl::prelude::*;
+use cubecl_environment::bytes::Bytes;
 use ocelotl_core::Result;
 
 use super::decoder_ops::{cell_count, cell_dim};
@@ -103,7 +104,7 @@ impl CubeClKernelBackend {
                 data.len()
             )));
         }
-        let bytes = whole_words(data);
+        let bytes = whole_words(data.to_vec());
         let client = gpu_device().client();
         let tensor_core = self.allow_cmma && cmma_f16_fits(&client, out_features, in_features);
         let handle = client.create_from_slice(&bytes);
@@ -214,7 +215,7 @@ impl CubeClKernelBackend {
     pub fn upload_packed(
         &self,
         format: PackedFormat,
-        data: &[u8],
+        data: Vec<u8>,
         values: usize,
         scale: f32,
     ) -> Result<DeviceTensor> {
@@ -229,11 +230,13 @@ impl CubeClKernelBackend {
             )));
         }
         let bytes = whole_words(data);
+        let words = bytes.len() / 4;
         let client = gpu_device().client();
         let packed = PackedWeight {
-            handle: client.create_from_slice(&bytes),
+            // Not from a slice: that copies it twice more, each time to new memory.
+            handle: client.create(Bytes::from_bytes_vec(bytes)),
             client,
-            words: bytes.len() / 4,
+            words,
             format,
             tensor_core: false,
             block_scales: None,
@@ -247,12 +250,9 @@ impl CubeClKernelBackend {
 
 /// `data` as whole `u32`s and one to spare: `packed_rows` reads four bytes from
 /// any offset.
-fn whole_words(data: &[u8]) -> Vec<u8> {
-    let len = data.len().next_multiple_of(4) + 4;
-    let mut bytes = Vec::with_capacity(len);
-    bytes.extend_from_slice(data);
-    bytes.resize(len, 0);
-    bytes
+fn whole_words(mut data: Vec<u8>) -> Vec<u8> {
+    data.resize(data.len().next_multiple_of(4) + 4, 0);
+    data
 }
 
 /// Values one thread unpacks: those of one word of nibbles.

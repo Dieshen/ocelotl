@@ -113,7 +113,7 @@ fn run(
         .collect();
     let scale = 1.5;
     let got = gpu
-        .upload_packed(format, &packed, picked.len() * k, scale)
+        .upload_packed(format, packed, picked.len() * k, scale)
         .unwrap();
     let got = got.to_host_owned().unwrap();
     assert_eq!(got.len(), picked.len() * k);

@@ -1249,7 +1249,10 @@ fn scaled_rows(
         return b.upload(&scaled_values(table, tokens, scale)?);
     }
     let row_len = table.byte_len() / table.row_count();
-    let mut packed = vec![0; row_len * tokens.len()];
+    let len = row_len * tokens.len();
+    // `upload_packed` adds up to 7 bytes, which should not move the rest.
+    let mut packed = Vec::with_capacity(len + 7);
+    packed.resize(len, 0);
     packed
         .par_chunks_mut(row_len)
         .zip(tokens)
@@ -1258,5 +1261,5 @@ fn scaled_rows(
             Ok(())
         })?;
     let values = tokens.len() * table.row_len();
-    b.upload_packed(row_format(table)?, &packed, values, scale)
+    b.upload_packed(row_format(table)?, packed, values, scale)
 }
