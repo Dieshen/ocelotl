@@ -25,6 +25,9 @@ versions may make breaking changes.
   and `extend`, `Gemma4DeviceCache::truncate`. On an RTX 4080 SUPER, Q4_K_M writes 93
   tokens/s on CUDA and 76 on Vulkan, Q8_0 73 and 61. On an RX 6600, Q4_K_M writes 25 on
   ROCm and 30 on Vulkan.
+- `sortformer::speaker_cache`: which earlier frames a streaming Sortformer sees again,
+  the first part of speaker diarization. It keeps the frames NeMo keeps on 14 synthetic
+  recordings. The network is not here yet, so it cannot tell speakers apart by itself.
 - `cubecl-cuda` feature: the GPU kernels and the Gemma4 GPU model on CUDA. It
   needs the CUDA toolkit. Checked with Gemma4, Parakeet and the kernel tests; the
   embedders have not been checked on it.

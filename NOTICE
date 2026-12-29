@@ -57,6 +57,17 @@ MIT licensed, which ships alongside these exports. No code was copied; the loop
 was reimplemented in Rust from the published algorithm.
 
 --------------------------------------------------------------------------------
+NVIDIA NeMo (speaker cache of Sortformer)
+--------------------------------------------------------------------------------
+Source:     https://github.com/NVIDIA-NeMo/NeMo
+Copyright:  Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES
+Licence:    Apache-2.0
+
+No code was copied: `sortformer::speaker_cache` reimplements the published
+algorithm in Rust. `fixtures/sortformer/speaker_cache.json` is output of NeMo's
+own code on synthetic input. It holds no weights and no audio.
+
+--------------------------------------------------------------------------------
 OpenAI Whisper
 --------------------------------------------------------------------------------
 Source:     https://github.com/openai/whisper
