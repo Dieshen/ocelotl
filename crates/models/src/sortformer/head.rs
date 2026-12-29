@@ -91,7 +91,7 @@ fn invalid(values: usize, width: usize) -> OcelotlError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::PathBuf;
 
     use ocelotl_kernels::CpuKernelMode;
@@ -106,7 +106,7 @@ mod tests {
     use super::*;
 
     /// The fixture's head, put together as the released one is.
-    fn tiny(about: &Value, eight_bit: bool) -> Head {
+    pub fn tiny(about: &Value, eight_bit: bool) -> Head {
         let mut tensors = tiny_weights(about, "head", eight_bit, |name| {
             match name.contains("hidden") {
                 true => format!("head.{name}"),
@@ -123,14 +123,14 @@ mod tests {
         head
     }
 
-    fn widened(head: &Head) -> Head {
+    pub fn widened(head: &Head) -> Head {
         let mut head = head.clone();
         head.project.weight = in_f32(&head.project.weight);
         head
     }
 
     /// The largest difference between probabilities, and the mean one.
-    fn apart(got: &[f32], want: &[f32]) -> (f64, f64) {
+    pub fn apart(got: &[f32], want: &[f32]) -> (f64, f64) {
         assert_eq!(got.len(), want.len());
         let off = got
             .iter()
@@ -145,7 +145,7 @@ mod tests {
 
     impl Reference {
         /// Fails if probabilities are past `limit`, and returns the larger part of it used.
-        fn hold_near(&self, name: &str, got: &[f32], limit: &Value) -> f64 {
+        pub fn hold_near(&self, name: &str, got: &[f32], limit: &Value) -> f64 {
             let (most, mean) = apart(got, self.stage(name).1);
             let limit = |of: &str| limit[of].as_f64().unwrap();
             let parts = [most / limit("max"), mean / limit("mean")];

@@ -243,7 +243,7 @@ pub(super) mod tests {
 
     /// The fixture's network, put together as the released one is. Its weights are whole
     /// numbers times a power of two, so Q8_0 holds the same values as f32.
-    fn tiny(about: &Value, eight_bit: bool) -> Encoder {
+    pub fn tiny(about: &Value, eight_bit: bool) -> Encoder {
         let mut tensors = tiny_weights(about, "encoder", eight_bit, |n| format!("encoder.{n}"));
         let size = EncoderSize {
             bands: 4,
