@@ -224,6 +224,25 @@ fn the_top_of_groups_is_the_first_of_the_largest() {
     assert_eq!(top_of(&[]), None);
 }
 
+/// The host's part alone, so without a GPU.
+#[test]
+fn the_best_of_sorted_groups_are_merged_in_order() {
+    // Two values and their places for each group, and its count of broken ones.
+    let groups = [
+        [5.0, 3.0, 7.0, 1.0, 0.0],
+        [9.0, 5.0, 2.0, 4.0, 0.0],
+        [5.0, f32::MIN, 0.0, -1.0, 0.0],
+    ];
+    let (second, equal) = ((TOP_GROUP + 2, 9.0), (7, 5.0));
+    assert_eq!(best_of(groups.as_flattened(), 2), Some(vec![second, equal]));
+    assert_eq!(best_of(&groups[2], 2), Some(vec![(0, 5.0)]));
+    // Also where nothing of the group would be kept.
+    let mut broken = groups;
+    broken[2][4] = 1.0;
+    assert_eq!(best_of(broken.as_flattened(), 2), None);
+    assert_eq!(best_of(&[], 2), Some(vec![]));
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn the_best_of_groups_are_those_of_a_sort() {

@@ -238,23 +238,25 @@ const fn best_fields(keep: usize) -> usize {
 /// for the same `keep`. The largest first, and of equals the first; fewer if there
 /// are fewer. `None` if any value was not finite.
 pub fn best_of(groups: &[f32], keep: usize) -> Option<Vec<(usize, f32)>> {
-    let mut best = Vec::new();
+    let mut best: Vec<(usize, f32)> = Vec::with_capacity(keep + 1);
     for (group, fields) in groups.chunks_exact(best_fields(keep)).enumerate() {
         let (values, rest) = fields.split_at(keep);
         let (places, broken) = rest.split_at(keep);
         if broken[0] != 0.0 {
             return None;
         }
-        best.extend(
-            places
-                .iter()
-                .zip(values)
-                .filter(|(place, _)| **place >= 0.0)
-                .map(|(place, value)| (group * TOP_GROUP + *place as usize, *value)),
-        );
+        for (place, value) in places.iter().zip(values) {
+            // A group is in order: nothing after this one can do better.
+            let full = best.len() == keep;
+            if *place < 0.0 || full && best.last().is_some_and(|(_, last)| value <= last) {
+                break;
+            }
+            // After its equals, which come from earlier places.
+            let at = best.partition_point(|(_, kept)| kept >= value);
+            best.insert(at, (group * TOP_GROUP + *place as usize, *value));
+            best.truncate(keep);
+        }
     }
-    best.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    best.truncate(keep);
     Some(best)
 }
 
