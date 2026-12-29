@@ -76,6 +76,20 @@ RTX 4080 Laptop 12 GB, CUDA 13.0, three rounds taking turns, average tokens/s:
 The norm and the attention were timed there only together, and in a development build that also replays a
 recorded token and finds the top token on the device: 84.3 to 92.3 after 128, 79.3 to 91.1 after 1,024.
 
+**Then two small ones** (f5eb4cb): one row of Q6_K computes eight outputs in a workgroup, and the per-layer projection
+stays in the file's bf16, 55 MB in place of 110, with the same results to the bit. Tokens/s, launched:
+
+| | before (a43307f) | f5eb4cb |
+|---|---:|---:|
+| RX 6600M, Vulkan, writing after 1,024 | 46.1, 46.0 | **47.9, 48.0** |
+| RX 6600M, ROCm, writing after 1,024 | 44.5, 44.4 | 45.3, 45.3 |
+| RTX 4080 Laptop, CUDA, writing after 1,024 | 66.3, 66.1, 66.4 | 67.0, 66.4, 66.9 |
+| the same, 1,024-token prompt | 6,103, 6,096 | 6,011, 6,079 |
+
+On CUDA that is 0.8% more for writing and 0.9% less for prompts, both near the noise. For many rows the matrix is widened
+to f32 for each call, so peak memory does not fall. Q6_K's time varies from run to run on Vulkan, 133 to 171 us for the
+big product, and why is not known.
+
 ### A replayed step, and the top token on the device
 
 *2026-12-29, 1c57afc.* Two things a caller has to ask for:
