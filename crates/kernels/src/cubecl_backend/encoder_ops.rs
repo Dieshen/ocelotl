@@ -992,8 +992,14 @@ pub(super) fn round_rows(x: &WgpuDeviceBuffer) -> Result<Rounded> {
 
 /// Up to this many rows a causal text is attended by [`few_rows_attention`].
 const FEW_ROWS: usize = 4;
-/// Threads of [`few_rows_probs_kernel`], each with its own keys.
+/// Threads of [`few_rows_softmax_kernel`], each with its own keys.
 const KEY_THREADS: usize = 256;
+/// Threads of [`few_rows_scores_kernel`] that share out one key, and the keys
+/// it scores at once.
+const SCORE_THREADS: usize = 32;
+const SCORE_KEYS: usize = 8;
+/// Keys of one of its cubes.
+const CUBE_KEYS: usize = 64;
 /// Threads of [`few_rows_values_kernel`]: vectors of the output by shares of
 /// the keys.
 const OUT_THREADS: usize = 16;
@@ -1031,15 +1037,21 @@ fn few_rows_attention(
     let probs = client.empty(probs_len * size_of::<f32>());
     let output = client.empty(out.len_f32 * size_of::<f32>());
     let vectors = head_dim / LANES;
+    // For as many keys as a row can ever see. Those it does not see yet cost a
+    // cube each that has nothing to do.
+    let blocks = u32::try_from(window.div_ceil(CUBE_KEYS))
+        .ok()
+        .filter(|n| *n <= 65_535)
+        .ok_or_else(|| cubecl_wgpu_err("attention_full_d: too many keys for one dispatch"))?;
     // `text_spans_after` put `past` behind its one text.
     let spans_arg = || unsafe { BufferArg::from_raw_parts(spans.handle.clone(), 3) };
     // SAFETY: the caller checked every length against the shape, and the
     // kernels bound keys by `past` and the row, and vectors by `vectors`.
     unsafe {
-        few_rows_probs_kernel::launch_unchecked(
+        few_rows_scores_kernel::launch_unchecked(
             client,
-            CubeCount::Static(q_heads as u32, rows as u32, 1),
-            CubeDim::new_1d(KEY_THREADS as u32),
+            CubeCount::Static(blocks, q_heads as u32, rows as u32),
+            CubeDim::new_1d((SCORE_THREADS * SCORE_KEYS) as u32),
             LANES,
             BufferArg::from_raw_parts(q.clone_handle(), q.len_f32),
             BufferArg::from_raw_parts(k.clone_handle(), k.len_f32),
@@ -1051,6 +1063,16 @@ fn few_rows_attention(
             q_heads,
             kv_heads,
             scale,
+        );
+        few_rows_softmax_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(q_heads as u32, rows as u32, 1),
+            CubeDim::new_1d(KEY_THREADS as u32),
+            BufferArg::from_raw_parts(probs.clone(), probs_len),
+            spans_arg(),
+            columns,
+            window,
+            q_heads,
         );
         few_rows_values_kernel::launch_unchecked(
             client,
@@ -1076,14 +1098,17 @@ fn few_rows_attention(
     Ok(())
 }
 
-/// Softmax of `q . k * scale` over the keys a row sees, one cube per head and
-/// row. A thread reads back only the scores it wrote.
+/// `q . k * scale` for the keys a row sees, 64 to a cube.
+///
+/// Threads side by side read vectors side by side, all of one key. With a key to
+/// each thread they read 4 KiB apart, and this took five times as long as adding
+/// up as many values.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn few_rows_probs_kernel<N: Size>(
+fn few_rows_scores_kernel<N: Size>(
     q: &[Vector<f32, N>],
     k: &[Vector<f32, N>],
-    probs: &mut [f32],
+    scores: &mut [f32],
     spans: &[u32],
     columns: usize,
     window: usize,
@@ -1093,31 +1118,83 @@ fn few_rows_probs_kernel<N: Size>(
     scale: f32,
 ) {
     let past = spans[2] as usize;
-    let h = CUBE_POS_X as usize;
-    let row = CUBE_POS_Y as usize;
+    let h = CUBE_POS_Y as usize;
+    let row = CUBE_POS_Z as usize;
+    let seen = past + row + 1;
+    let first = first_seen(past + row, window, true) + CUBE_POS_X as usize * CUBE_KEYS;
+    if first >= seen {
+        terminate!();
+    }
     let kh = h / (q_heads / kv_heads);
+    let base = (row * q_heads + h) * columns;
+    let from = (row * q_heads + h) * vectors;
+    let tid = UNIT_POS as usize;
+    let (part, mine) = (tid % SCORE_THREADS, tid / SCORE_THREADS);
+    let mut parts = Shared::<[f32]>::new_slice(CUBE_KEYS * SCORE_THREADS);
+    #[unroll]
+    for step in 0..CUBE_KEYS / SCORE_KEYS {
+        let slot = step * SCORE_KEYS + mine;
+        let mut acc = Vector::<f32, N>::new(0.0);
+        if first + slot < seen {
+            let key = ((first + slot) * kv_heads + kh) * vectors;
+            #[unroll]
+            for turn in 0..vectors.div_ceil(SCORE_THREADS) {
+                let c = turn * SCORE_THREADS + part;
+                if c < vectors {
+                    acc = fma(q[from + c], k[key + c], acc);
+                }
+            }
+        }
+        let mut sum = f32::new(0.0);
+        #[unroll]
+        for l in 0..N::value() {
+            sum += acc.extract(l);
+        }
+        parts[slot * SCORE_THREADS + part] = sum;
+    }
+    sync_cube();
+    // Four threads to a key, then one.
+    let (slot, quarter) = (tid % CUBE_KEYS, tid / CUBE_KEYS);
+    let share = comptime!(CUBE_KEYS * SCORE_THREADS / (SCORE_THREADS * SCORE_KEYS));
+    let mut sum = f32::new(0.0);
+    #[unroll]
+    for i in 0..share {
+        sum += parts[slot * SCORE_THREADS + quarter * share + i];
+    }
+    sync_cube();
+    parts[tid] = sum;
+    sync_cube();
+    if quarter == 0 && first + slot < seen {
+        let mut score = parts[slot];
+        #[unroll]
+        for other in 1..comptime!(SCORE_THREADS * SCORE_KEYS / CUBE_KEYS) {
+            score += parts[other * CUBE_KEYS + slot];
+        }
+        scores[base + first + slot] = score * scale;
+    }
+}
+
+/// Softmax over the scores of the keys a row sees, in place, one cube per head
+/// and row. A thread reads back only what it wrote.
+#[cube(launch_unchecked)]
+fn few_rows_softmax_kernel(
+    probs: &mut [f32],
+    spans: &[u32],
+    columns: usize,
+    window: usize,
+    #[comptime] q_heads: usize,
+) {
+    let past = spans[2] as usize;
+    let row = CUBE_POS_Y as usize;
     let tid = UNIT_POS as usize;
     let threads = CUBE_DIM as usize;
     let seen = past + row + 1;
     let start = first_seen(past + row, window, true);
-    let base = (row * q_heads + h) * columns;
-    let from = (row * q_heads + h) * vectors;
+    let base = (row * q_heads + CUBE_POS_X as usize) * columns;
     let mut red = Shared::<[f32]>::new_slice(KEY_THREADS);
     let mut max = f32::new(-3.0e38);
     for j in range_stepped(start + tid, seen, threads) {
-        let key = (j * kv_heads + kh) * vectors;
-        let mut acc = Vector::<f32, N>::new(0.0);
-        for c in 0..vectors {
-            acc = fma(q[from + c], k[key + c], acc);
-        }
-        let mut score = f32::new(0.0);
-        #[unroll]
-        for l in 0..N::value() {
-            score += acc.extract(l);
-        }
-        score *= scale;
-        probs[base + j] = score;
-        max = f32::max(max, score);
+        max = f32::max(max, probs[base + j]);
     }
     red[tid] = max;
     sync_cube();
