@@ -129,7 +129,7 @@ fn run(
     assert!(worst <= limit * peak, "{format:?}: {worst} of {peak}");
 }
 
-/// The same product, 1, 2, 3 and 4 rows at a time.
+/// The same product, 1 to 8 rows at a time: as many as read the blocks directly.
 fn in_pieces(
     gpu: &CubeClKernelBackend,
     placed: &DeviceLinear,
@@ -139,7 +139,7 @@ fn in_pieces(
 ) -> Vec<f32> {
     let mut got = Vec::new();
     let mut left = x;
-    for rows in (1..=4).cycle() {
+    for rows in (1..=8).cycle() {
         let rows = rows.min(left.len() / k);
         if rows == 0 {
             break;
@@ -157,15 +157,17 @@ fn in_pieces(
 #[test]
 #[ignore = "needs a GPU"]
 fn packed_weights_unpack_as_the_loader_dequantizes_them() {
-    let (n, k) = (80, 1024);
-    let q4 = blocks(n * k / 256, 144, &[0, 2], 1);
-    check(PackedFormat::Q4K, GgmlTensorType::Q4K, q4, n, k);
-    let q5 = blocks(n * k / 256, 176, &[0, 2], 4);
-    check(PackedFormat::Q5K, GgmlTensorType::Q5K, q5, n, k);
-    let q6 = blocks(n * k / 256, 210, &[208], 2);
-    check(PackedFormat::Q6K, GgmlTensorType::Q6K, q6, n, k);
-    let q8 = blocks(n * k / 32, 34, &[0], 3);
-    check(PackedFormat::Q8_0, GgmlTensorType::Q8_0, q8, n, k);
+    // A cube computes four outputs of a few rows, or one where that leaves some over.
+    for (n, k) in [(80, 1024), (82, 1024)] {
+        let q4 = blocks(n * k / 256, 144, &[0, 2], 1);
+        check(PackedFormat::Q4K, GgmlTensorType::Q4K, q4, n, k);
+        let q5 = blocks(n * k / 256, 176, &[0, 2], 4);
+        check(PackedFormat::Q5K, GgmlTensorType::Q5K, q5, n, k);
+        let q6 = blocks(n * k / 256, 210, &[208], 2);
+        check(PackedFormat::Q6K, GgmlTensorType::Q6K, q6, n, k);
+        let q8 = blocks(n * k / 32, 34, &[0], 3);
+        check(PackedFormat::Q8_0, GgmlTensorType::Q8_0, q8, n, k);
+    }
 }
 
 /// The scale of a group rounded to signed bytes.

@@ -17,7 +17,16 @@ const ROWS: usize = 1024;
 
 /// Milliseconds per call: the slope between a short and a long queue, median
 /// of five, so the sync and readback cancel.
-fn per_call(gpu: &CubeClKernelBackend, name: &str, mut call: impl FnMut()) -> f64 {
+fn per_call(gpu: &CubeClKernelBackend, name: &str, call: impl FnMut()) -> f64 {
+    slope(gpu, name, (20, 60), call)
+}
+
+fn slope(
+    gpu: &CubeClKernelBackend,
+    name: &str,
+    (few, many): (usize, usize),
+    mut call: impl FnMut(),
+) -> f64 {
     let fence = gpu.upload(&[1.0; 16]).unwrap();
     let mut queue = |calls: usize| {
         let started = Instant::now();
@@ -28,11 +37,13 @@ fn per_call(gpu: &CubeClKernelBackend, name: &str, mut call: impl FnMut()) -> f6
         fence.to_host_owned().unwrap();
         started.elapsed().as_secs_f64() * 1e3
     };
-    queue(20);
-    let mut slopes: Vec<f64> = (0..5).map(|_| (queue(60) - queue(20)) / 40.0).collect();
+    queue(few);
+    let mut slopes: Vec<f64> = (0..5)
+        .map(|_| (queue(many) - queue(few)) / (many - few) as f64)
+        .collect();
     slopes.sort_by(f64::total_cmp);
     println!(
-        "{name:34} {:7.3} ms  ({:.3} to {:.3})",
+        "{name:34} {:8.4} ms  ({:.4} to {:.4})",
         slopes[2], slopes[0], slopes[4]
     );
     slopes[2]
@@ -86,6 +97,71 @@ fn decoder_ops_timing() {
             &gpu,
             &format!("attention, head {head_dim}, {window:?}"),
             || {
+                gpu.attention_full_d(&q, &k, &k, &spans, shape, &out)
+                    .unwrap()
+            },
+        );
+    }
+}
+
+/// The same operations for one written token. The first line is a launch with
+/// next to nothing to compute: an operation that costs about as much is waiting
+/// for launches, and one that costs far more is keeping the GPU busy.
+///
+/// Every call reads the same matrix, which a large GPU cache may hold, so the GB/s
+/// are at best what a token gets from matrices it reads once.
+#[test]
+#[ignore = "needs an idle GPU"]
+fn written_token_ops_timing() {
+    const PAST: usize = 1023;
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let ones = |n: usize| gpu.upload(&vec![0.5_f32; n]).unwrap();
+    let report = |name: &str, call: &mut dyn FnMut()| slope(&gpu, name, (200, 1000), call);
+
+    let tiny = ones(16);
+    report("launch, 16 values", &mut || {
+        gpu.scale_inplace_d(&tiny, 1.0).unwrap()
+    });
+    for (k, n) in [
+        (2560, 10240),
+        (10240, 2560),
+        (2560, 2048),
+        (2048, 2560),
+        (2560, 512),
+    ] {
+        let (x, out) = (ones(k), gpu.alloc(n).unwrap());
+        let packed = vec![0x11_u8; k / 256 * 144 * n];
+        let packed = gpu
+            .place_packed_linear(PackedFormat::Q4K, &packed, n, k)
+            .unwrap();
+        let ms = report(&format!("Q4_K, one row {k}->{n}"), &mut || {
+            gpu.linear_placed_d(&x, 1, &packed, None, &out).unwrap()
+        });
+        let bytes = k / 256 * 144 * n;
+        println!("{:34} {:8.1} GB/s of weights", "", bytes as f64 / ms / 1e6);
+    }
+    let (x, w, out) = (ones(2560), ones(2560), ones(2560));
+    report("RMS norm 2560", &mut || {
+        gpu.rmsnorm_rows_d(&x, 2560, &w, 1e-6, &out).unwrap()
+    });
+    for (head_dim, window) in [(256, Some(512)), (512, None)] {
+        let q = ones(8 * head_dim);
+        let k = ones((PAST + 1) * 2 * head_dim);
+        let out = ones(8 * head_dim);
+        let spans = gpu.text_spans_after(1, PAST).unwrap();
+        let shape = FullAttentionShape {
+            rows: 1,
+            past: PAST,
+            q_heads: 8,
+            kv_heads: 2,
+            head_dim,
+            causal: true,
+            window,
+            scale: 1.0,
+        };
+        report(
+            &format!("attention, head {head_dim}, {window:?}"),
+            &mut || {
                 gpu.attention_full_d(&q, &k, &k, &spans, shape, &out)
                     .unwrap()
             },

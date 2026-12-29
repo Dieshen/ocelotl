@@ -102,9 +102,8 @@ Licence:    MIT
 AUDIO FIXTURES
 ================================================================================
 
-No audio fixtures are committed to this repository; they are fetched and derived
-by the commands in `fixtures/asr/README.md`. This section documents their
-provenance for anyone who does redistribute them.
+Three recordings are committed in `fixtures/asr`; the commands in its `README.md`
+fetch and derive them again.
 
 `parity_jfk.wav` is fetched from whisper.cpp (`samples/jfk.wav`):
     https://github.com/ggerganov/whisper.cpp

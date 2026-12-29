@@ -11,7 +11,7 @@
 #![cfg(feature = "_gpu")]
 
 use ocelotl_kernels::encoder::FullAttentionShape;
-use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend, KernelBackend, mlp};
+use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend, DeviceTensor, KernelBackend, mlp};
 
 const NMSE_DEFAULT: f64 = 1e-7;
 const NMSE_GELU: f64 = 5e-7;
@@ -142,6 +142,18 @@ fn elementwise_decoder_ops_match_the_cpu() {
         let result = gpu.rows_from_d(&up(&x), width, first);
         assert!(result.is_err(), "row {first} of {width}");
     }
+
+    // Lengths of their own, so that a piece in another's place shows.
+    let pieces = [data(3000, 1, 1.0), data(16, 2, 1.0), data(1001, 3, 1.0)];
+    let tensors = pieces.each_ref().map(|piece| up(piece));
+    let mut read = Vec::new();
+    gpu.read_each_d(&tensors, |i, values| read.push((i, values.to_vec())))
+        .unwrap();
+    assert_eq!(read, pieces.into_iter().enumerate().collect::<Vec<_>>());
+    gpu.read_each_d(&[], |_, _| panic!("nothing to read"))
+        .unwrap();
+    let host = DeviceTensor::from_host(vec![1.0]);
+    assert!(gpu.read_each_d(&[host], |_, _| ()).is_err());
 
     let (a, b) = (data(3000, 5, 1.0), data(3000, 7, 1.0));
     let want: Vec<f32> = a.iter().zip(&b).map(|(a, b)| (a + b) * 0.3).collect();
