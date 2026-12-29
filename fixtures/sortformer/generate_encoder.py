@@ -177,6 +177,15 @@ class Gguf:
 # - The limit is the furthest any row moves in DRAWS runs, as a part of the row, twice: both
 #   sides round.
 #
+# Where a CPU has VNNI, ocelotl also rounds the inputs of Q8_0 layers to 8 bits. That is held to
+# a reference that rounds them too: the same f64 stages with `round8` and nothing disturbed. Its
+# limits come from the same runs with `round8` added, which also lets values near the edge of a
+# step fall to either side. How far the rounding moves NeMo's values is not part of any limit.
+#
+# One value that falls to the other side moves its row thousands of times further than f32 does.
+# The furthest row is therefore a coarse measure of the rounded path, and there is a second
+# limit on the middle row. In the tiny encoder most rows meet no such value, so it is a fine one.
+#
 # Multiplying the largest gain of each matrix instead is stricter in form and says nothing:
 # it allows block 1 an error as large as its result.
 
@@ -187,15 +196,15 @@ GELU_ERROR = 6e-7
 
 
 class Exact:
-    eight = False
+    def __init__(self, eight=False):
+        self.eight = eight
 
     def off(self, y, by):
         return y
 
 
 class Rounded:
-    """Disturbs every operation. With `eight`, the inputs of Q8_0 layers are also rounded to
-    8 bits, as ocelotl does on a CPU with VNNI."""
+    """Disturbs every operation."""
 
     def __init__(self, seed, eight):
         self.random, self.eight = np.random.Generator(np.random.PCG64(seed)), eight
@@ -205,11 +214,13 @@ class Rounded:
 
 
 def round8(x):
-    """ggml's Q8_0: a scale for each 32 values, kept in f16."""
-    blocks = x.reshape(-1, 32)
+    """ggml's Q8_0: a scale for each 32 values, kept in f16. Computed in f32, as ggml and ocelotl
+    do, because that decides values near the edge of a step. Halves go to the even neighbour."""
+    blocks = x.astype(np.float32).reshape(-1, 32)
     top = np.abs(blocks).max(1, keepdims=True)
-    q = np.rint(blocks * np.divide(127.0, top, out=np.zeros_like(top), where=top != 0))
-    return (q * (top / 127.0).astype(np.float16).astype(np.float64)).reshape(x.shape)
+    most = np.float32(127.0)
+    q = np.rint(blocks * np.divide(most, top, out=np.zeros_like(top), where=top != 0))
+    return (q.astype(np.float64) * (top / most).astype(np.float16)).reshape(x.shape)
 
 
 def linear(f, x, w, b=0.0):
@@ -265,28 +276,71 @@ def block(f, x, w, name, heads):
     return f.off(x, U * np.abs(x))
 
 
-def limit(stage, nemo):
-    exact = stage(Exact())
-    size = np.linalg.norm(exact, axis=-1)
-    # The stages above are NeMo's, or their limits would be of something else.
-    assert (np.linalg.norm(exact - nemo, axis=-1) / size).max() < 1e-4
+def distance(got, want):
+    """How far the furthest row of `got` and the middle one are from `want`, as parts of the row."""
+    rows = np.sort(np.linalg.norm(got - want, axis=-1) / np.linalg.norm(want, axis=-1))
+    return float(rows[-1]), float(rows[len(rows) // 2])
 
-    def furthest(eight):
-        return max((np.linalg.norm(stage(Rounded(seed, eight)) - exact, axis=-1) / size).max() for seed in range(DRAWS))
 
-    return {"f32": 2 * furthest(False), "eight_bit": 2 * furthest(True)}
+def limit(runs, reference):
+    furthest, middle = zip(*(distance(run, reference) for run in runs))
+    return {"furthest": 2 * max(furthest), "middle": 2 * max(middle)}
+
+
+def disturbed(stage, eight=False):
+    return [stage(Rounded(seed, eight)) for seed in range(DRAWS)]
 
 
 def limits_of(stages, w, heads, blocks):
+    """The limits, and the stages of the reference that rounds its inputs to 8 bits."""
     x = {name: value.astype(np.float64) for name, value in stages.items()}
     w = {name: value.numpy().astype(np.float64) for name, value in w.items()}
     names = [f"block_{i:02}_in" for i in range(blocks + 1)]
-    return {
-        "joined": limit(lambda f: linear(f, x["stacked"], w["pre_encode.proj.weight"]), x["joined"]),
-        "block_00_in": limit(lambda f: layer_norm(f, x["joined"], w["embed_norm.weight"], w["embed_norm.bias"]), x[names[0]]),
-        "blocks": [limit(lambda f, i=i: block(f, x[names[i]], w, f"layers.{i}", heads), x[names[i + 1]]) for i in range(blocks)],
-        "encoded": limit(lambda f: layer_norm(f, x[names[-1]], w["final_norm.weight"], w["final_norm.bias"]), x["encoded"]),
+
+    def join(f):
+        return linear(f, x["stacked"], w["pre_encode.proj.weight"])
+
+    def first(f):
+        return layer_norm(f, x["joined"], w["embed_norm.weight"], w["embed_norm.bias"])
+
+    def last(f, x=x[names[-1]]):
+        return layer_norm(f, x, w["final_norm.weight"], w["final_norm.bias"])
+
+    def alone(i):
+        return lambda f: block(f, x[names[i]], w, f"layers.{i}", heads)
+
+    def chain(f):
+        """Every block in a row, then the last norm."""
+        at, all_of_them = x[names[0]], []
+        for i in range(blocks):
+            at = block(f, at, w, f"layers.{i}", heads)
+            all_of_them.append(at)
+        return [*all_of_them, last(f, at)]
+
+    def in_f32(stage, nemo):
+        exact = stage(Exact())
+        # The stages above are NeMo's, or their limits would be of something else.
+        assert distance(nemo, exact)[0] < 1e-4
+        return limit(disturbed(stage), exact)["furthest"]
+
+    f32 = {
+        "joined": in_f32(join, x["joined"]),
+        "block_00_in": in_f32(first, x[names[0]]),
+        "blocks": [in_f32(alone(i), x[names[i + 1]]) for i in range(blocks)],
+        "encoded": in_f32(last, x["encoded"]),
     }
+    rounded = {"rounded_joined": join(Exact(True))}
+    rounded |= {f"rounded_block_{i + 1:02}": alone(i)(Exact(True)) for i in range(blocks)}
+    in_a_row = chain(Exact(True))
+    rounded |= {f"rounded_chain_{i + 1:02}": value for i, value in enumerate(in_a_row)}
+    runs = disturbed(chain, True)
+    eight_bit = {
+        "joined": limit(disturbed(join, True), rounded["rounded_joined"]),
+        "blocks": [limit(disturbed(alone(i), True), rounded[f"rounded_block_{i + 1:02}"]) for i in range(blocks)],
+        # Block n of the chain at n - 1, and the last norm after them.
+        "chain": [limit([run[i] for run in runs], in_a_row[i]) for i in range(blocks + 1)],
+    }
+    return {"f32": f32, "eight_bit": eight_bit}, {name: value.astype(np.float32) for name, value in rounded.items()}
 
 
 def run(encoder, mel, blocks):
@@ -333,7 +387,8 @@ def tiny(TransformerEncoder):
     stages = {"mel": mel, **run(encoder, torch.from_numpy(mel), blocks)}
     about = {**ABOUT, "encoder.i8": "the weights, one signed byte each and times 2^-shift, in the order of `weights`",
              "encoder.f32": "little-endian f32, `[row][value]`, in the order of `stages`"}
-    return {"about": about, "heads": heads, "weights": table}, stages, limits_of(stages, state, heads, blocks), raw
+    limits, rounded = limits_of(stages, state, heads, blocks)
+    return {"about": about, "heads": heads, "weights": table}, stages | rounded, limits, raw
 
 
 def real(TransformerEncoder, FilterbankFeatures, gguf, recording, seconds):
@@ -352,7 +407,8 @@ def real(TransformerEncoder, FilterbankFeatures, gguf, recording, seconds):
     state = {n.removeprefix("encoder."): gguf.tensor(n) for n in gguf.table if n.startswith("encoder.")}
     encoder.eval().load_state_dict(state, strict=True)
     stages = {"mel": mel.numpy(), **run(encoder, mel, blocks)}
-    return {"about": ABOUT, "heads": heads}, stages, limits_of(stages, state, heads, blocks)
+    limits, rounded = limits_of(stages, state, heads, blocks)
+    return {"about": ABOUT, "heads": heads}, stages | rounded, limits
 
 
 def main():
@@ -375,10 +431,11 @@ def main():
     files[0].write_text(json.dumps(manifest, separators=(",", ":")) + "\n", encoding="utf-8", newline="\n")
     files[1].write_bytes(b"".join(value.astype("<f4").tobytes() for value in stages.values()))
     print({name: list(value.shape) for name, value in list(stages.items())[:4]})
-    for name in ("joined", "block_00_in", "encoded"):
-        print(name, limits[name])
-    for kind in ("f32", "eight_bit"):
-        print("blocks", kind, " ".join(f"{b[kind]:.1e}" for b in limits["blocks"]))
+    for kind, of in limits.items():
+        for name, value in of.items():
+            each = value if isinstance(value, list) else [value]
+            for row in ("furthest", "middle") if kind == "eight_bit" else ("furthest",):
+                print(kind, name, row, " ".join(f"{v[row] if isinstance(v, dict) else v:.1e}" for v in each))
 
 
 if __name__ == "__main__":

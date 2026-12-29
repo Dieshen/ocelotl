@@ -185,68 +185,155 @@ mod tests {
             (stage.1, &stage.2)
         }
 
-        /// The furthest any row of `got` is from NeMo's, as a part of the row.
-        fn distance(&self, name: &str, got: &[f32]) -> f64 {
+        /// How far the furthest row of `got` and the middle one are from the reference, as
+        /// parts of the row.
+        fn distance(&self, name: &str, got: &[f32]) -> Distance {
             let (width, want) = self.stage(name);
             assert_eq!(got.len(), want.len(), "{name}");
             let length =
                 |row: &mut dyn Iterator<Item = f64>| row.map(|x| x * x).sum::<f64>().sqrt();
             let rows = got.chunks_exact(width).zip(want.chunks_exact(width));
-            rows.map(|(got, want)| {
-                let pairs = got.iter().zip(want);
-                let off = length(&mut pairs.map(|(g, w)| f64::from(*g) - f64::from(*w)));
-                off / length(&mut want.iter().map(|w| f64::from(*w)))
-            })
-            // Not `f64::max`, which would let a NaN pass.
-            .fold(0.0, |worst, d| if d <= worst { worst } else { d })
+            let mut rows: Vec<f64> = rows
+                .map(|(got, want)| {
+                    let mut off = got
+                        .iter()
+                        .zip(want)
+                        .map(|(g, w)| f64::from(*g) - f64::from(*w));
+                    length(&mut off) / length(&mut want.iter().map(|w| f64::from(*w)))
+                })
+                .collect();
+            // A NaN without a sign sorts last, so it is the furthest, and fails.
+            rows.iter_mut().for_each(|d| *d = d.abs());
+            rows.sort_by(f64::total_cmp);
+            Distance {
+                furthest: rows[rows.len() - 1],
+                middle: rows[rows.len() / 2],
+            }
         }
 
-        /// Runs `encoder` as a whole and stage by stage, and holds each to its limit. A
-        /// block alone gets its own limit, and in f32 no more than block 1's; block `n` of
-        /// a chain gets `2 n` times block 1's. Returns the largest parts of a limit used, by
-        /// the first two stages and the last, by blocks alone, and by blocks in a row.
-        fn check(&self, encoder: &Encoder, kernels: &CpuKernelBackend, kind: &str) -> [f64; 3] {
-            let limits = &self.about["limits"];
-            let limit = |of: &Value| of[kind].as_f64().unwrap();
-            let blocks = limits["blocks"].as_array().unwrap();
-            assert_eq!(blocks.len(), encoder.blocks.len());
-            let first = limit(&blocks[0]);
-            // Rounding to f32 costs every block about the same. What 8 bits cost depends on
-            // the inputs of the block, so there only its own limit has a meaning.
-            let cap = if kind == "f32" { first } else { f64::INFINITY };
-            let mut used = [0.0_f64; 3];
-            let mut hold = |place: usize, name: &str, got: &[f32], limit: f64| {
-                let part = self.distance(name, got) / limit;
-                assert!(part <= 1.0, "{kind} {name}: {part:.2} of {limit:.1e}");
-                used[place] = used[place].max(part);
-            };
-            let name = |i: usize| format!("block_{i:02}_in");
-
-            let joined = encoder.join(kernels, self.stage("mel").1).unwrap();
-            hold(0, "joined", &joined, limit(&limits["joined"]));
-            let nemo = self.stage("joined").1;
-            let normed = normalized(kernels, nemo, &encoder.embed_norm).unwrap();
-            hold(0, "block_00_in", &normed, limit(&limits["block_00_in"]));
-            let last = self.stage(&name(blocks.len())).1;
-            let normed = normalized(kernels, last, &encoder.final_norm).unwrap();
-            hold(0, "encoded", &normed, limit(&limits["encoded"]));
-
-            let mut chained = self.stage(&name(0)).1.to_vec();
-            for (i, own) in blocks.iter().enumerate() {
-                let mut alone = self.stage(&name(i)).1.to_vec();
-                encoder.run_blocks(kernels, i..i + 1, &mut alone).unwrap();
-                hold(1, &name(i + 1), &alone, cap.min(limit(own)));
-                encoder.run_blocks(kernels, i..i + 1, &mut chained).unwrap();
-                hold(2, &name(i + 1), &chained, 2.0 * (i + 1) as f64 * first);
-            }
-            let encoded = encoder.encode(kernels, nemo).unwrap();
-            hold(
-                2,
-                "encoded",
-                &encoded,
-                2.0 * (blocks.len() + 1) as f64 * first,
+        /// Fails if `got` is past `limit`, and returns the larger part of it used.
+        fn hold(&self, name: &str, got: &[f32], limit: Distance) -> f64 {
+            let far = self.distance(name, got);
+            let parts = [far.furthest / limit.furthest, far.middle / limit.middle];
+            let Distance { furthest, middle } = limit;
+            assert!(
+                parts.iter().all(|p| *p <= 1.0),
+                "{name}: {parts:.2?} of {furthest:.1e} for the furthest row and {middle:.1e} for the middle one"
             );
-            used
+            parts[0].max(parts[1])
+        }
+
+        /// Runs `encoder` stage by stage and as a whole, and holds each to its limit. Returns
+        /// the largest parts of a limit used, by the stages around the blocks, by blocks
+        /// alone, and by blocks in a row.
+        ///
+        /// In f32 the reference is NeMo. A block alone gets its own limit or block 1's,
+        /// whichever is less, and block `n` of a chain `2 n` times block 1's. Where inputs
+        /// are rounded to 8 bits, so are the reference's. A block alone gets its own limit,
+        /// and one in a chain the limit found for the chain: attention spreads a value that
+        /// falls to the other side of a step to every row, which `2 n` does not allow for.
+        fn check(&self, encoder: &Encoder, kernels: &CpuKernelBackend, rounded: bool) -> [f64; 3] {
+            let f32_limits = &self.about["limits"]["f32"];
+            let limits = if rounded {
+                &self.about["limits"]["eight_bit"]
+            } else {
+                f32_limits
+            };
+            let blocks: Vec<_> = limits["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(Distance::read)
+                .collect();
+            assert_eq!(blocks.len(), encoder.blocks.len());
+            let (alone, in_a_row) = match rounded {
+                true => ("rounded_block_", "rounded_chain_"),
+                false => ("block_", "block_"),
+            };
+            let end = if rounded { "" } else { "_in" };
+            let nth = |kind: &str, n: usize| format!("{kind}{n:02}{end}");
+            let nemo = |name: &str| self.stage(name).1;
+            let chain_limit = |n: usize| match rounded {
+                true => Distance::read(&limits["chain"][n - 1]),
+                false => blocks[0].times(2.0 * n as f64),
+            };
+
+            let joined = encoder.join(kernels, nemo("mel")).unwrap();
+            let name = if rounded { "rounded_joined" } else { "joined" };
+            let mut around = self.hold(name, &joined, Distance::read(&limits["joined"]));
+            let last = nemo(&format!("block_{:02}_in", blocks.len()));
+            for (name, x, norm) in [
+                ("block_00_in", nemo("joined"), &encoder.embed_norm),
+                ("encoded", last, &encoder.final_norm),
+            ] {
+                let normed = normalized(kernels, x, norm).unwrap();
+                around = around.max(self.hold(name, &normed, Distance::read(&f32_limits[name])));
+            }
+
+            let (mut by_one, mut by_all) = (0.0_f64, 0.0_f64);
+            let mut chained = nemo("block_00_in").to_vec();
+            for (i, own) in blocks.iter().enumerate() {
+                let n = i + 1;
+                let mut one = nemo(&format!("block_{i:02}_in")).to_vec();
+                encoder.run_blocks(kernels, i..n, &mut one).unwrap();
+                let limit = if rounded {
+                    *own
+                } else {
+                    own.or_less(blocks[0])
+                };
+                by_one = by_one.max(self.hold(&nth(alone, n), &one, limit));
+                encoder.run_blocks(kernels, i..n, &mut chained).unwrap();
+                by_all = by_all.max(self.hold(&nth(in_a_row, n), &chained, chain_limit(n)));
+            }
+            let encoded = encoder.encode(kernels, nemo("joined")).unwrap();
+            let n = blocks.len() + 1;
+            let name = if rounded {
+                nth(in_a_row, n)
+            } else {
+                "encoded".into()
+            };
+            by_all = by_all.max(self.hold(&name, &encoded, chain_limit(n)));
+            let Distance { furthest, middle } = self.distance("encoded", &encoded);
+            println!(
+                "    encoded, from NeMo's f32: furthest row {furthest:.1e}, middle {middle:.1e}"
+            );
+            [around, by_one, by_all]
+        }
+    }
+
+    /// Of a stage from its reference, for its furthest row and its middle one.
+    #[derive(Debug, Clone, Copy)]
+    struct Distance {
+        furthest: f64,
+        middle: f64,
+    }
+
+    impl Distance {
+        /// A lone number is for the furthest row, and so for every row.
+        fn read(limit: &Value) -> Self {
+            let of = |row: &str| {
+                limit
+                    .as_f64()
+                    .unwrap_or_else(|| limit[row].as_f64().unwrap())
+            };
+            Self {
+                furthest: of("furthest"),
+                middle: of("middle"),
+            }
+        }
+
+        fn times(self, by: f64) -> Self {
+            Self {
+                furthest: self.furthest * by,
+                middle: self.middle * by,
+            }
+        }
+
+        fn or_less(self, other: Self) -> Self {
+            Self {
+                furthest: self.furthest.min(other.furthest),
+                middle: self.middle.min(other.middle),
+            }
         }
     }
 
@@ -327,29 +414,24 @@ mod tests {
         backends.into_iter().filter_map(Result::ok).collect()
     }
 
+    fn check_all(name: &str, nemo: &Reference, wide: &Encoder, eight_bit: &Encoder) {
+        for kernels in backends() {
+            for (weights, encoder) in [("f32", wide), ("Q8_0", eight_bit)] {
+                let rounded = weights == "Q8_0" && kernels.rounds_q8_inputs();
+                let used = nemo.check(encoder, &kernels, rounded);
+                let mode = kernels.mode();
+                println!(
+                    "{name} {weights} {mode:?}, inputs rounded {rounded}: {used:.2?} of the limits"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_tiny_encoder_gives_nemos_values() {
         let nemo = Reference::read(&fixtures());
-        for kernels in backends() {
-            let used = nemo.check(&tiny(&nemo.about, false), &kernels, "f32");
-            println!(
-                "SORTFORMER_TINY f32 {:?}: {used:.2?} of the limits",
-                kernels.mode()
-            );
-            // Only AVX2 with VNNI rounds the inputs too. Anywhere else 8-bit weights are
-            // widened, and nothing is lost.
-            let encoder = tiny(&nemo.about, true);
-            let kind = if kernels.mode() == CpuKernelMode::Avx2 {
-                "eight_bit"
-            } else {
-                "f32"
-            };
-            let used = nemo.check(&encoder, &kernels, kind);
-            println!(
-                "SORTFORMER_TINY Q8_0 {:?}: {used:.2?} of the limits",
-                kernels.mode()
-            );
-        }
+        let (wide, eight_bit) = (tiny(&nemo.about, false), tiny(&nemo.about, true));
+        check_all("SORTFORMER_TINY", &nemo, &wide, &eight_bit);
     }
 
     #[test]
@@ -369,22 +451,6 @@ mod tests {
         let path = |name: &str| PathBuf::from(std::env::var(name).expect(name));
         let nemo = Reference::read(&path("OCELOTL_SORTFORMER_ENCODER"));
         let file = SortformerWeights::from_gguf(&path("OCELOTL_SORTFORMER_GGUF")).unwrap();
-        for kernels in backends() {
-            let used = nemo.check(&widened(&file.encoder), &kernels, "f32");
-            println!(
-                "SORTFORMER f32 {:?}: {used:.2?} of the limits",
-                kernels.mode()
-            );
-            let kind = if kernels.mode() == CpuKernelMode::Avx2 {
-                "eight_bit"
-            } else {
-                "f32"
-            };
-            let used = nemo.check(&file.encoder, &kernels, kind);
-            println!(
-                "SORTFORMER Q8_0 {:?}: {used:.2?} of the limits",
-                kernels.mode()
-            );
-        }
+        check_all("SORTFORMER", &nemo, &widened(&file.encoder), &file.encoder);
     }
 }

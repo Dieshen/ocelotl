@@ -181,11 +181,22 @@ impl PanelsQ8 {
     /// The rows of `x` rounded for [`Self::block`], or nothing without VNNI.
     pub(super) fn round(&self, kernels: &CpuKernelBackend, x: &[f32]) -> Option<InputsQ8> {
         #[cfg(target_arch = "x86_64")]
-        if kernels.mode() == CpuKernelMode::Avx2 && vnni::encoding().is_some() {
+        if kernels.rounds_q8_inputs() {
             return Some(InputsQ8::new(kernels, x));
         }
         let _ = (kernels, x);
         None
+    }
+}
+
+impl CpuKernelBackend {
+    /// Whether [`Self::linear_packed`] rounds the inputs of a Q8_0 layer to 8 bits too.
+    /// It does with AVX2 and VNNI. Otherwise it widens the weights and the inputs stay f32.
+    pub fn rounds_q8_inputs(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return self.mode() == CpuKernelMode::Avx2 && vnni::encoding().is_some();
+        #[cfg(not(target_arch = "x86_64"))]
+        false
     }
 }
 
