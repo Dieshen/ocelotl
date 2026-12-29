@@ -236,6 +236,10 @@ fn the_best_of_sorted_groups_are_merged_in_order() {
     let (second, equal) = ((TOP_GROUP + 2, 9.0), (7, 5.0));
     assert_eq!(best_of(groups.as_flattened(), 2), Some(vec![second, equal]));
     assert_eq!(best_of(&groups[2], 2), Some(vec![(0, 5.0)]));
+    // Equals that are both kept: the one from the earlier group first.
+    let equals = [[5.0, 3.0, 7.0, 1.0, 0.0], [5.0, 4.0, 2.0, 6.0, 0.0]];
+    let later = (TOP_GROUP + 2, 5.0);
+    assert_eq!(best_of(equals.as_flattened(), 2), Some(vec![equal, later]));
     // Also where nothing of the group would be kept.
     let mut broken = groups;
     broken[2][4] = 1.0;
