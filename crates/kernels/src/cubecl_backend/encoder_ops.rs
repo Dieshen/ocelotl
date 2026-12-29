@@ -161,6 +161,9 @@ pub struct RowsWeight {
     out_features: usize,
     /// Of the values once in shared memory, where they are not bytes.
     precision: Precision,
+    /// `handle` holds bf16, two to a word. Products are those of the same values
+    /// in f32, bit for bit.
+    bf16: bool,
 }
 
 impl RowsWeight {
@@ -177,6 +180,7 @@ impl RowsWeight {
             in_features,
             out_features,
             precision,
+            bf16: false,
         }
     }
 
@@ -515,6 +519,42 @@ impl CubeClKernelBackend {
             in_features,
             out_features,
             precision,
+            bf16: false,
+        })
+    }
+
+    /// [`Self::place_rows_weight`] for bf16 `bits`, kept as they are: half the
+    /// memory of f32, and half the reading for a product of one row. For more
+    /// rows, each call widens the matrix into a transient f32 copy.
+    pub fn place_rows_bf16(
+        &self,
+        bits: &[u16],
+        in_features: usize,
+        out_features: usize,
+    ) -> Result<RowsWeight> {
+        if in_features == 0
+            || out_features == 0
+            || in_features % LANES != 0
+            || out_features.checked_mul(in_features) != Some(bits.len())
+        {
+            return Err(cubecl_wgpu_err(format!(
+                "place_rows_bf16: {} weights are not {out_features}x{in_features} with a multiple of {LANES} inputs",
+                bits.len()
+            )));
+        }
+        let words: Vec<u32> = bits
+            .chunks_exact(2)
+            .map(|two| u32::from(two[0]) | (u32::from(two[1]) << 16))
+            .collect();
+        Ok(RowsWeight {
+            handle: gpu_device()
+                .client()
+                .create_from_slice(u32::as_bytes(&words)),
+            scales: None,
+            in_features,
+            out_features,
+            precision: Precision::F32,
+            bf16: true,
         })
     }
 
@@ -553,6 +593,7 @@ impl CubeClKernelBackend {
                 true => Precision::F16,
                 false => Precision::F32,
             },
+            bf16: false,
         })
     }
 
@@ -770,15 +811,41 @@ fn linear_one_row(x: &WgpuDeviceBuffer, weight: &RowsWeight, out: &WgpuDeviceBuf
     // weights and writes the one output that is its own.
     unsafe {
         let x = BufferArg::from_raw_parts(x.clone_handle(), x.len_f32);
-        let w = BufferArg::from_raw_parts(weight.handle.clone(), in_features * out_features);
+        let values = in_features * out_features;
+        let w = |len| BufferArg::from_raw_parts(weight.handle.clone(), len);
         let o = BufferArg::from_raw_parts(output.clone(), out.len_f32);
         let vectors = in_features / LANES;
         match weight.precision {
+            Precision::F32 if weight.bf16 => linear_one_row_bf16_kernel::launch_unchecked(
+                client,
+                count,
+                dim,
+                LANES,
+                LANES / 2,
+                x,
+                w(values / 2),
+                o,
+                vectors,
+            ),
             Precision::F32 => linear_one_row_kernel::launch_unchecked::<f32>(
-                client, count, dim, LANES, x, w, o, vectors,
+                client,
+                count,
+                dim,
+                LANES,
+                x,
+                w(values),
+                o,
+                vectors,
             ),
             Precision::F16 => linear_one_row_kernel::launch_unchecked::<f16>(
-                client, count, dim, LANES, x, w, o, vectors,
+                client,
+                count,
+                dim,
+                LANES,
+                x,
+                w(values),
+                o,
+                vectors,
             ),
         }
     }
@@ -801,6 +868,52 @@ fn linear_one_row_kernel<W: Float, N: Size>(
         let w = Vector::<f32, N>::cast_from(weight[column * vectors + k]);
         acc = fma(x[k], w, acc);
     }
+    add_up_one_row(acc, output, column);
+}
+
+/// [`linear_one_row_kernel`] for bf16 weights, two to a word, adding in the same
+/// order.
+#[cube(launch_unchecked)]
+fn linear_one_row_bf16_kernel<N: Size, H: Size>(
+    x: &[Vector<f32, N>],
+    weight: &[Vector<u32, H>],
+    output: &mut [f32],
+    vectors: usize,
+) {
+    let column = CUBE_POS_X as usize;
+    let mut acc = Vector::<f32, N>::new(0.0);
+    for k in range_stepped(UNIT_POS as usize, vectors, CUBE_DIM as usize) {
+        acc = fma(x[k], widened(weight[column * vectors + k]), acc);
+    }
+    add_up_one_row(acc, output, column);
+}
+
+/// Four bf16 values as f32. The bits of one are the upper half of the other's.
+#[cube]
+fn widened<N: Size, H: Size>(pairs: Vector<u32, H>) -> Vector<f32, N> {
+    let mut wide = Vector::<f32, N>::new(0.0);
+    #[unroll]
+    for w in 0..LANES / 2 {
+        let pair = pairs.extract(w);
+        wide.insert(w * 2, f32::reinterpret(pair << 16));
+        wide.insert(w * 2 + 1, f32::reinterpret(pair & 0xffff_0000));
+    }
+    wide
+}
+
+#[cube(launch_unchecked)]
+fn widen_kernel<N: Size, H: Size>(bits: &[Vector<u32, H>], out: &mut [Vector<f32, N>]) {
+    let i = ABSOLUTE_POS;
+    if i < out.len() {
+        out[i] = widened(bits[i]);
+    }
+}
+
+/// Add up the cube's `acc` and write output `column`.
+#[cube]
+fn add_up_one_row<N: Size>(acc: Vector<f32, N>, output: &mut [f32], column: usize) {
+    let tid = UNIT_POS as usize;
+    let threads = CUBE_DIM as usize;
     let mut sum = f32::new(0.0);
     #[unroll]
     for l in 0..N::value() {
@@ -832,6 +945,25 @@ pub(super) fn run_linear_rows(
     if rows == 1 && weight.scales.is_none() && out_features <= 65_535 {
         linear_one_row(x, weight, out);
         return Ok(());
+    }
+    if weight.bf16 {
+        let values = in_features * out_features;
+        let wide = x.client.empty(size_of::<f32>() * values);
+        // SAFETY: `in_features` is a multiple of four, so the weight is whole
+        // vectors, and both lengths are what the buffers hold.
+        unsafe {
+            widen_kernel::launch_unchecked(
+                &x.client,
+                cell_count(values / LANES)?,
+                cell_dim(),
+                LANES,
+                LANES / 2,
+                BufferArg::from_raw_parts(weight.handle.clone(), values / 2),
+                BufferArg::from_raw_parts(wide.clone(), values),
+            );
+        }
+        let wide = RowsWeight::unpacked(wide, in_features, out_features, Precision::F32);
+        return run_linear_rows(x, &wide, rows, out);
     }
     let (down, across) = (block.0 / tile.0, block.1 / tile.1);
     let (values, blocks) = (

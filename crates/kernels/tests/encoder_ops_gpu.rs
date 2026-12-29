@@ -8,7 +8,7 @@
 
 use std::time::Instant;
 
-use ocelotl_kernels::cubecl_backend::Precision;
+use ocelotl_kernels::cubecl_backend::{Precision, RowsWeight};
 use ocelotl_kernels::encoder::{FullAttentionShape, RopeTables};
 use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend, KernelBackend};
 
@@ -215,6 +215,45 @@ fn linear_rows_matches_the_cpu() {
             gpu.place_rows_weight(&w, inp + 1, out, Precision::F32)
                 .is_err()
         );
+    }
+}
+
+/// The same bits as from the same weights in f32, whatever reads them.
+#[test]
+#[ignore = "needs a GPU"]
+fn bf16_weights_give_the_products_of_their_f32_values() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    for (rows, inp, out) in [
+        (1, 4, 1),
+        (1, 2560, 1075),
+        (1, 644, 33),
+        (3, 644, 33),
+        (300, 644, 131),
+    ] {
+        let bits: Vec<u16> = data(out * inp, 4)
+            .iter()
+            .map(|w| (w.to_bits() >> 16) as u16)
+            .collect();
+        let wide: Vec<f32> = bits
+            .iter()
+            .map(|bits| f32::from_bits(u32::from(*bits) << 16))
+            .collect();
+        let x = gpu.upload(&data(rows * inp, 3)).unwrap();
+        let product = |w: RowsWeight| {
+            soil(&gpu, rows * out);
+            let o = gpu.alloc(rows * out).unwrap();
+            gpu.linear_rows_d(&x, &w, &o).unwrap();
+            let o = o.to_host_owned().unwrap();
+            o.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        };
+        let want = product(
+            gpu.place_rows_weight(&wide, inp, out, Precision::F32)
+                .unwrap(),
+        );
+        assert!(want.iter().any(|v| *v != 0));
+        let got = product(gpu.place_rows_bf16(&bits, inp, out).unwrap());
+        assert!(got == want, "{rows}x{inp}->{out}");
+        assert!(gpu.place_rows_bf16(&bits, inp + 1, out).is_err());
     }
 }
 

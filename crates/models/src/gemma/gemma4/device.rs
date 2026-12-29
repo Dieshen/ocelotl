@@ -39,7 +39,8 @@ const HOST_CHUNK: usize = 8192;
 enum Projection {
     /// As the file packs it.
     Packed(DeviceLinear),
-    /// What the file stores unpacked, in f32 and not in f16 on tensor cores.
+    /// What the file stores unpacked, in f32 and not in f16 on tensor cores, or
+    /// in its own bf16.
     /// The per-layer gate is one, and it reads the hidden state before any
     /// normalization, where nothing holds values below f16's 65,504.
     Dense(RowsWeight),
@@ -329,11 +330,6 @@ impl Gemma4DeviceModel {
                 b.place_packed_linear(format, rows, rows.len() / row_bytes, head.input_features)
             })
             .collect::<Result<Vec<_>>>()?;
-        let per_layer_proj: Vec<f32> = weights
-            .per_layer_model_proj_bf16
-            .iter()
-            .map(|bits| f32::from_bits(u32::from(*bits) << 16))
-            .collect();
         let token_embd_rows = native
             .token_embd_rows
             .ok_or_else(|| unsupported("a dense token embedding"))?;
@@ -348,11 +344,10 @@ impl Gemma4DeviceModel {
             token_embd_rows,
             per_layer_token_embd_rows,
             prefill_ropes: host_ropes(&config, &weights.rope_freqs, MAX_PREFILL_ROWS)?,
-            per_layer_model_proj: Projection::Dense(b.place_rows_weight(
-                &per_layer_proj,
+            per_layer_model_proj: Projection::Dense(b.place_rows_bf16(
+                &weights.per_layer_model_proj_bf16,
                 h,
                 config.block_count * epl,
-                Precision::F32,
             )?),
             per_layer_proj_norm: b.upload(&weights.per_layer_proj_norm_w)?,
             rope_freqs: weights.rope_freqs,
