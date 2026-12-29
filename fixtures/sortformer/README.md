@@ -1,7 +1,7 @@
 # Sortformer fixtures
 
-Three sets, each with the script that made it: the [speaker cache](#speaker-cache), the
-[front end](#front-end) and the [encoder](#encoder). Tests and CI read the results and never
+Four sets, each with the script that made it: the [speaker cache](#speaker-cache), the
+[front end](#front-end), the [encoder](#encoder) and the [head](#head). Tests and CI read the results and never
 run the scripts. There are no weights of the released model here.
 
 ## Speaker cache
@@ -127,3 +127,32 @@ for the furthest row and for the middle one. `rounded_block_` is a block on NeMo
 `rounded_chain_` the blocks in a row, the last norm at the end.
 
 **Not covered:** positions that do not count from the first row given.
+
+## Head
+
+`head.i8`, `head.f32` and `head.json` are the same for what turns the encoder's rows into
+speakers: a tiny one, 32 wide, then 8, for 3 speakers. The tests in
+`crates/models/src/sortformer/head.rs` read them.
+
+`generate_head.py` runs NeMo's `SortformerModules`, with the helpers of `generate_encoder.py`
+next to it. It needs the same files and `sortformer_modules.py`.
+
+```sh
+python -I fixtures/sortformer/generate_head.py FOLDER
+```
+
+Given the released model and a recording, it also covers the whole network, from the joined
+rows to the probabilities. Probabilities are compared by their largest and mean difference.
+
+```sh
+python -I fixtures/sortformer/generate_head.py FOLDER MODEL.gguf OUT fixtures/asr/parity_jfk.wav
+OCELOTL_SORTFORMER_GGUF=MODEL.gguf OCELOTL_SORTFORMER_HEAD=OUT \
+    cargo test --release -p ocelotl-models --lib sortformer_head -- --ignored --nocapture
+```
+
+**Before comparing anything else with NeMo, look at the volume.** With `streaming_mode` off,
+its `process_signal` scales the audio to a peak of 1 (`x / (max(x) + 1e-3)`), and so does
+NeMo-Speech.cpp when it takes a recording in one pass. With it on, as in both of the model
+card's presets, neither does, and nor does ocelotl. On the quiet `parity_long_quiet`, NeMo-Speech.cpp
+puts a speaker on the other side of 0.5 in 616 of 12,101 frames if only one side is scaled, and
+in 2 if both are.
