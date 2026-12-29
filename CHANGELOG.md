@@ -48,6 +48,10 @@ versions may make breaking changes.
   devices with an integer dot instruction and no tensor cores. That is about 1.2 times
   as fast on an RTX 4080 SUPER, and 10 to 12 times on an RX 6600M. It costs a little
   accuracy; see `docs/validation/parity.md`. Q8_0 files are not rounded.
+- `Gemma4DeviceModel::extend_best` finds the `k` most likely tokens on the device, and
+  `ocelotl_runtime::sample_best` draws one of them with top-p and a temperature. With 40
+  tokens it writes within about 1% of the speed of `extend_top`. Requests with a
+  temperature are still refused: nothing connects them to it yet.
 - `Gemma4DeviceModel::extend_top` finds the most likely token on the device, and
   `Gemma4DeviceCache::record_steps` replays a written token's launches (for CUDA, off by
   default). With both, an RTX 4080 Laptop writes 91 tokens/s after 1,024, against 96 for
