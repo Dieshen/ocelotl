@@ -815,6 +815,10 @@ a little; the limits did not. Worst errors against whole passes:
 | RTX 4080 Laptop, CUDA | 1c57afc | 1.58e-5 | 4.57e-6 |
 | RX 6600M, Vulkan | a43307f | 4.6e-10 | 7.3e-10 |
 | RX 6600M, ROCm | a43307f | 2.7e-10 | 1.3e-10 |
+| RTX 4080 Laptop, CUDA | f5eb4cb | 1.58e-5 | 4.58e-6 |
+| RTX 4080 Laptop, Vulkan | f5eb4cb | 1.62e-5 | 4.68e-6 |
+| RX 6600M, Vulkan | f5eb4cb | 3.6e-10 | 8.5e-10 |
+| RX 6600M, ROCm | f5eb4cb | 2.7e-10 | 1.7e-10 |
 
 A replayed step gives the logits of a launched one to the bit, across the edge of the
 512-token window, after going back, with a prompt in between, with two caches taking

@@ -23,6 +23,11 @@ const THREADS: usize = 64;
 /// matrix its own, Vulkan and ROCm: one output, 15.5 and 15.9; two, 14.3 and
 /// 14.5; four, 13.2 and 13.4. Eight took longer. Cubes of 32 threads were slower.
 const OUTPUTS: usize = 4;
+/// The same for Q6_K. Its big product there, 10240 -> 2560, varies from run to
+/// run on Vulkan: 174 to 190 us with four outputs, 133 to 171 with eight, 144 to
+/// 171 with sixteen. On ROCm it took 124, 118 and 113. The smallest product,
+/// 2560 -> 512, is fastest with four, by one or two microseconds.
+const SIX_BIT_OUTPUTS: usize = 8;
 /// Values per vector load.
 const LANES: usize = 4;
 
@@ -43,8 +48,13 @@ pub(super) fn run_packed_rows(
     }
     let outputs = match weight.format {
         PackedFormat::Q8_0 => 1,
-        _ if out_features % OUTPUTS != 0 => 1,
-        _ => OUTPUTS,
+        PackedFormat::Q6K => SIX_BIT_OUTPUTS,
+        PackedFormat::Q4K | PackedFormat::Q5K => OUTPUTS,
+    };
+    let outputs = if out_features % outputs == 0 {
+        outputs
+    } else {
+        1
     };
     let cubes = u32::try_from(out_features / outputs)
         .ok()

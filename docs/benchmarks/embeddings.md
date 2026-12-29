@@ -175,7 +175,7 @@ F32 and Q8_0 files in one index without testing it.
 order. In BF16 files that moves an embedding by at most 1.6e-7 (one minus the cosine). In Q8_0 files the rounding of
 the inputs magnifies it: at most 1.3e-4 for Harrier 270m, 4.5e-5 for EmbeddingGemma and 4.7e-4 for pplx. The
 largest distance from ocelotl's own CPU stayed about the same, 1.9e-3 before and 2.0e-3 after; single texts moved
-closer or further. Texts of five tokens and more, and batches, are bit-identical. (RTX 3050 Ti Laptop, Vulkan and
+closer or further. That the rounding is the cause is inferred from the BF16 files, not traced. Texts of five tokens and more, and batches, are bit-identical. (RTX 3050 Ti Laptop, Vulkan and
 CUDA, random tokens.)
 
 ## 16-bit on the GPU
