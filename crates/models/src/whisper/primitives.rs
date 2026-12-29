@@ -1,12 +1,13 @@
 //! Numerical primitives composed by the Whisper encoder/decoder forward paths.
 //!
-//! These are deliberately family-specific (Whisper's conv1d shapes, exact-erf
-//! GELU, scalar attention with optional causal mask) — they don't generalize
+//! These are deliberately family-specific (Whisper's conv1d shapes,
+//! scalar attention with optional causal mask) — they don't generalize
 //! to other model families and would only obscure the shared kernel crate.
 //! When two families want the same op, that's the signal to promote it into
 //! `ocelotl-kernels`; until then, it stays here.
 
 use ocelotl_core::Result;
+use ocelotl_kernels::activation::gelu_erf_inplace;
 use ocelotl_kernels::{DeviceTensor, KernelBackend, softmax};
 use rayon::prelude::*;
 
@@ -302,7 +303,7 @@ pub(super) fn mlp_gelu(
         Some(fc1_b),
         hidden_act_buf,
     )?;
-    gelu_inplace(hidden_act_buf);
+    gelu_erf_inplace(hidden_act_buf);
     linear_into(
         kernels,
         hidden_act_buf,
@@ -798,30 +799,6 @@ pub(super) fn linear(
         &out_d,
     )?;
     out_d.to_host_owned()
-}
-
-pub(super) fn gelu_inplace(x: &mut [f32]) {
-    for v in x {
-        *v = gelu(*v);
-    }
-}
-
-pub(super) fn gelu(x: f32) -> f32 {
-    // OpenAI Whisper uses PyTorch's default GELU, which is the exact-erf
-    // formulation rather than the tanh approximation.
-    0.5 * x * (1.0 + erf_approx(x / std::f32::consts::SQRT_2))
-}
-
-fn erf_approx(x: f32) -> f32 {
-    let sign = if x.is_sign_negative() { -1.0 } else { 1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let y = 1.0
-        - (((((1.061_405_4 * t - 1.453_152_1) * t + 1.421_413_8) * t - 0.284_496_72) * t
-            + 0.254_829_6)
-            * t
-            * (-x * x).exp());
-    sign * y
 }
 
 pub(super) fn add_positional_embedding(

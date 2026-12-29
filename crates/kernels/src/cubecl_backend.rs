@@ -976,9 +976,7 @@ impl KernelBackend for CubeClKernelBackend {
             }
         }
         let mut host = x.to_host_owned()?;
-        for v in host.iter_mut() {
-            *v = crate::gelu_scalar(*v);
-        }
+        crate::activation::gelu_erf_inplace(&mut host);
         x.write_from_host_slice(&host)
     }
 
@@ -5339,9 +5337,7 @@ mod tests {
 
         let host: Vec<f32> = (0..513_usize).map(|i| ((i as f32) * 0.025) - 6.4).collect();
         let mut expected = host.clone();
-        for v in expected.iter_mut() {
-            *v = crate::gelu_scalar(*v);
-        }
+        crate::activation::gelu_erf_inplace(&mut expected);
 
         let backend = CubeClKernelBackend::new_gpu(0);
         let x_d = backend.upload(&host).expect("upload x");

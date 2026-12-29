@@ -24,12 +24,13 @@ use std::time::Instant;
 
 use ocelotl_core::Result;
 use ocelotl_kernels::DeviceTensor;
+use ocelotl_kernels::activation::gelu_erf_inplace;
 
 use super::WhisperConfig;
 use super::model::{WhisperModel, validate_audio_request};
 use super::primitives::{
     add_inplace_d, add_positional_embedding, attention_encoder_d, conv_output_len,
-    conv1d_with_backend, gelu_inplace, layer_norm_d, linear_d, mlp_gelu_d,
+    conv1d_with_backend, layer_norm_d, linear_d, mlp_gelu_d,
 };
 use super::state::{
     WhisperAudioEncodeTimings, WhisperCrossAttentionCache, WhisperEncodedAudio,
@@ -162,7 +163,7 @@ fn encode_audio_with_timings(
     )?;
     let conv1_frames = conv_output_len(mel_frames, CONV_KERNEL_WIDTH, 1, 1)?;
     let mut conv1 = conv1;
-    gelu_inplace(&mut conv1);
+    gelu_erf_inplace(&mut conv1);
 
     let mut conv2 = conv1d_with_backend(
         kernels,
@@ -176,7 +177,7 @@ fn encode_audio_with_timings(
         2,
         1,
     )?;
-    gelu_inplace(&mut conv2);
+    gelu_erf_inplace(&mut conv2);
 
     let seq = conv_output_len(conv1_frames, CONV_KERNEL_WIDTH, 2, 1)?;
     if seq > config.audio_context_length {
