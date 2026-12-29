@@ -795,7 +795,9 @@ The largest lead that flipped grew from 1.24 to 3.12 nats, one position, which i
 llama.cpp's own CUDA run has. The layer check passes with the CPU side rounding per 64
 (worst 1.07e-4), as do the cached steps, written text, and rounded prompts read in
 pieces. Reading the wrong scale, or half of each group, fails
-`rounded_products_are_those_of_the_same_rounding_in_f64`. AMD cards keep 32.
+`rounded_products_are_those_of_the_same_rounding_in_f64`. AMD cards keep 32, and
+on an RX 6600M the logits of a 1,024-token prompt and of 8 written tokens are those of
+ed62332 to the bit, on Vulkan and on ROCm.
 
 Vulkan with tensor cores does not round.
 
