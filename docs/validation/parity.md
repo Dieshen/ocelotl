@@ -1249,6 +1249,25 @@ again. It is a selection, so the contract is exact.
 - **Not covered**: averaging the network's 10 ms outputs to 80 ms frames, probabilities
   from the real network, and how much the order of the cache matters to it.
 
+## Sortformer Front End
+
+`sortformer::audio` shares `audio::nemo`, from pre-emphasis to the log, with Parakeet.
+Its padding, frame count and filterbank are its own, and nothing is normalized.
+
+- **Against NVIDIA's code, default-on** (`crates/models/tests/sortformer_front_end.rs`):
+  NeMo's `FilterbankFeatures` with the model file's filterbank, on eight pieces of the
+  recordings in `fixtures/asr`. Frame counts must be equal.
+- **Bound**: NeMo works in f32, ocelotl in f64 up to the log. Each value has its own limit,
+  from the precision of f32, the level of its frame and its energy. The derivation is on
+  `allowed` in the test, and was written before the values were compared. Observed: at most
+  0.32 of it. The largest difference is `3.4e-4`, in a band near the log guard.
+- **Tripwires**: reflection for silence, one frame more, the f32 Slaney table for the file's,
+  pre-emphasis after padding, a periodic window, and normalization each fail. The smallest
+  of them, the f32 table, is 860 times over its limit.
+- **Parakeet did not move**: its features are bit for bit the same as before the code was
+  shared, on the three recordings in `fixtures/asr`, on one thread and on eight.
+- **Not covered**: audio that arrives in chunks.
+
 ## Parakeet Mel Frontend, f64 FFT
 
 The frontend's per-frame transform is a 512-point radix-2 FFT in f64 instead of
