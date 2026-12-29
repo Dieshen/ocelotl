@@ -781,6 +781,22 @@ passes with the CPU side rounding too (worst 7.2e-5). On the laptop, at b64cbb0,
 902 written tokens against rounded whole passes: error median 1.7e-4, worst
 6.4e-3, another top token in 8.
 
+**One input scale for 64 values on CUDA** (2026-12-29, commit 0b7f073), in place of
+32, for speed. An earlier probe, a build that was not committed, put the mean KLD
+against the original at 0.1305, where 32 gave 0.1302. The gate against llama.cpp's
+CPU passes on the RTX 4080 Laptop:
+
+| Q4_K_M, CUDA | mean KLD | p99 KLD | max KLD | top-1 disagreements |
+|---|---|---|---|---|
+| one scale for 32 | 0.013527 | 0.129091 | 2.44 | 412 |
+| **one scale for 64** | **0.013349** | **0.126898** | **1.46** | 415 of 564 allowed |
+
+The largest lead that flipped grew from 1.24 to 3.12 nats, one position, which is what
+llama.cpp's own CUDA run has. The layer check passes with the CPU side rounding per 64
+(worst 1.07e-4), as do the cached steps, written text, and rounded prompts read in
+pieces. Reading the wrong scale, or half of each group, fails
+`rounded_products_are_those_of_the_same_rounding_in_f64`. AMD cards keep 32.
+
 Vulkan with tensor cores does not round.
 
 **Rows that stop early** (2026-12-28, commit baf675d). The last 18 of the 42

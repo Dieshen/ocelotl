@@ -172,7 +172,8 @@ impl CubeClKernelBackend {
     }
 
     /// Whether products of many rows with this weight round both to signed bytes:
-    /// the inputs with one scale per 64 values on CUDA and per 32 elsewhere, the weights with one per 256.
+    /// the inputs with one scale per 64 values on CUDA and per 32 elsewhere, the
+    /// weights with one per 256.
     pub fn rounds_inputs(&self, weight: &DeviceLinear) -> bool {
         weight
             .backend_data::<PackedWeight>()

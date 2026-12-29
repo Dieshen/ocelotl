@@ -48,6 +48,8 @@ versions may make breaking changes.
   devices with an integer dot instruction and no tensor cores. That is about 1.2 times
   as fast on an RTX 4080 SUPER, and 10 to 12 times on an RX 6600M. It costs a little
   accuracy; see `docs/validation/parity.md`. Q8_0 files are not rounded.
+- Gemma4 Q4_K_M prompts on CUDA: 6,150 to 6,620 tokens/s on an RTX 4080 Laptop, about
+  0.76 of llama.cpp's speed. Rounded inputs share a scale by 64 values there, not 32.
 - `Gemma4DeviceModel::extend_best` finds the `k` most likely tokens on the device, and
   `ocelotl_runtime::sample_best` draws one of them with top-p and a temperature. With 40
   tokens it writes within about 1% of the speed of `extend_top`. Requests with a
