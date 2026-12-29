@@ -45,6 +45,45 @@ which agree, and one on Vulkan; llama.cpp not measured):
   buffer that a token's launches share (805029e). CUDA and Vulkan are as fast as before.
 - At most 5.26 GB of the card's memory was in use at 805029e.
 
+### Kernels for one row
+
+*2026-12-28 and 29.* Three kernels that a written token runs were rewritten: the product with packed weights
+(a0ca367), the RMS norm of one row (80a2d10) and the attention of a few rows (a43307f). The numbers above are
+from before.
+
+RX 6600M 8 GB, ROCm 7.2.4 and RADV, Q4_K_M, tokens/s. llama.cpp is 7b923e6 with flash attention. The last two
+columns are two rounds taking turns with it, the others single runs of 60 s:
+
+| after | Vulkan, before | products | norm | **attention** | llama.cpp, Vulkan |
+|---|---:|---:|---:|---:|---:|
+| 128 | 30.4 | 37.7 | 43.4 | **47.1, 47.2** | 57.1, 57.2 |
+| 1,024 | 28.7 | 35.1 | 40.0 | **46.1, 45.7** | 55.9, 55.9 |
+| 4,096 | 25.4 | 30.3 | 33.6 | 43.7 (one run) | |
+
+| after | ROCm, before | products | norm | **attention** |
+|---|---:|---:|---:|---:|
+| 128 | 25.1 | 38.7 | 43.6 | **45.5, 44.5** |
+| 1,024 | 24.2 | 36.5 | 40.9 | **44.5, 44.4** |
+| 4,096 | 22.2 | 32.0 | 35.5 | 42.3 (one run) |
+
+RTX 4080 Laptop 12 GB, CUDA 13.0, three rounds taking turns, average tokens/s:
+
+| after | before (421ad97) | products (a0ca367) |
+|---|---:|---:|
+| 128 | 50.8 | **64.1** |
+| 1,024 | 48.8 | **60.8** |
+
+The norm and the attention were timed there only together, and in a development build that also replays a
+recorded token and finds the top token on the device: 84.3 to 92.3 after 128, 79.3 to 91.1 after 1,024.
+
+- **How a kernel reads mattered more than how much it computes.** Attention gave each thread a key of its own, so
+  threads side by side read 4 KB apart. With 32 threads along one key, a head of 512 over 1,024 keys went from 187
+  to 30 us on Vulkan, and on CUDA from 74 to about 34.
+- The products load 16 bytes at a time, and one workgroup computes four outputs.
+- The one-row norm has 512 threads where it had 64: 16.5 to 3.9 us on Vulkan. On CUDA no gain was seen.
+- A benchmark that multiplies by the same matrix again and again reads it from the card's cache. Give every
+  product a matrix of its own.
+
 ## Prompts
 
 | 1,024-token prompt, Q4_K_M | average tokens/s | over |
@@ -137,7 +176,7 @@ timed again beside them, and flash attention may make it faster, as it does on C
 - f16 in place of f32 in that kernel gave 501 and 549, too little for a second rounding.
 - A 4,096-token prompt into an empty cache went from 36.4 to 3.9 s on Vulkan and from 62.9 to 5.3 s on ROCm,
   one pass each. That test's peak memory on ROCm fell from 7.4 to 5.4 GB; on Vulkan it stayed at 5.1.
-- Writing is as fast as before: a token's products are not rounded and have their own kernel.
+- Writing did not change with that: a token's products are not rounded and have their own kernel.
 - On ROCm, `gemma4_device_cache` runs out of memory if its three tests share a process, before this change too.
   Run them one at a time.
 

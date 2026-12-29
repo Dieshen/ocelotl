@@ -17,15 +17,33 @@ use ocelotl_models::gemma::{Gemma4Config, load_gemma4_text_model_from_gguf};
 const TOKENS: usize = 1024;
 const STEADY_SECONDS: f64 = 60.0;
 
-#[test]
-#[ignore = "needs an idle GPU and the pinned Q4_K_M Gemma4 GGUF"]
-fn gemma4_device_prefill_timing() {
+fn model() -> Gemma4DeviceModel {
     let path = std::env::var("OCELOTL_GEMMA4_GGUF_PATH").expect("GGUF path");
     let mut config = Gemma4Config::try_from(&inspect_gguf(path.as_ref()).unwrap()).unwrap();
     config.multimodal = false;
     let cpu = std::sync::Arc::new(CpuKernelBackend::scalar());
     let model = load_gemma4_text_model_from_gguf(&path, config, cpu).unwrap();
-    let model = Gemma4DeviceModel::place(model, CubeClKernelBackend::new_gpu(0)).unwrap();
+    Gemma4DeviceModel::place(model, CubeClKernelBackend::new_gpu(0)).unwrap()
+}
+
+/// Where a written token goes: a text of one token takes the same path as one
+/// written after a prompt, with the shortest possible attention. If "queue
+/// layers" takes most of it, the GPU is waiting to be told what to do.
+#[test]
+#[ignore = "needs an idle GPU and the pinned Q4_K_M Gemma4 GGUF"]
+fn written_token_stages() {
+    let model = model();
+    let token = [TokenId(2)];
+    for _ in 0..200 {
+        model.prefill(&token).unwrap();
+    }
+    stage_times(&model, &token, 500);
+}
+
+#[test]
+#[ignore = "needs an idle GPU and the pinned Q4_K_M Gemma4 GGUF"]
+fn gemma4_device_prefill_timing() {
+    let model = model();
     // Ordinary vocabulary, no repeats, as llama-bench's random tokens.
     let tokens: Vec<TokenId> = (0..TOKENS)
         .map(|i| TokenId(if i == 0 { 2 } else { 1000 + 97 * i as u32 }))
@@ -35,7 +53,7 @@ fn gemma4_device_prefill_timing() {
     let started = Instant::now();
     let want = model.prefill(&tokens).unwrap();
     println!("first pass: {:.3} s", started.elapsed().as_secs_f64());
-    stage_times(&model, &tokens);
+    stage_times(&model, &tokens, 9);
     // Long enough to include slow spells: a deep Vulkan queue runs fast for about
     // ten seconds and then many times slower on an RTX 4080 SUPER.
     let started = Instant::now();
@@ -69,7 +87,7 @@ fn gemma4_device_prefill_timing() {
 
 /// Where a pass goes: median milliseconds of each stage, waiting for the GPU
 /// after each one, so the stages can add up to slightly more than a real pass.
-fn stage_times(model: &Gemma4DeviceModel, tokens: &[TokenId]) {
+fn stage_times(model: &Gemma4DeviceModel, tokens: &[TokenId], passes: usize) {
     let fence = model.backend().upload(&[1.0; 16]).unwrap();
     let wait = || {
         model.backend().scale_inplace_d(&fence, 1.0).unwrap();
@@ -77,7 +95,7 @@ fn stage_times(model: &Gemma4DeviceModel, tokens: &[TokenId]) {
     };
     let layers = model.config().block_count;
     let mut stages: [Vec<f64>; 4] = Default::default();
-    for _ in 0..9 {
+    for _ in 0..passes {
         let mut lap = Instant::now();
         let mut stage = 0;
         let mut mark = || {
@@ -108,6 +126,6 @@ fn stage_times(model: &Gemma4DeviceModel, tokens: &[TokenId]) {
     let names = ["embeddings", "queue layers", "finish layers", "logits"];
     for (name, times) in names.iter().zip(&mut stages) {
         times.sort_by(f64::total_cmp);
-        println!("{name:14} {:7.1} ms", times[times.len() / 2]);
+        println!("{name:14} {:8.2} ms", times[times.len() / 2]);
     }
 }

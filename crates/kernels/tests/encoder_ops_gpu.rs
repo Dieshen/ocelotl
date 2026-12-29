@@ -78,7 +78,15 @@ fn rmsnorm_rows_matches_the_cpu() {
     let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
     // Narrower than the workgroup, off its multiples, and more rows than one
     // dispatch axis holds.
-    for (rows, hidden) in [(1, 640), (3, 40), (129, 1023), (512, 256), (70_000, 8)] {
+    for (rows, hidden) in [
+        (1, 640),
+        (1, 2560),
+        (1, 40),
+        (3, 40),
+        (129, 1023),
+        (512, 256),
+        (70_000, 8),
+    ] {
         let (x, w) = (data(rows * hidden, 1), data(hidden, 2));
         let mut want = vec![0.0; x.len()];
         cpu.rmsnorm(&x, rows, hidden, &w, 1e-6, &mut want).unwrap();
@@ -98,7 +106,13 @@ fn a_norm_with_what_follows_it_matches_the_cpu() {
     let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
     let up = |x: &[f32]| gpu.upload(x).unwrap();
     // More threads than half a row has values, and heads of one position.
-    for (positions, heads, hidden) in [(1, 8, 256), (5, 2, 512), (33, 3, 40), (2, 1, 1024)] {
+    for (positions, heads, hidden) in [
+        (1, 1, 2560),
+        (1, 8, 256),
+        (5, 2, 512),
+        (33, 3, 40),
+        (2, 1, 1024),
+    ] {
         let rows = positions * heads;
         let what = format!("{positions} positions, {heads} heads of {hidden}");
         let (x, w) = (data(rows * hidden, 1), data(hidden, 2));
@@ -366,21 +380,24 @@ fn attention_full_matches_the_cpu() {
 #[ignore = "needs a GPU"]
 fn attention_after_a_past_matches_the_cpu() {
     let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
-    let (q_heads, kv_heads, head_dim, spare) = (8, 2, 256, 30);
-    let (qd, kd) = (q_heads * head_dim, kv_heads * head_dim);
-    for (past, rows) in [
-        (0, 1),
-        (1, 1),
-        (63, 1),
-        (64, 1),
-        (200, 1),
-        (700, 1),
-        (300, 3),
-        (511, 4),
-        (5, 70),
-        (64, 64),
-        (100, 131),
+    let (q_heads, kv_heads, spare) = (8, 2, 30);
+    for (past, rows, head_dim) in [
+        (0, 1, 256),
+        (1, 1, 256),
+        (63, 1, 256),
+        (64, 1, 256),
+        (200, 1, 256),
+        (700, 1, 256),
+        (300, 3, 256),
+        (511, 4, 256),
+        (5, 70, 256),
+        (64, 64, 256),
+        (100, 131, 256),
+        (127, 1, 512),
+        (300, 2, 512),
+        (130, 1, 40),
     ] {
+        let (qd, kd) = (q_heads * head_dim, kv_heads * head_dim);
         let total = past + rows;
         let (q, k, v) = (
             data(rows * qd, 9),
@@ -410,7 +427,7 @@ fn attention_after_a_past_matches_the_cpu() {
             let (q, k, v) = (gpu.upload(&q).unwrap(), cache(&k), cache(&v));
             gpu.attention_full_d(&q, &k, &v, &spans, shape, &out)
                 .unwrap();
-            let what = format!("past {past} rows {rows} window {window:?}");
+            let what = format!("past {past} rows {rows} heads of {head_dim} window {window:?}");
             assert_close(&what, &out.to_host_owned().unwrap(), &want);
             let other = gpu.text_spans_after(rows, past + 1).unwrap();
             assert!(
