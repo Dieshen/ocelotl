@@ -14,6 +14,7 @@ use ocelotl_core::Result;
 
 use super::Client;
 use super::decoder_ops::{cell_count, cell_dim};
+use super::dispatch::grid;
 
 /// Threads in a workgroup, and the `rows x columns` of output it computes,
 /// `inner` values of the inner dimension at a time.
@@ -164,11 +165,11 @@ pub(super) fn run_gemm_f16_workgroup(
     unsafe {
         gemm_f16_workgroup::launch_unchecked(
             client,
-            CubeCount::Static(
-                width.div_ceil(block.cols) as u32,
-                rows.div_ceil(block.rows) as u32,
-                1,
-            ),
+            grid(
+                client,
+                "linear_placed_d",
+                [width.div_ceil(block.cols), rows.div_ceil(block.rows), 1],
+            )?,
             CubeDim::new_1d(block.threads),
             BufferArg::from_raw_parts(x, rows * k),
             BufferArg::from_raw_parts(w, width * k),

@@ -15,6 +15,7 @@ use ocelotl_core::Result;
 
 use super::Client;
 use super::decoder_ops::{cell_count, cell_dim};
+use super::dispatch::grid;
 use super::packed_linear::{byte_of, group_scale_and_min, half_from_bits, signed_byte, word_at};
 
 type Handle = cubecl::server::Handle;
@@ -404,20 +405,25 @@ pub(super) fn run_gemm_i8(
     x: Rounded,
     w: Rounded,
     (rows, k, width): (usize, usize, usize),
-) -> Handle {
+) -> Result<Handle> {
     let out = client.empty(rows * width * size_of::<f32>());
     // A short input gets a block no taller than it needs.
     let row_planes = rows.div_ceil(ROW_TILES * TILE_ROWS).min(2);
+    let groups = grid(
+        client,
+        "linear_i8",
+        [
+            width.div_ceil(COL_PLANES * COL_TILES * TILE_COLS),
+            rows.div_ceil(row_planes * ROW_TILES * TILE_ROWS),
+            1,
+        ],
+    )?;
     // SAFETY: the lengths are the allocated ones, and the kernel bounds every
     // row and column it reads or writes.
     unsafe {
         gemm_i8::launch_unchecked(
             client,
-            CubeCount::Static(
-                width.div_ceil(COL_PLANES * COL_TILES * TILE_COLS) as u32,
-                rows.div_ceil(row_planes * ROW_TILES * TILE_ROWS) as u32,
-                1,
-            ),
+            groups,
             CubeDim::new_1d((row_planes * COL_PLANES * PLANE) as u32),
             4,
             2,
@@ -432,5 +438,5 @@ pub(super) fn run_gemm_i8(
             row_planes,
         );
     }
-    out
+    Ok(out)
 }

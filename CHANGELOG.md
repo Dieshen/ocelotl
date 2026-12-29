@@ -49,6 +49,13 @@ versions may make breaking changes.
   on CUDA and 5,200 on Vulkan. Vulkan needs `VK_NV_cooperative_matrix2` for that; other
   devices keep the earlier kernel. See `docs/benchmarks/gemma4-gpu.md`.
 
+### Fixed
+
+- Parakeet on Vulkan gave empty or nonsense text, with no error, for a single window
+  over 20.45 s. Its subsampler asked for more workgroups than one axis of a dispatch
+  takes. Operations past that limit are now split, or return an error where they cannot
+  be.
+
 ### Known issues
 
 - On Vulkan a pass over a Gemma4 prompt is now and then slightly wrong, so the same prompt
