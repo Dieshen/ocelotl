@@ -1324,14 +1324,24 @@ are kept as they are.
   or block 1's, whichever is less, and block `n` of a chain `2 n` times block 1's.
 - **Observed in f32**: at most 0.03 of the limit for a block alone and 0.01 in a row. After
   all 31 blocks the furthest row is 1.9e-6 of itself from NeMo's.
-- **Observed in 8 bits, with VNNI**: the inputs are rounded too, and the furthest row ends up
-  1.5e-2 from NeMo's f32. A block alone moves as far as the same rounding moves the reference.
-  Without VNNI, Q8_0 weights give the f32 results.
+- **8 bits, with VNNI**: the inputs of Q8_0 layers are rounded too, so the reference is NeMo's
+  stages in f64 with the same rounding, and the limits are what f32 can do to that. A value
+  near the edge of a step may fall to either side, which moves its row thousands of times
+  further than f32 does. So the middle row has a limit of its own, which is 2.8e-6 for block 1
+  of the tiny encoder where the furthest row has 7.1e-3. A chain has the limits its own
+  disturbed runs give. Observed: at most 0.13 of a limit on the tiny encoder and 0.49 on the
+  released one. The limits were committed before the encoder was run against them.
+- **What 8 bits cost**, reported and not held to a limit: after all 31 blocks the furthest row
+  is 1.5e-2 from NeMo's f32, and the middle one 8.7e-3. Without VNNI, Q8_0 weights give the
+  f32 results.
 - **Tripwires**, on the tiny encoder alone: causal attention, the tanh GELU, queries, keys
   and values swapped in pairs, norms swapped or left out, another rotary base, unrotated
   keys, another epsilon and missing biases each fail. The closest is the epsilon, 1.6 times
-  over its limit; the tanh GELU is 12 times over.
-- **Not covered**: what 8 bits do to who is heard speaking, and more than one recording.
+  over its limit; the tanh GELU is 12 times over. In the 8-bit path: input scales one f16
+  unit up, kept in f32, or from 1/128; values cut toward zero; a neighbour's scale; and a
+  wrong offset. The closest is the f32 scale, 58 times over.
+- **Not covered**: the 8-bit path on a CI machine without VNNI, where the test runs the f32
+  path in its place; the AVX-VNNI encoding, as this was measured with AVX-512 VNNI; what 8 bits do to who is heard speaking, and more than one recording.
 
 ## Parakeet Mel Frontend, f64 FFT
 

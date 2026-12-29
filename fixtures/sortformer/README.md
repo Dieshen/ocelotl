@@ -119,7 +119,11 @@ OCELOTL_SORTFORMER_GGUF=MODEL.gguf OCELOTL_SORTFORMER_ENCODER=OUT \
 
 **The limits** come from NeMo's values and the weights, not from ocelotl. Each stage is run
 again in f64 with every operation disturbed by as much as f32 could round it. The furthest
-a row moves in 16 runs, as a part of the row, times two, is the limit. A second set also
-rounds the inputs of 8-bit layers to 8 bits, as ocelotl does on a CPU with VNNI.
+a row moves in 16 runs, as a part of the row, times two, is the limit.
+
+**In 8 bits.** On a CPU with VNNI ocelotl also rounds the inputs of Q8_0 layers to 8 bits. The
+stages named `rounded_` are the f64 stages with that rounding, and have limits of their own,
+for the furthest row and for the middle one. `rounded_block_` is a block on NeMo's input and
+`rounded_chain_` the blocks in a row, the last norm at the end.
 
 **Not covered:** positions that do not count from the first row given.
