@@ -24,7 +24,7 @@ pub mod whisper;
 use std::sync::Arc;
 
 pub use kv_cache::{ContiguousKvCache, PagedKvCache, PagedKvCacheAllocator};
-pub use sampling::greedy_sample;
+pub use sampling::{greedy_sample, sample_best};
 pub use scheduler::{
     ContinuousBatchScheduler, GreedyDecodeModel, ScheduledGenerationRequest,
     ScheduledGenerationResponse, SchedulerConfig, SchedulerEvent, SchedulerRequestState,

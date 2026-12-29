@@ -475,10 +475,53 @@ fn the_top_token_is_that_of_the_logits() {
     assert_eq!(replayed.replays_steps(), Ok(true));
 }
 
+/// The tokens the device keeps for a sampler are those a sort of all the logits
+/// puts first, launched and replayed.
+#[test]
+#[ignore = "needs a GPU that records and a pinned Gemma4 GGUF"]
+fn the_best_tokens_are_those_of_the_logits() {
+    const KEEP: usize = 40;
+    let model = model(true);
+    let tokens = text(700);
+    let mut all = model.new_cache(700).unwrap();
+    let mut launched = model.new_cache(700).unwrap();
+    let mut replayed = model.new_cache(700).unwrap().record_steps();
+    let mut check = |tokens: &[TokenId]| {
+        let logits = model.extend(&mut all, tokens).unwrap();
+        let mut want = logits.clone();
+        want.sort_by(|a, b| b.total_cmp(a));
+        want.truncate(KEEP);
+        for cache in [&mut launched, &mut replayed] {
+            let best = model.extend_best(cache, tokens, KEEP).unwrap();
+            // Of equals the two may take different ones, so the logits are compared.
+            let kept: Vec<f32> = best.iter().map(|(_, logit)| *logit).collect();
+            assert_eq!(kept, want);
+            let mut seen = std::collections::HashSet::new();
+            for (token, logit) in best {
+                assert_eq!(logits[token.0 as usize], logit, "{token:?}");
+                assert!(seen.insert(token.0), "{token:?} twice");
+            }
+        }
+    };
+    check(&tokens[..500]);
+    for token in tokens[500..600].chunks(1) {
+        check(token);
+    }
+    check(&tokens[600..]);
+    assert_eq!(replayed.replays_steps(), Ok(true));
+    // A refused request leaves the cache as it was.
+    let mut empty = model.new_cache(8).unwrap();
+    for keep in [0, 1025] {
+        assert!(model.extend_best(&mut empty, &tokens[..2], keep).is_err());
+        assert_eq!(empty.len(), 0);
+    }
+}
+
 /// Tokens written a second, at least `SECONDS` of steady work for each context.
 /// `OCELOTL_TIMING_CONTEXT=4096` times that one alone, on a card still cool.
 /// `OCELOTL_TIMING_REPLAY=1` replays the steps, `OCELOTL_TIMING_TOP=1` has the
-/// device pick the token.
+/// device pick the token, `OCELOTL_TIMING_BEST=40` has it keep that many for the
+/// host to pick from.
 #[test]
 #[ignore = "needs an idle GPU and the pinned Q4_K_M Gemma4 GGUF"]
 fn cached_decode_timing() {
@@ -492,6 +535,10 @@ fn cached_decode_timing() {
         let room = 512;
         let mut cache = model.new_cache(context + room).unwrap();
         let on_device = std::env::var_os("OCELOTL_TIMING_TOP").is_some();
+        let keep: Option<usize> = std::env::var("OCELOTL_TIMING_BEST")
+            .ok()
+            .map(|keep| keep.parse().expect("a number of tokens"));
+        assert!(!on_device || keep.is_none(), "one way at a time");
         let replay = std::env::var_os("OCELOTL_TIMING_REPLAY").is_some();
         if replay {
             cache = cache.record_steps();
@@ -507,7 +554,9 @@ fn cached_decode_timing() {
             }
             let step = Instant::now();
             let token = [TokenId(next as u32)];
-            next = if on_device {
+            next = if let Some(keep) = keep {
+                model.extend_best(&mut cache, &token, keep).unwrap()[0].0.0 as usize
+            } else if on_device {
                 model.extend_top(&mut cache, &token).unwrap().0.0 as usize
             } else {
                 top(&model.extend(&mut cache, &token).unwrap())

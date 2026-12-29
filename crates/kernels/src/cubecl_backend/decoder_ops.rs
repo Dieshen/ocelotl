@@ -117,6 +117,34 @@ impl CubeClKernelBackend {
         Ok(out)
     }
 
+    /// The `keep` largest of each [`TOP_GROUP`] values of `x`, for [`best_of`] to
+    /// finish on the host. All of the largest may be in one group, so each group
+    /// gives as many as are wanted of the whole.
+    pub fn group_bests_d(&self, x: &DeviceTensor, keep: usize) -> Result<DeviceTensor> {
+        const OP: &str = "group_bests_d";
+        if keep == 0 || keep > TOP_GROUP {
+            return Err(cubecl_wgpu_err(format!(
+                "{OP}: the {keep} largest of groups of {TOP_GROUP}"
+            )));
+        }
+        let groups = x.len().div_ceil(TOP_GROUP);
+        let out = self.alloc(groups * best_fields(keep))?;
+        let (x, bests) = (resident(OP, "x", x)?, resident(OP, "out", &out)?);
+        // SAFETY: both lengths are the allocated ones. Threads stop at the end of
+        // `x`, and each workgroup writes its own fields, of which there are enough.
+        unsafe {
+            group_bests_kernel::launch_unchecked(
+                &x.client,
+                grid(&x.client, OP, [groups, 1, 1])?,
+                cell_dim(),
+                BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(bests.clone_handle(), bests.len_f32),
+                keep as u32,
+            );
+        }
+        Ok(out)
+    }
+
     /// `x *= alpha`.
     pub fn scale_inplace_d(&self, x: &DeviceTensor, alpha: f32) -> Result<()> {
         let x = resident("scale_inplace_d", "x", x)?;
@@ -198,6 +226,121 @@ pub fn top_of(groups: &[f32]) -> Option<(usize, f32)> {
         }
     }
     top
+}
+
+/// What `group_bests_d` leaves for each group: the largest values in order, where in
+/// the group each is, and how many values were not finite.
+const fn best_fields(keep: usize) -> usize {
+    2 * keep + 1
+}
+
+/// The places and sizes of the `keep` largest values, from what `group_bests_d` left
+/// for the same `keep`. The largest first, and of equals the first; fewer if there
+/// are fewer. `None` if any value was not finite.
+pub fn best_of(groups: &[f32], keep: usize) -> Option<Vec<(usize, f32)>> {
+    let mut best = Vec::new();
+    for (group, fields) in groups.chunks_exact(best_fields(keep)).enumerate() {
+        let (values, rest) = fields.split_at(keep);
+        let (places, broken) = rest.split_at(keep);
+        if broken[0] != 0.0 {
+            return None;
+        }
+        best.extend(
+            places
+                .iter()
+                .zip(values)
+                .filter(|(place, _)| **place >= 0.0)
+                .map(|(place, value)| (group * TOP_GROUP + *place as usize, *value)),
+        );
+    }
+    best.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    best.truncate(keep);
+    Some(best)
+}
+
+/// A workgroup for each [`TOP_GROUP`] values, which it sorts: a bitonic sort in the
+/// form whose exchanges all go one way. A place is -1 past the end of `x`.
+#[cube(launch_unchecked)]
+fn group_bests_kernel(x: &[f32], out: &mut [f32], keep: u32) {
+    let threads = comptime!(ELEMENT_THREADS as usize);
+    let tid = UNIT_POS as usize;
+    let first = CUBE_POS_X as usize * TOP_GROUP;
+    let mut values = Shared::<[f32]>::new_slice(TOP_GROUP);
+    let mut places = Shared::<[u32]>::new_slice(TOP_GROUP);
+    let mut faults = Shared::<[u32]>::new_slice(threads);
+    let mut broken = 0u32;
+    #[unroll]
+    for step in 0..TOP_GROUP / ELEMENT_THREADS as usize {
+        let at = step * threads + tid;
+        let mut value = f32::new(f32::MIN);
+        if first + at < x.len() {
+            let read = x[first + at];
+            // False for a NaN too, which has no place in an order.
+            if read.abs() <= f32::new(f32::MAX) {
+                value = read;
+            } else {
+                broken += 1;
+            }
+        }
+        values[at] = value;
+        places[at] = at as u32;
+    }
+    faults[tid] = broken;
+    sync_cube();
+    // From the built-in: a counter that starts as a constant cannot change.
+    let mut sorted = CUBE_DIM as usize / threads;
+    while sorted < TOP_GROUP {
+        let mut gap = sorted;
+        while gap > 0 {
+            #[unroll]
+            for step in 0..TOP_GROUP / 2 / ELEMENT_THREADS as usize {
+                let pair = step * threads + tid;
+                let block = pair / gap * 2 * gap;
+                let offset = pair % gap;
+                let a = block + offset;
+                // Two sorted runs meet end to end first.
+                let b = select(gap == sorted, block + 2 * gap - 1 - offset, a + gap);
+                let (left, right) = (values[a], values[b]);
+                let (left_at, right_at) = (places[a], places[b]);
+                if right > left || (right == left && right_at < left_at) {
+                    values[a] = right;
+                    values[b] = left;
+                    places[a] = right_at;
+                    places[b] = left_at;
+                }
+            }
+            sync_cube();
+            gap /= 2;
+        }
+        sorted *= 2;
+    }
+    let mut half = CUBE_DIM as usize / 2;
+    while half > 0 {
+        if tid < half {
+            let other = faults[tid + half];
+            faults[tid] += other;
+        }
+        sync_cube();
+        half /= 2;
+    }
+    let keep = keep as usize;
+    let here = CUBE_POS_X as usize * (2 * keep + 1);
+    #[unroll]
+    for step in 0..TOP_GROUP / ELEMENT_THREADS as usize {
+        let at = step * threads + tid;
+        if at < keep {
+            let place = places[at];
+            out[here + at] = values[at];
+            out[here + keep + at] = select(
+                first + (place as usize) < x.len(),
+                f32::cast_from(place),
+                f32::new(-1.0),
+            );
+        }
+    }
+    if tid == 0 {
+        out[here + 2 * keep] = f32::cast_from(faults[0]);
+    }
 }
 
 /// A workgroup for each [`TOP_GROUP`] values. Places in a group are small enough
