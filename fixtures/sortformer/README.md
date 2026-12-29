@@ -1,8 +1,8 @@
 # Sortformer fixtures
 
-Two sets, each with the script that made it: the [speaker cache](#speaker-cache) and the
-[front end](#front-end). Tests and CI read the results and never run the scripts. There are
-no model weights here.
+Three sets, each with the script that made it: the [speaker cache](#speaker-cache), the
+[front end](#front-end) and the [encoder](#encoder). Tests and CI read the results and never
+run the scripts. There are no weights of the released model here.
 
 ## Speaker cache
 
@@ -85,3 +85,45 @@ window, one sample either side of ten frames, a second of speech, and half a sec
 
 **Not covered:** audio that arrives in chunks, and whether the filterbank inside the
 `.nemo` file is the same one.
+
+## Encoder
+
+A tiny encoder with random weights, and what NVIDIA's own code makes of it:
+`encoder.i8` holds the weights, `encoder.f32` the input and every stage, and `encoder.json`
+says how they are laid out and how far from them a right answer may be. The tests in
+`crates/models/src/sortformer/encoder.rs` read them.
+
+It is 32 wide with 2 heads and 2 blocks, and otherwise set up as the released model is. The
+weights are whole numbers times a power of two, so Q8_0 holds them exactly. Its 53 frames
+do not fill the last row of 8.
+
+`generate_encoder.py` runs NeMo's `TransformerEncoder`, unmodified and in f32, at the same
+commit, licence and PyTorch version as above, on stand-ins for the imports it does not use
+here. To run it again, put these files of NeMo's in one folder: `transformer_encoder.py`,
+`transformer_encoder_utils.py`, `multi_head_attention.py`, `subsampling.py` and
+`features.py`. The script checks their SHA-256.
+
+```sh
+pip install torch==2.16.0 numpy
+python -I fixtures/sortformer/generate_encoder.py FOLDER
+```
+
+Given the released model and a recording as well, it writes the same for the real encoder,
+with its Q8_0 weights widened to f32. The opt-in test reads that folder:
+
+```sh
+python -I fixtures/sortformer/generate_encoder.py FOLDER MODEL.gguf OUT fixtures/asr/parity_jfk.wav
+OCELOTL_SORTFORMER_GGUF=MODEL.gguf OCELOTL_SORTFORMER_ENCODER=OUT \
+    cargo test --release -p ocelotl-models --lib sortformer_encoder -- --ignored --nocapture
+```
+
+**The limits** come from NeMo's values and the weights, not from ocelotl. Each stage is run
+again in f64 with every operation disturbed by as much as f32 could round it. The furthest
+a row moves in 16 runs, as a part of the row, times two, is the limit.
+
+**In 8 bits.** On a CPU with VNNI ocelotl also rounds the inputs of Q8_0 layers to 8 bits. The
+stages named `rounded_` are the f64 stages with that rounding, and have limits of their own,
+for the furthest row and for the middle one. `rounded_block_` is a block on NeMo's input and
+`rounded_chain_` the blocks in a row, the last norm at the end.
+
+**Not covered:** positions that do not count from the first row given.

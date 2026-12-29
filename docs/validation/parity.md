@@ -1311,7 +1311,41 @@ are kept as they are.
   own reading of the tensor it is named after, bit for bit. The filterbank equals the one
   the front end is tested with. The four tensors of the activity head are for training, and
   are checked but not kept.
-- **Not covered**: running the network.
+
+## Sortformer Encoder
+
+`sortformer::encoder` runs the 31 blocks on the CPU. The reference is NeMo's own
+`TransformerEncoder` in f32, on the same weights.
+
+- **Tiny encoder, default-on**: random weights, two blocks, every stage held to NeMo's
+  values on each CPU path, with the weights in f32 and in Q8_0. It is put together by the
+  code that loads the released one, so a swap there fails too.
+- **Released model, opt-in** (`OCELOTL_SORTFORMER_GGUF` and `OCELOTL_SORTFORMER_ENCODER`,
+  made as `fixtures/sortformer/README.md` says): all 31 blocks on 11 s of speech, each alone
+  on NeMo's input and all in a row.
+- **Bound**: what f32 rounding can do to a row, worked out from the reference alone before
+  the encoder was written: 2.3e-5 of the row for block 1. A block alone may use its own limit
+  or block 1's, whichever is less, and block `n` of a chain `2 n` times block 1's.
+- **Observed in f32**: at most 0.03 of the limit for a block alone and 0.01 in a row. After
+  all 31 blocks the furthest row is 1.9e-6 of itself from NeMo's.
+- **8 bits, with VNNI**: the inputs of Q8_0 layers are rounded too, so the reference is NeMo's
+  stages in f64 with the same rounding, and the limits are what f32 can do to that. A value
+  near the edge of a step may fall to either side, which moves its row thousands of times
+  further than f32 does. So the middle row has a limit of its own, which is 2.8e-6 for block 1
+  of the tiny encoder where the furthest row has 7.1e-3. A chain has the limits its own
+  disturbed runs give. Observed: at most 0.13 of a limit on the tiny encoder and 0.49 on the
+  released one. The limits were committed before the encoder was run against them.
+- **What 8 bits cost**, reported and not held to a limit: after all 31 blocks the furthest row
+  is 1.5e-2 from NeMo's f32, and the middle one 8.7e-3. Without VNNI, Q8_0 weights give the
+  f32 results.
+- **Tripwires**, on the tiny encoder alone: causal attention, the tanh GELU, queries, keys
+  and values swapped in pairs, norms swapped or left out, another rotary base, unrotated
+  keys, another epsilon and missing biases each fail. The closest is the epsilon, 1.6 times
+  over its limit; the tanh GELU is 12 times over. In the 8-bit path: input scales one f16
+  unit up, kept in f32, or from 1/128; values cut toward zero; a neighbour's scale; and a
+  wrong offset. The closest is the f32 scale, 58 times over.
+- **Not covered**: the 8-bit path on a CI machine without VNNI, where the test runs the f32
+  path in its place; the AVX-VNNI encoding, as this was measured with AVX-512 VNNI; what 8 bits do to who is heard speaking, and more than one recording.
 
 ## Parakeet Mel Frontend, f64 FFT
 

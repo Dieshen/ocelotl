@@ -1,8 +1,9 @@
 //! Sortformer (NVIDIA) speaker diarization: who spoke when.
 //!
-//! Two ends of it are here: what the network hears, and which earlier frames it is
-//! given again. Of the network between them there are only the weights.
+//! Here are what the network hears, its encoder, and which earlier frames it is given
+//! again. What turns the encoder's rows into speakers is not here yet.
 
 pub mod audio;
+pub mod encoder;
 pub mod speaker_cache;
 pub mod weights;
