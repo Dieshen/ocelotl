@@ -1274,6 +1274,21 @@ Its padding, frame count and filterbank are its own, and nothing is normalized.
   shared, on the three recordings in `fixtures/asr`, on one thread and on eight.
 - **Not covered**: audio that arrives in chunks.
 
+## Sortformer Weights
+
+`sortformer::weights` reads `Nemotron-3-Diarization` from its GGUF. Q8_0 linears stay in
+8 bits. One matrix makes queries, keys and values; it is split by rows, so its 8-bit blocks
+are kept as they are.
+
+- **Header, default-on**: all 360 tensors must be there by name, shape and type, with no
+  others, and 32 settings must have the values the code is written for. Nine changed
+  headers are each refused, and the error names what is wrong.
+- **Real file, opt-in** (`OCELOTL_SORTFORMER_GGUF`): every weight kept equals the loader's
+  own reading of the tensor it is named after, bit for bit. The filterbank equals the one
+  the front end is tested with. The four tensors of the activity head are for training, and
+  are checked but not kept.
+- **Not covered**: running the network.
+
 ## Parakeet Mel Frontend, f64 FFT
 
 The frontend's per-frame transform is a 512-point radix-2 FFT in f64 instead of
