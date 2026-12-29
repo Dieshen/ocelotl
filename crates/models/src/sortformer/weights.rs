@@ -60,12 +60,16 @@ pub struct Block {
     pub contract: Affine,
 }
 
-/// The upsampler's convolution.
+/// What turns the encoder's rows into speakers, which [`super::head`] runs.
 #[derive(Debug, Clone)]
-pub struct Upsample {
-    /// `[FRAMES_PER_ROW * HEAD_WIDTH][HEAD_WIDTH][UPSAMPLE_KERNEL]`
-    pub weight: Vec<f32>,
-    pub bias: Vec<f32>,
+pub struct Head {
+    /// From the encoder's width to the head's.
+    pub project: Affine,
+    /// From [`UPSAMPLE_KERNEL`] rows end to end, the earliest first, to
+    /// [`FRAMES_PER_ROW`] rows. In the file it is a convolution.
+    pub upsample: Affine,
+    pub hidden: Affine,
+    pub speakers: Affine,
 }
 
 /// The encoder, which [`super::encoder`] runs.
@@ -87,10 +91,7 @@ pub struct SortformerWeights {
     /// The row that stands for silence in the speaker cache.
     pub silence: Vec<f32>,
     pub encoder: Encoder,
-    pub to_head: Affine,
-    pub upsample: Upsample,
-    pub hidden: Affine,
-    pub speakers: Affine,
+    pub head: Head,
 }
 
 impl SortformerWeights {
@@ -108,13 +109,7 @@ impl SortformerWeights {
             filterbank: file.take("preprocessor.fb")?.into_f32(),
             silence: file.take("learnable_sil_emb")?.into_f32(),
             encoder: file.encoder(EncoderSize::RELEASED)?,
-            to_head: file.affine("encoder_proj", WIDTH, HEAD_WIDTH)?,
-            upsample: Upsample {
-                weight: file.take("subpixel_upsample.weight")?.into_f32(),
-                bias: file.take("subpixel_upsample.bias")?.into_f32(),
-            },
-            hidden: file.affine("head.first_hidden_to_hidden", HEAD_WIDTH, HEAD_WIDTH)?,
-            speakers: file.affine("head.single_hidden_to_spks", HEAD_WIDTH, SPEAKERS)?,
+            head: file.head(HeadSize::RELEASED)?,
         };
         match file.0.keys().next() {
             None => Ok(weights),
@@ -140,6 +135,22 @@ impl EncoderSize {
         heads: HEADS,
         feed_forward: FEED_FORWARD,
         blocks: BLOCKS,
+    };
+}
+
+/// The same for the head.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HeadSize {
+    pub width: usize,
+    pub inner: usize,
+    pub speakers: usize,
+}
+
+impl HeadSize {
+    const RELEASED: Self = Self {
+        width: WIDTH,
+        inner: HEAD_WIDTH,
+        speakers: SPEAKERS,
     };
 }
 
@@ -183,6 +194,26 @@ impl Tensors {
         })
     }
 
+    /// Apart from `from_gguf` for the same reason as [`Self::encoder`].
+    pub(super) fn head(&mut self, size: HeadSize) -> Result<Head> {
+        let inner = size.inner;
+        let kernel = self.take("subpixel_upsample.weight")?.into_f32();
+        let upsample = PackedLinear::new(
+            &by_row_then_value(&kernel, inner),
+            UPSAMPLE_KERNEL * inner,
+            FRAMES_PER_ROW * inner,
+        )?;
+        Ok(Head {
+            project: self.affine("encoder_proj", size.width, inner)?,
+            upsample: Affine {
+                weight: upsample,
+                bias: self.take("subpixel_upsample.bias")?.into_f32(),
+            },
+            hidden: self.affine("head.first_hidden_to_hidden", inner, inner)?,
+            speakers: self.affine("head.single_hidden_to_spks", inner, size.speakers)?,
+        })
+    }
+
     fn norm(&mut self, name: &str) -> Result<Norm> {
         Ok(Norm {
             weight: self.take(&format!("{name}.weight"))?.into_f32(),
@@ -212,6 +243,20 @@ fn split_qkv(weights: Weights) -> [Weights; 3] {
         Weights::F32(all) => thirds(&all).map(Weights::F32),
         Weights::Q8(all) => thirds(&all).map(Weights::Q8),
     }
+}
+
+/// A convolution's weights, `[output][value][row]`, as `[output][row][value]`: those of a
+/// linear layer over its rows end to end.
+fn by_row_then_value(kernel: &[f32], values: usize) -> Vec<f32> {
+    let one_output = |of: &[f32]| -> Vec<f32> {
+        (0..UPSAMPLE_KERNEL * values)
+            .map(|i| of[i % values * UPSAMPLE_KERNEL + i / values])
+            .collect()
+    };
+    kernel
+        .chunks_exact(UPSAMPLE_KERNEL * values)
+        .flat_map(one_output)
+        .collect()
 }
 
 /// A third output head, used to train the model and by nothing here.
@@ -581,20 +626,26 @@ mod tests {
         }
         same(&w.encoder.final_norm.weight, "encoder.final_norm.weight");
         same(&w.encoder.final_norm.bias, "encoder.final_norm.bias");
-        same(&w.to_head.weight.to_out_by_in(), "encoder_proj.weight");
-        same(&w.to_head.bias, "encoder_proj.bias");
-        same(&w.upsample.weight, "subpixel_upsample.weight");
-        same(&w.upsample.bias, "subpixel_upsample.bias");
+        same(&w.head.project.weight.to_out_by_in(), "encoder_proj.weight");
+        same(&w.head.project.bias, "encoder_proj.bias");
+        // Back to a convolution: output, value, row.
+        let rows = w.head.upsample.weight.to_out_by_in();
+        let kernel: Vec<f32> = rows
+            .chunks_exact(3 * 192)
+            .flat_map(|of| (0..3 * 192).map(|i| of[i % 3 * 192 + i / 3]))
+            .collect();
+        same(&kernel, "subpixel_upsample.weight");
+        same(&w.head.upsample.bias, "subpixel_upsample.bias");
         same(
-            &w.hidden.weight.to_out_by_in(),
+            &w.head.hidden.weight.to_out_by_in(),
             "head.first_hidden_to_hidden.weight",
         );
-        same(&w.hidden.bias, "head.first_hidden_to_hidden.bias");
+        same(&w.head.hidden.bias, "head.first_hidden_to_hidden.bias");
         same(
-            &w.speakers.weight.to_out_by_in(),
+            &w.head.speakers.weight.to_out_by_in(),
             "head.single_hidden_to_spks.weight",
         );
-        same(&w.speakers.bias, "head.single_hidden_to_spks.bias");
+        same(&w.head.speakers.bias, "head.single_hidden_to_spks.bias");
         // All but the activity head, which only training reads.
         assert_eq!(seen, 360 - 4);
     }
