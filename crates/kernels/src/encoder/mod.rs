@@ -4,7 +4,7 @@
 //! These sit beside the general kernels and do not replace them. The general
 //! ones are held to bit-exact agreement with other implementations; here
 //! attention and SiLU use a vectorized `exp` and agree within a few ulp.
-//! RMSNorm, RoPE and GELU return exactly what the general kernels return.
+//! The norms, RoPE and both GELUs return exactly what the general kernels return.
 //!
 //! Every stage splits by row over the backend's pool. Wrap a whole forward in
 //! [`CpuKernelBackend::install`] so the stages do not each wake the pool from
@@ -149,6 +149,37 @@ impl CpuKernelBackend {
                 .expect("shapes were validated above");
         });
         Ok(())
+    }
+
+    /// [`crate::layer_norm_scalar`] over the pool, bit for bit.
+    pub fn layer_norm_rows(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        bias: &[f32],
+        epsilon: f32,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let hidden = weight.len();
+        if hidden == 0 || bias.len() != hidden || x.len() != out.len() || x.len() % hidden != 0 {
+            return Err(kernel_err(format!(
+                "layer_norm_rows: x={}, out={}, weight={hidden} and bias={} do not fit",
+                x.len(),
+                out.len(),
+                bias.len()
+            )));
+        }
+        self.for_row_blocks(out, hidden, |row, chunk| {
+            let x = &x[row * hidden..][..chunk.len()];
+            let rows = chunk.len() / hidden;
+            crate::layer_norm_scalar(x, rows, hidden, weight, bias, epsilon, chunk);
+        });
+        Ok(())
+    }
+
+    /// [`crate::activation::gelu_erf_inplace`] over the pool.
+    pub fn gelu_erf_rows(&self, x: &mut [f32]) {
+        self.for_row_blocks(x, 1, |_, chunk| crate::activation::gelu_erf_inplace(chunk));
     }
 
     /// Rotate `[rows][heads * head_dim]` in place, row `i` at position `i`.
@@ -665,6 +696,44 @@ mod tests {
                 b.attention_texts(&q, &k, &v, short, shape(rows), &mut got)
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn layer_norm_and_gelu_erf_are_bit_identical_to_the_general_kernels() {
+        // Past MIN_PARALLEL_VALUES, so that the pool is used.
+        let (rows, hidden) = (70, 256);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let wave = |n: usize, f: f32| {
+            (0..n)
+                .map(|i| (i as f32 * f).sin() * 3.0)
+                .collect::<Vec<_>>()
+        };
+        let x = wave(rows * hidden, 0.37);
+        let (weight, bias) = (wave(hidden, 0.11), wave(hidden, 0.23));
+        let mut norm = vec![0.0; x.len()];
+        crate::layer_norm_scalar(&x, rows, hidden, &weight, &bias, 1e-5, &mut norm);
+        let mut gelu = x.clone();
+        crate::activation::gelu_erf_inplace(&mut gelu);
+        for threads in [1, 4] {
+            let b =
+                CpuKernelBackend::with_mode_and_threads(CpuKernelMode::Scalar, threads).unwrap();
+            let mut got = vec![0.0; x.len()];
+            b.layer_norm_rows(&x, &weight, &bias, 1e-5, &mut got)
+                .unwrap();
+            assert!(bits(&got) == bits(&norm), "norm, {threads} threads");
+            let mut got = x.clone();
+            b.gelu_erf_rows(&mut got);
+            assert!(bits(&got) == bits(&gelu), "gelu, {threads} threads");
+            assert!(
+                b.layer_norm_rows(&x[1..], &weight, &bias, 1e-5, &mut norm.clone())
+                    .is_err()
+            );
+            assert!(
+                b.layer_norm_rows(&x, &weight, &bias[1..], 1e-5, &mut norm.clone())
+                    .is_err()
+            );
+            assert!(b.layer_norm_rows(&[], &[], &[], 1e-5, &mut []).is_err());
         }
     }
 
