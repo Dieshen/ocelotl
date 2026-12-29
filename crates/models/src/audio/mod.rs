@@ -4,13 +4,15 @@
 //! constants, framing, the log and normalization steps, and the pipeline order
 //! read off each model's reference. What lives here is the arithmetic they
 //! share, parameterized: reflect padding, the Hann window, the Slaney mel
-//! filterbank, a radix-2 FFT, and a sparse form of a filterbank.
+//! filterbank, a radix-2 FFT, a sparse form of a filterbank, and the log-mel that
+//! NVIDIA's models have in common ([`nemo`]).
 //!
 //! Every function here reproduces, bit for bit, the per-model code it replaced;
 //! the models' frontend parity numbers did not move when it was extracted.
 
 pub mod fft;
 pub mod mel;
+pub mod nemo;
 
 pub use fft::RealFftPlan;
 pub use mel::{SparseFilterbank, slaney_mel_filterbank};
