@@ -14,13 +14,14 @@
 use std::sync::Mutex;
 
 use cubecl::prelude::*;
+use cubecl_environment::bytes::Bytes;
 use ocelotl_core::Result;
 
 use super::decoder_ops::{cell_count, cell_dim};
 use super::encoder_ops::{
     Precision, RowsWeight, has_byte_dot, round_rows, run_linear_dot, run_linear_rows,
 };
-use super::int8_linear::{self, Rounded, WEIGHT_BLOCK};
+use super::int8_linear::{self, GROUP, Rounded, WEIGHT_BLOCK};
 use super::packed_rows::run_packed_rows;
 use super::{
     CmmaF16Weight, CubeClKernelBackend, WgpuDeviceBuffer, cmma_f16_fits, cubecl_wgpu_err,
@@ -103,7 +104,7 @@ impl CubeClKernelBackend {
                 data.len()
             )));
         }
-        let bytes = whole_words(data);
+        let bytes = whole_words(data.to_vec());
         let client = gpu_device().client();
         let tensor_core = self.allow_cmma && cmma_f16_fits(&client, out_features, in_features);
         let handle = client.create_from_slice(&bytes);
@@ -171,7 +172,8 @@ impl CubeClKernelBackend {
     }
 
     /// Whether products of many rows with this weight round both to signed bytes:
-    /// the inputs with one scale per 32 values, the weights with one per 256.
+    /// the inputs with one scale per 64 values on CUDA and per 32 elsewhere, the
+    /// weights with one per 256.
     pub fn rounds_inputs(&self, weight: &DeviceLinear) -> bool {
         weight
             .backend_data::<PackedWeight>()
@@ -214,7 +216,7 @@ impl CubeClKernelBackend {
     pub fn upload_packed(
         &self,
         format: PackedFormat,
-        data: &[u8],
+        data: Vec<u8>,
         values: usize,
         scale: f32,
     ) -> Result<DeviceTensor> {
@@ -229,11 +231,13 @@ impl CubeClKernelBackend {
             )));
         }
         let bytes = whole_words(data);
+        let words = bytes.len() / 4;
         let client = gpu_device().client();
         let packed = PackedWeight {
-            handle: client.create_from_slice(&bytes),
+            // Not from a slice: that copies it twice more, each time to new memory.
+            handle: client.create(Bytes::from_bytes_vec(bytes)),
             client,
-            words: bytes.len() / 4,
+            words,
             format,
             tensor_core: false,
             block_scales: None,
@@ -247,12 +251,9 @@ impl CubeClKernelBackend {
 
 /// `data` as whole `u32`s and one to spare: `packed_rows` reads four bytes from
 /// any offset.
-fn whole_words(data: &[u8]) -> Vec<u8> {
-    let len = data.len().next_multiple_of(4) + 4;
-    let mut bytes = Vec::with_capacity(len);
-    bytes.extend_from_slice(data);
-    bytes.resize(len, 0);
-    bytes
+fn whole_words(mut data: Vec<u8>) -> Vec<u8> {
+    data.resize(data.len().next_multiple_of(4) + 4, 0);
+    data
 }
 
 /// Values one thread unpacks: those of one word of nibbles.
@@ -448,11 +449,17 @@ fn run_rounded(
     out: &WgpuDeviceBuffer,
 ) -> Result<()> {
     let scales = weight.block_scales.clone().expect("a rounded weight");
-    if rounded.is_none() {
-        *rounded = Some(round_rows(x)?);
+    let client = &weight.client;
+    let tensor_cores = int8_linear::fits(client, width, k);
+    let group = if tensor_cores {
+        GROUP
+    } else {
+        crate::q8_0::QK8_0
+    };
+    if rounded.as_ref().is_none_or(|x| x.group != group) {
+        *rounded = Some(round_rows(x, group)?);
     }
     let x = rounded.clone().expect("just made");
-    let client = &weight.client;
     let bytes = int8_linear::weight_bytes(
         client,
         (weight.handle.clone(), weight.words),
@@ -461,7 +468,7 @@ fn run_rounded(
         weight.format == PackedFormat::Q6K,
     )?;
     let shape = (rows, k, width);
-    out.set_handle(if int8_linear::fits(client, width, k) {
+    out.set_handle(if tensor_cores {
         int8_linear::run_gemm_i8(client, x, bytes, shape)?
     } else {
         run_linear_dot(client, x, bytes, WEIGHT_BLOCK, shape)?

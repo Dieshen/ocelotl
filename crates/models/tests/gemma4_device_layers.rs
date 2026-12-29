@@ -66,6 +66,13 @@ fn should_round() -> bool {
         || cfg!(any(feature = "cubecl-vulkan", feature = "cubecl-hip")) && kind == GPU_F32_KIND
 }
 
+/// Inputs that share a scale.
+const INPUT_GROUP: usize = if cfg!(feature = "cubecl-cuda") {
+    64
+} else {
+    32
+};
+
 /// `values` to 8 bits and back, each `group` of them with one scale.
 fn round_to_bytes(values: &mut [f32], group: usize) {
     for group in values.chunks_exact_mut(group) {
@@ -107,7 +114,7 @@ impl ExactLinears {
             && matches!(tensor_type, GgmlTensorType::Q4K | GgmlTensorType::Q6K);
         let mut x = x.to_vec();
         if rounds {
-            round_to_bytes(&mut x, 32);
+            round_to_bytes(&mut x, INPUT_GROUP);
         }
         // One output feature per task, transposed into `out` afterwards.
         let columns: Vec<f32> = (0..outputs)

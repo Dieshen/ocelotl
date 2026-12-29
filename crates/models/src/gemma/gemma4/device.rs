@@ -653,11 +653,13 @@ impl Gemma4DeviceModel {
         let b = &self.backend;
         let past = cache.len;
         let ropes = (&cache.global_rope, &cache.window_rope);
-        let inputs = self.row_inputs(&[token], past, ropes)?;
+        let embeddings = self.token_embeddings(&[token])?;
+        let inputs = self.row_inputs(embeddings, &[token], past, ropes)?;
         let (recording, (logits, tops)) = b.record(|| {
             // The layers give this tensor new memory; the input has to keep its own.
             let hidden = b.share_d(&inputs.embeddings)?;
-            let prompt = self.prompt(&hidden, &inputs, past, 1)?;
+            let projected = self.per_layer_projection(&hidden, 1)?;
+            let prompt = self.prompt(projected, &inputs, past, 1)?;
             for index in 0..self.layers.len() {
                 let held = self.layers[index].kv_source.unwrap_or(index);
                 let kv = cache.layers[held].as_ref();
@@ -796,8 +798,12 @@ impl Gemma4DeviceModel {
         past: usize,
         ropes: (&HostRope, &HostRope),
     ) -> Result<(DeviceTensor, DevicePrompt)> {
-        let inputs = self.row_inputs(tokens, past, ropes)?;
-        let prompt = self.prompt(&inputs.embeddings, &inputs, past, tokens.len())?;
+        let rows = tokens.len();
+        let embeddings = self.token_embeddings(tokens)?;
+        // The device does this while the host gathers the per-layer embeddings.
+        let projected = self.per_layer_projection(&embeddings, rows)?;
+        let inputs = self.row_inputs(embeddings, tokens, past, ropes)?;
+        let prompt = self.prompt(projected, &inputs, past, rows)?;
         Ok((inputs.embeddings, prompt))
     }
 
@@ -810,17 +816,23 @@ impl Gemma4DeviceModel {
         )
     }
 
+    fn token_embeddings(&self, tokens: &[TokenId]) -> Result<DeviceTensor> {
+        let (scale, _) = self.embedding_scales();
+        scaled_rows(&self.backend, &self.token_embd_rows, tokens, scale)
+    }
+
     fn row_inputs(
         &self,
+        embeddings: DeviceTensor,
         tokens: &[TokenId],
         past: usize,
         (global, window): (&HostRope, &HostRope),
     ) -> Result<RowInputs> {
         let b = &self.backend;
         let rows = tokens.len();
-        let (embeddings, per_layer) = self.embedding_scales();
+        let (_, per_layer) = self.embedding_scales();
         Ok(RowInputs {
-            embeddings: scaled_rows(b, &self.token_embd_rows, tokens, embeddings)?,
+            embeddings,
             per_layer_embeddings: scaled_rows(
                 b,
                 &self.per_layer_token_embd_rows,
@@ -833,30 +845,34 @@ impl Gemma4DeviceModel {
         })
     }
 
-    /// The state every layer reads, from `inputs` and their embeddings. Starts
-    /// kernels and sends nothing, so that it can be recorded.
-    fn prompt(
-        &self,
-        embeddings: &DeviceTensor,
-        inputs: &RowInputs,
-        past: usize,
-        rows: usize,
-    ) -> Result<DevicePrompt> {
-        let cfg = &self.config;
-        let b = &self.backend;
+    /// What the token embeddings give each layer, before the per-layer embeddings
+    /// are added.
+    fn per_layer_projection(&self, embeddings: &DeviceTensor, rows: usize) -> Result<DeviceTensor> {
+        let (cfg, b) = (&self.config, &self.backend);
         let (h, epl) = (cfg.embedding_length, cfg.embedding_length_per_layer_input);
-        let width = cfg.block_count * epl;
         let projected = project(b, embeddings, rows, &self.per_layer_model_proj)?;
         b.scale_inplace_d(&projected, 1.0 / (h as f32).sqrt())?;
-        let per_layer_inputs = b.alloc(rows * width)?;
+        let normed = b.alloc(rows * cfg.block_count * epl)?;
         b.rmsnorm_rows_d(
             &projected,
             epl,
             &self.per_layer_proj_norm,
             cfg.rms_norm_eps,
-            &per_layer_inputs,
+            &normed,
         )?;
-        b.add_scale_inplace_d(
+        Ok(normed)
+    }
+
+    /// The state every layer reads, from `inputs` and their embeddings. Starts
+    /// kernels and sends nothing, so that it can be recorded.
+    fn prompt(
+        &self,
+        per_layer_inputs: DeviceTensor,
+        inputs: &RowInputs,
+        past: usize,
+        rows: usize,
+    ) -> Result<DevicePrompt> {
+        self.backend.add_scale_inplace_d(
             &per_layer_inputs,
             &inputs.per_layer_embeddings,
             1.0 / 2.0_f32.sqrt(),
@@ -1232,10 +1248,18 @@ fn scaled_rows(
     if tokens.len() <= FEW_ROWS {
         return b.upload(&scaled_values(table, tokens, scale)?);
     }
-    let mut packed = Vec::with_capacity(table.byte_len() / table.row_count() * tokens.len());
-    for token in tokens {
-        packed.extend_from_slice(table.row_bytes(token.0 as usize)?);
-    }
+    let row_len = table.byte_len() / table.row_count();
+    let len = row_len * tokens.len();
+    // `upload_packed` adds up to 7 bytes, which should not move the rest.
+    let mut packed = Vec::with_capacity(len + 7);
+    packed.resize(len, 0);
+    packed
+        .par_chunks_mut(row_len)
+        .zip(tokens)
+        .try_for_each(|(row, token)| -> Result<()> {
+            row.copy_from_slice(table.row_bytes(token.0 as usize)?);
+            Ok(())
+        })?;
     let values = tokens.len() * table.row_len();
-    b.upload_packed(row_format(table)?, &packed, values, scale)
+    b.upload_packed(row_format(table)?, packed, values, scale)
 }

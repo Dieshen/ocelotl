@@ -227,6 +227,28 @@ timed in a session of its own with a cooler card, so these are close estimates:
 **So llama.cpp reads 1.4 times and writes 1.9 times as fast.** Every other llama.cpp speed on this page is without
 flash attention, which is not its best.
 
+### A shorter start, and one input scale for 64 values
+
+*2026-12-29.* The same laptop, CUDA, Q4_K_M, a 1,024-token prompt, 60 s a run, three rounds taking turns:
+
+| average tokens/s | round 1 | round 2 | round 3 | median pass |
+|---|---:|---:|---:|---:|
+| before (ed62332) | 6,148 | 6,177 | 6,127 | 167 ms |
+| embedding rows sent without extra copies (988b57f) | 6,261 | 6,240 | 6,272 | 164 ms |
+| **and one input scale for 64 values, not 32** (0b7f073) | **6,614** | **6,615** | **6,627** | 155 ms |
+
+llama.cpp b13368 (`-fa 1`, `-ub 512`) read 8,725, 8,622 and 8,659 the same day, taking turns with ed62332, which got
+6,285, 6,118 and 6,147. **So ocelotl went from 0.71 to about 0.76 of its speed**, the second not timed in turns.
+
+- The first change gives the logits of before to the bit. The second changes them:
+  [parity.md](../validation/parity.md) has what it costs.
+- Both programs ran at the card's 80 W floor and the same clock, so power does not explain the difference.
+- Where a pass goes at ed62332 (166 ms): layers 0 to 23 take 143, the start 18, layers 24 to 41 with one row 5. In those
+  24 layers the products in bytes take over half, the two unpacked per-layer products 18 ms, turning the weights to
+  bytes 12, and the GELU gate 9.
+- Queueing the per-layer projection before the host gathers the embeddings (19bf7b4) gained nothing by itself.
+- Known and not done: the per-layer products on tensor cores saved 8 to 9 ms in a test build.
+
 ### On an AMD card, without tensor cores
 
 RX 6600M 8 GB, ROCm 7.2.4 and RADV, Linux, 2026-12-27, Q4_K_M. Two runs of 60 s for each ocelotl number,
