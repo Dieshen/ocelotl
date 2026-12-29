@@ -806,6 +806,19 @@ CUDA. The gate's logits are those of
 b64cbb0 on both, but on ROCm only in two runs of three: the first was wrong
 throughout ([known issues](../known-issues.md)).
 
+**Kernels for one row** (2026-12-29). A written token has new kernels for its
+products, norms and attention. They add in another order, so the errors below moved
+a little; the limits did not. Worst errors against whole passes:
+
+| | commit | cached steps | written text |
+|---|---|---:|---:|
+| RTX 4080 Laptop, CUDA | 1c57afc | 1.58e-5 | 4.57e-6 |
+| RX 6600M, Vulkan | a43307f | 4.6e-10 | 7.3e-10 |
+| RX 6600M, ROCm | a43307f | 2.7e-10 | 1.3e-10 |
+
+Passes over many rows keep their kernels. The gate at 7bb1a02 gives the logits of
+b64cbb0 in all 16 chunks on that AMD card, on Vulkan and on ROCm.
+
 **On an AMD card** (2026-12-24, commit 1b7c096, RX 6600, ROCm 7.2.4 and Vulkan,
 Q4_K_M). The layer check and the cached steps pass on both. The worst cached step
 is 3.2e-10 on ROCm and 4.3e-10 on Vulkan. That is far below the 1.6e-5 above,
