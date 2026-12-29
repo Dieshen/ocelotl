@@ -310,7 +310,7 @@ mod tests {
             ..good.cache
         };
         assert!(State::new(&Sizes { cache, ..good }).is_err());
-        // The tiny head knows three speakers, not eight.
+        // The tiny head knows three speakers. Rows for one would pass for three times as many.
         let about = |kind: &str| Reference::read(&fixtures(), kind).about;
         let network = Network {
             kernels: &CpuKernelBackend::scalar(),
@@ -318,7 +318,12 @@ mod tests {
             head: &tiny_head(&about("head"), false),
             silence: &[0.0; 32],
         };
-        assert!(network.run(&[0.0; 4 * 8], &good).is_err());
+        let cache = SpeakerCacheConfig {
+            speakers: 1,
+            ..good.cache
+        };
+        let error = network.run(&[0.0; 4 * 8], &Sizes { cache, ..good });
+        assert!(error.unwrap_err().to_string().contains("has 3"));
     }
 
     #[test]
