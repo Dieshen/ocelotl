@@ -110,7 +110,12 @@ impl Block {
 
 impl Affine {
     /// `out += weight * x + bias`
-    fn add_to(&self, kernels: &CpuKernelBackend, x: &[f32], out: &mut [f32]) -> Result<()> {
+    pub(super) fn add_to(
+        &self,
+        kernels: &CpuKernelBackend,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
         let mut y = vec![0.0; out.len()];
         kernels.linear_packed(x, &self.weight, &mut y)?;
         let rows = out.chunks_exact_mut(self.bias.len());
@@ -141,88 +146,18 @@ fn invalid(field: &str, values: usize, width: usize) -> OcelotlError {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
+pub(super) mod tests {
+    use std::path::PathBuf;
 
-    use ocelotl_kernels::CpuKernelMode;
-    use ocelotl_kernels::encoder::PackedLinear;
     use serde_json::Value;
 
-    use super::super::weights::{EncoderSize, SortformerWeights, Tensors};
+    use super::super::reference::{
+        Distance, Reference, backends, fixtures, in_f32, tiny_weights, warn_unless_rounded,
+    };
+    use super::super::weights::{EncoderSize, SortformerWeights};
     use super::*;
-    use crate::embedding::Weights;
-
-    /// NeMo's values for every stage, and how far from them a right answer may be.
-    struct Reference {
-        about: Value,
-        stages: Vec<(String, usize, Vec<f32>)>,
-    }
 
     impl Reference {
-        fn read(folder: &Path) -> Self {
-            let file = |kind: &str| std::fs::read(folder.join(format!("encoder.{kind}"))).unwrap();
-            let about: Value = serde_json::from_slice(&file("json")).unwrap();
-            let values = floats(&file("f32"));
-            let mut rest = values.as_slice();
-            let stages = about["stages"].as_array().unwrap().iter().map(|stage| {
-                let shape: Vec<usize> = serde_json::from_value(stage["shape"].clone()).unwrap();
-                let (values, after) = rest.split_at(shape[0] * shape[1]);
-                rest = after;
-                (
-                    stage["name"].as_str().unwrap().into(),
-                    shape[1],
-                    values.to_vec(),
-                )
-            });
-            let stages = stages.collect();
-            assert!(rest.is_empty());
-            Self { about, stages }
-        }
-
-        fn stage(&self, name: &str) -> (usize, &[f32]) {
-            let stage = self.stages.iter().find(|s| s.0 == name).expect(name);
-            (stage.1, &stage.2)
-        }
-
-        /// How far the furthest row of `got` and the middle one are from the reference, as
-        /// parts of the row.
-        fn distance(&self, name: &str, got: &[f32]) -> Distance {
-            let (width, want) = self.stage(name);
-            assert_eq!(got.len(), want.len(), "{name}");
-            let length =
-                |row: &mut dyn Iterator<Item = f64>| row.map(|x| x * x).sum::<f64>().sqrt();
-            let rows = got.chunks_exact(width).zip(want.chunks_exact(width));
-            let mut rows: Vec<f64> = rows
-                .map(|(got, want)| {
-                    let mut off = got
-                        .iter()
-                        .zip(want)
-                        .map(|(g, w)| f64::from(*g) - f64::from(*w));
-                    length(&mut off) / length(&mut want.iter().map(|w| f64::from(*w)))
-                })
-                .collect();
-            // A NaN without a sign sorts last, so it is the furthest, and fails.
-            rows.iter_mut().for_each(|d| *d = d.abs());
-            rows.sort_by(f64::total_cmp);
-            Distance {
-                furthest: rows[rows.len() - 1],
-                middle: rows[rows.len() / 2],
-            }
-        }
-
-        /// Fails if `got` is past `limit`, and returns the larger part of it used.
-        fn hold(&self, name: &str, got: &[f32], limit: Distance) -> f64 {
-            let far = self.distance(name, got);
-            let parts = [far.furthest / limit.furthest, far.middle / limit.middle];
-            let Distance { furthest, middle } = limit;
-            assert!(
-                parts.iter().all(|p| *p <= 1.0),
-                "{name}: {parts:.2?} of {furthest:.1e} for the furthest row and {middle:.1e} for the middle one"
-            );
-            parts[0].max(parts[1])
-        }
-
         /// Runs `encoder` stage by stage and as a whole, and holds each to its limit. Returns
         /// the largest parts of a limit used, by the stages around the blocks, by blocks
         /// alone, and by blocks in a row.
@@ -232,7 +167,12 @@ mod tests {
         /// are rounded to 8 bits, so are the reference's. A block alone gets its own limit,
         /// and one in a chain the limit found for the chain: attention spreads a value that
         /// falls to the other side of a step to every row, which `2 n` does not allow for.
-        fn check(&self, encoder: &Encoder, kernels: &CpuKernelBackend, rounded: bool) -> [f64; 3] {
+        fn check_encoder(
+            &self,
+            encoder: &Encoder,
+            kernels: &CpuKernelBackend,
+            rounded: bool,
+        ) -> [f64; 3] {
             let f32_limits = &self.about["limits"]["f32"];
             let limits = if rounded {
                 &self.about["limits"]["eight_bit"]
@@ -301,78 +241,10 @@ mod tests {
         }
     }
 
-    /// Of a stage from its reference, for its furthest row and its middle one.
-    #[derive(Debug, Clone, Copy)]
-    struct Distance {
-        furthest: f64,
-        middle: f64,
-    }
-
-    impl Distance {
-        /// A lone number is for the furthest row, and so for every row.
-        fn read(limit: &Value) -> Self {
-            let of = |row: &str| {
-                limit
-                    .as_f64()
-                    .unwrap_or_else(|| limit[row].as_f64().unwrap())
-            };
-            Self {
-                furthest: of("furthest"),
-                middle: of("middle"),
-            }
-        }
-
-        fn times(self, by: f64) -> Self {
-            Self {
-                furthest: self.furthest * by,
-                middle: self.middle * by,
-            }
-        }
-
-        fn or_less(self, other: Self) -> Self {
-            Self {
-                furthest: self.furthest.min(other.furthest),
-                middle: self.middle.min(other.middle),
-            }
-        }
-    }
-
-    fn floats(bytes: &[u8]) -> Vec<f32> {
-        let words = bytes.chunks_exact(4);
-        words
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-            .collect()
-    }
-
-    fn fixtures() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sortformer")
-    }
-
     /// The fixture's network, put together as the released one is. Its weights are whole
     /// numbers times a power of two, so Q8_0 holds the same values as f32.
     fn tiny(about: &Value, eight_bit: bool) -> Encoder {
-        let bytes = std::fs::read(fixtures().join("encoder.i8")).unwrap();
-        let mut rest = bytes.as_slice();
-        let mut tensors = Tensors(BTreeMap::new());
-        for tensor in about["weights"].as_array().unwrap() {
-            let shape: Vec<usize> = serde_json::from_value(tensor["shape"].clone()).unwrap();
-            let shift = tensor["shift"].as_u64().unwrap() as u16;
-            let (whole, after) = rest.split_at(shape.iter().product());
-            rest = after;
-            let weights = if eight_bit && shape.len() == 2 {
-                // 2^-shift in f16 is its exponent alone.
-                let scale = ((15 - shift) << 10).to_le_bytes();
-                let blocks = whole
-                    .chunks_exact(32)
-                    .flat_map(|q| [&scale[..], q].concat());
-                Weights::Q8(blocks.collect())
-            } else {
-                let scale = 0.5_f32.powi(shift.into());
-                Weights::F32(whole.iter().map(|b| f32::from(*b as i8) * scale).collect())
-            };
-            let name = format!("encoder.{}", tensor["name"].as_str().unwrap());
-            tensors.0.insert(name, weights);
-        }
+        let mut tensors = tiny_weights(about, "encoder", eight_bit, |n| format!("encoder.{n}"));
         let size = EncoderSize {
             bands: 4,
             width: 32,
@@ -381,44 +253,30 @@ mod tests {
             blocks: 2,
         };
         let encoder = tensors.encoder(size).unwrap();
-        assert!(rest.is_empty() && tensors.0.is_empty());
+        assert!(tensors.0.is_empty());
         encoder
     }
 
     /// The same encoder with every weight in f32.
-    fn widened(encoder: &Encoder) -> Encoder {
-        let wide = |l: &PackedLinear| {
-            PackedLinear::new(&l.to_out_by_in(), l.in_features(), l.out_features()).unwrap()
-        };
+    pub fn widened(encoder: &Encoder) -> Encoder {
         let mut encoder = encoder.clone();
-        encoder.stack = wide(&encoder.stack);
+        encoder.stack = in_f32(&encoder.stack);
         for b in &mut encoder.blocks {
             for l in [&mut b.query, &mut b.key, &mut b.value] {
-                *l = wide(l);
+                *l = in_f32(l);
             }
             for l in [&mut b.attention_out, &mut b.expand, &mut b.contract] {
-                l.weight = wide(&l.weight);
+                l.weight = in_f32(&l.weight);
             }
         }
         encoder
-    }
-
-    fn backends() -> Vec<CpuKernelBackend> {
-        let modes = [
-            CpuKernelMode::Scalar,
-            CpuKernelMode::Optimized,
-            CpuKernelMode::Avx2,
-        ];
-        // A host without AVX2 refuses the last.
-        let backends = modes.map(|m| CpuKernelBackend::with_mode_and_threads(m, 4));
-        backends.into_iter().filter_map(Result::ok).collect()
     }
 
     fn check_all(name: &str, nemo: &Reference, wide: &Encoder, eight_bit: &Encoder) {
         for kernels in backends() {
             for (weights, encoder) in [("f32", wide), ("Q8_0", eight_bit)] {
                 let rounded = weights == "Q8_0" && kernels.rounds_q8_inputs();
-                let used = nemo.check(encoder, &kernels, rounded);
+                let used = nemo.check_encoder(encoder, &kernels, rounded);
                 let mode = kernels.mode();
                 println!(
                     "{name} {weights} {mode:?}, inputs rounded {rounded}: {used:.2?} of the limits"
@@ -429,14 +287,15 @@ mod tests {
 
     #[test]
     fn a_tiny_encoder_gives_nemos_values() {
-        let nemo = Reference::read(&fixtures());
+        let nemo = Reference::read(&fixtures(), "encoder");
         let (wide, eight_bit) = (tiny(&nemo.about, false), tiny(&nemo.about, true));
+        warn_unless_rounded();
         check_all("SORTFORMER_TINY", &nemo, &wide, &eight_bit);
     }
 
     #[test]
     fn rows_that_do_not_fit_are_refused_and_none_give_none() {
-        let encoder = tiny(&Reference::read(&fixtures()).about, false);
+        let encoder = tiny(&Reference::read(&fixtures(), "encoder").about, false);
         let kernels = CpuKernelBackend::scalar();
         assert!(encoder.join(&kernels, &[0.0; 4 * 8 + 1]).is_err());
         assert!(encoder.encode(&kernels, &[0.0; 33]).is_err());
@@ -449,7 +308,7 @@ mod tests {
     #[ignore = "requires OCELOTL_SORTFORMER_GGUF and OCELOTL_SORTFORMER_ENCODER, a folder"]
     fn sortformer_encoder_gives_nemos_values() {
         let path = |name: &str| PathBuf::from(std::env::var(name).expect(name));
-        let nemo = Reference::read(&path("OCELOTL_SORTFORMER_ENCODER"));
+        let nemo = Reference::read(&path("OCELOTL_SORTFORMER_ENCODER"), "encoder");
         let file = SortformerWeights::from_gguf(&path("OCELOTL_SORTFORMER_GGUF")).unwrap();
         check_all("SORTFORMER", &nemo, &widened(&file.encoder), &file.encoder);
     }

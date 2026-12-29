@@ -1347,6 +1347,41 @@ are kept as they are.
 - **Not covered**: the 8-bit path on a CI machine without VNNI, where the test runs the f32
   path in its place; the AVX-VNNI encoding, as this was measured with AVX-512 VNNI; what 8 bits do to who is heard speaking, and more than one recording.
 
+## Sortformer Head
+
+`sortformer::head` turns the encoder's rows of 80 ms into the probability that each of eight
+speakers is talking, every 10 ms, and averages those back to 80 ms for the speaker cache.
+
+- **Is it right? Tiny head, default-on**, and **released model, opt-in**
+  (`OCELOTL_SORTFORMER_HEAD`): every stage against NeMo's `SortformerModules` in f32, and the
+  8-bit path against the same stages rounded alike. Limits as for the encoder, committed
+  before the code was first run. Observed: at most 0.06 of a limit. The whole network, from
+  the joined rows of 11 s of speech, is within 0.03 of its limit in f32, which is 1.0e-4 for
+  any probability, and 0.19 in 8 bits.
+- **From audio to probabilities**, measured once against NeMo's Python in f32, not a test:
+  within 1.5e-5 on every frame of the three recordings below, and none changes sides.
+- **What do 8 bits cost? Opt-in**: 8-bit probabilities against ocelotl's own in f32, with
+  NVIDIA's NeMo-Speech.cpp measured in the same way. The rule, a choice made beforehand: at
+  most twice its largest and mean difference and, of frames that change sides, the larger of
+  twice its number and two more.
+
+  | Recording | Largest | NeMo-Speech.cpp | Mean | NeMo-Speech.cpp | Frames | NeMo-Speech.cpp |
+  |---|---|---|---|---|---|---|
+  | `parity_short`, 0.75 s | **2.0e-2** | 9.9e-3 | 5.9e-4 | 3.7e-4 | 0 of 80 | 0 |
+  | `parity_jfk`, 11 s | 1.7e-2 | 2.0e-2 | 1.1e-4 | 1.5e-4 | 2 of 1,104 | 2 |
+  | `parity_long_quiet`, 121 s | 4.7e-2 | 2.8e-2 | 1.3e-4 | 1.3e-4 | 22 of 12,104 | 20 |
+
+  **The first row misses the rule**, 1.994e-2 where 1.986e-2 is allowed, so this test fails.
+  The largest of 80 frames says little: in the reference alone, disturbances the size of f32
+  rounding move it from 4e-3 to 2.7e-2 on this clip, and in chunks NeMo-Speech.cpp loses
+  2.8e-2 on it. No frame changed sides from further than 0.03 from 0.5.
+- **Tripwires**, on the tiny head alone: rows swapped or repeated at the ends, fine rows in
+  another order, either ReLU or the sigmoid left out, logits averaged in place of
+  probabilities, a short last row divided by eight, and the convolution's weights not
+  rearranged or in the wrong order. Each fails.
+- **CI**: on a machine without VNNI the 8-bit path is not tested, and the log says so.
+- **Not covered**: recordings in chunks, with the speaker cache.
+
 ## Parakeet Mel Frontend, f64 FFT
 
 The frontend's per-frame transform is a 512-point radix-2 FFT in f64 instead of
