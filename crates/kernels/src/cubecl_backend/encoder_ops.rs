@@ -1055,9 +1055,10 @@ fn linear_rows_dot(
     let weight_bytes = Rounded {
         bytes: weight.handle.clone(),
         scales: scales.clone(),
+        group: QK8_0,
     };
     let shape = (rows, weight.in_features, weight.out_features);
-    let output = run_linear_dot(&x.client, round_rows(x)?, weight_bytes, QK8_0, shape)?;
+    let output = run_linear_dot(&x.client, round_rows(x, QK8_0)?, weight_bytes, QK8_0, shape)?;
     swap(out, output);
     Ok(())
 }
@@ -1107,13 +1108,14 @@ pub(super) fn run_linear_dot(
     Ok(output)
 }
 
-/// `x` in signed bytes, each 32 values with one scale. A NaN or an infinity among
+/// `x` in signed bytes, each `group` values with one scale. A NaN or an infinity among
 /// them ends up in the scale, so it reaches every product of its group.
-pub(super) fn round_rows(x: &WgpuDeviceBuffer) -> Result<Rounded> {
-    let (client, blocks) = (&x.client, x.len_f32 / QK8_0);
+pub(super) fn round_rows(x: &WgpuDeviceBuffer, group: usize) -> Result<Rounded> {
+    let (client, blocks) = (&x.client, x.len_f32 / group);
     let rounded = Rounded {
         bytes: client.empty(x.len_f32),
         scales: client.empty(blocks * size_of::<f32>()),
+        group,
     };
     // SAFETY: each length is what its buffer holds, and the kernel stops at
     // `blocks`.
@@ -1127,6 +1129,7 @@ pub(super) fn round_rows(x: &WgpuDeviceBuffer) -> Result<Rounded> {
             BufferArg::from_raw_parts(rounded.bytes.clone(), x.len_f32 / LANES),
             BufferArg::from_raw_parts(rounded.scales.clone(), blocks),
             blocks,
+            group,
         );
     }
     Ok(rounded)
@@ -1712,22 +1715,23 @@ fn gelu_gate_columns_kernel<N: Size>(
     out[i] = gelu_tanh(gate[i]) * table[i / width * stride + offset + i % width];
 }
 
-/// Round each 32 values to signed bytes, four to a word, with one scale.
+/// Round each `group` values to signed bytes, four to a word, with one scale.
 #[cube(launch_unchecked)]
 fn round_rows_kernel<N: Size>(
     x: &[Vector<f32, N>],
     bytes: &mut [Vector<i32, N>],
     scales: &mut [f32],
     blocks: usize,
+    #[comptime] group: usize,
 ) {
     let block = ABSOLUTE_POS;
     if block < blocks {
-        let mut values = Array::<Vector<f32, N>>::new(QK8_0 / LANES);
+        let mut values = Array::<Vector<f32, N>>::new(group / LANES);
         let mut most = f32::new(0.0);
         let mut total = f32::new(0.0);
         #[unroll]
-        for i in 0..QK8_0 / LANES {
-            let v = x[block * (QK8_0 / LANES) + i];
+        for i in 0..group / LANES {
+            let v = x[block * comptime!(group / LANES) + i];
             values[i] = v;
             #[unroll]
             for lane in 0..LANES {
@@ -1744,11 +1748,11 @@ fn round_rows_kernel<N: Size>(
         // `max` may drop a NaN, which would turn a broken row into zeros.
         scales[block] = select(total <= f32::new(f32::MAX), scale, total);
         #[unroll]
-        for half in 0..2usize {
+        for part in 0..group / (LANES * LANES) {
             let mut packed = Vector::<i32, N>::new(0);
             #[unroll]
             for word in 0..LANES {
-                let v = values[half * LANES + word];
+                let v = values[part * LANES + word];
                 let mut bits = 0i32;
                 #[unroll]
                 for lane in 0..LANES {
@@ -1757,7 +1761,7 @@ fn round_rows_kernel<N: Size>(
                 }
                 packed.insert(word, bits);
             }
-            bytes[block * 2 + half] = packed;
+            bytes[block * comptime!(group / (LANES * LANES)) + part] = packed;
         }
     }
 }

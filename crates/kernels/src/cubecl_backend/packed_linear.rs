@@ -21,7 +21,7 @@ use super::decoder_ops::{cell_count, cell_dim};
 use super::encoder_ops::{
     Precision, RowsWeight, has_byte_dot, round_rows, run_linear_dot, run_linear_rows,
 };
-use super::int8_linear::{self, Rounded, WEIGHT_BLOCK};
+use super::int8_linear::{self, GROUP, Rounded, WEIGHT_BLOCK};
 use super::packed_rows::run_packed_rows;
 use super::{
     CmmaF16Weight, CubeClKernelBackend, WgpuDeviceBuffer, cmma_f16_fits, cubecl_wgpu_err,
@@ -172,7 +172,7 @@ impl CubeClKernelBackend {
     }
 
     /// Whether products of many rows with this weight round both to signed bytes:
-    /// the inputs with one scale per 32 values, the weights with one per 256.
+    /// the inputs with one scale per 64 values on CUDA and per 32 elsewhere, the weights with one per 256.
     pub fn rounds_inputs(&self, weight: &DeviceLinear) -> bool {
         weight
             .backend_data::<PackedWeight>()
@@ -448,11 +448,17 @@ fn run_rounded(
     out: &WgpuDeviceBuffer,
 ) -> Result<()> {
     let scales = weight.block_scales.clone().expect("a rounded weight");
-    if rounded.is_none() {
-        *rounded = Some(round_rows(x)?);
+    let client = &weight.client;
+    let tensor_cores = int8_linear::fits(client, width, k);
+    let group = if tensor_cores {
+        GROUP
+    } else {
+        crate::q8_0::QK8_0
+    };
+    if rounded.as_ref().is_none_or(|x| x.group != group) {
+        *rounded = Some(round_rows(x, group)?);
     }
     let x = rounded.clone().expect("just made");
-    let client = &weight.client;
     let bytes = int8_linear::weight_bytes(
         client,
         (weight.handle.clone(), weight.words),
@@ -461,7 +467,7 @@ fn run_rounded(
         weight.format == PackedFormat::Q6K,
     )?;
     let shape = (rows, k, width);
-    out.set_handle(if int8_linear::fits(client, width, k) {
+    out.set_handle(if tensor_cores {
         int8_linear::run_gemm_i8(client, x, bytes, shape)?
     } else {
         run_linear_dot(client, x, bytes, WEIGHT_BLOCK, shape)?

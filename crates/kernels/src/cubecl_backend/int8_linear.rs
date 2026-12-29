@@ -2,9 +2,9 @@
 //! sums in i32. These cores do four times as many of those a second as of f16
 //! products with f32 sums, and the f16 linear already runs at their limit.
 //!
-//! Inputs are rounded with one scale per [`INNER`] values and weights with one
+//! Inputs are rounded with one scale per [`GROUP`] values and weights with one
 //! per [`WEIGHT_BLOCK`], each the largest value over 127. What is left in f32 is
-//! one conversion and one multiply-add a cell for every [`INNER`] values.
+//! one conversion and one multiply-add a cell for every [`GROUP`] values.
 //! docs/validation/parity.md has what the rounding costs.
 
 use cubecl::cmma::{MatrixIdent, MmaDefinition};
@@ -20,9 +20,12 @@ use super::packed_linear::{byte_of, group_scale_and_min, half_from_bits, signed_
 
 type Handle = cubecl::server::Handle;
 
-/// Values of the inner dimension one matrix instruction takes, and the inputs
-/// that share a scale.
-pub(super) const INNER: usize = 32;
+/// Values of the inner dimension one matrix instruction takes.
+const INNER: usize = 32;
+/// Inputs that share a scale. On Q4_K_M, 64 is as close to the original weights as
+/// 32 (mean KL divergence 0.1305 and 0.1302, llama.cpp 0.1328), for half of the
+/// conversions; 128 is not (0.1345).
+pub(super) const GROUP: usize = 2 * INNER;
 /// Weights that share a scale: those of a Q4_K or Q6_K block.
 pub(super) const WEIGHT_BLOCK: usize = 256;
 /// Bytes per vector load.
@@ -48,6 +51,8 @@ const COL_PLANES: usize = 2;
 pub(super) struct Rounded {
     pub(super) bytes: Handle,
     pub(super) scales: Handle,
+    /// Values that share one.
+    pub(super) group: usize,
 }
 
 /// Whether [`run_gemm_i8`] takes an `[out_features][in_features]` weight here.
@@ -244,51 +249,54 @@ fn gemm_i8<N: Size, P: Size>(
         }
 
         #[unroll]
-        for step in 0..STAGE / INNER {
-            let at = step * comptime!(INNER / BYTES);
-            let mut bs = Sequence::<Array<Vector<i8, N>>>::new();
+        for group in 0..STAGE / GROUP {
             #[unroll]
-            for pair in 0..COL_TILES / 2 {
-                // Lanes 0 to 15 load one tile's eight columns, the others the
-                // next tile's.
-                let col = plane_col + pair * 2 * TILE_COLS + lane / 16 * TILE_COLS + lane % 8;
-                let from = col * LINE + at + lane / 8 % 2;
-                let words = mma.load_matrix::<Vector<u32, N>, Const<1>>(
-                    ws.slice(from, from + 1),
-                    MatrixIdent::B,
-                    4usize,
-                    false,
-                );
+            for part in 0..GROUP / INNER {
+                let at = (group * comptime!(GROUP / INNER) + part) * comptime!(INNER / BYTES);
+                let mut bs = Sequence::<Array<Vector<i8, N>>>::new();
                 #[unroll]
-                for tile in 0..2usize {
-                    let mut operand = Array::<Vector<i8, N>>::new(2usize);
+                for pair in 0..COL_TILES / 2 {
+                    // Lanes 0 to 15 load one tile's eight columns, the others the
+                    // next tile's.
+                    let col = plane_col + pair * 2 * TILE_COLS + lane / 16 * TILE_COLS + lane % 8;
+                    let from = col * LINE + at + lane / 8 % 2;
+                    let words = mma.load_matrix::<Vector<u32, N>, Const<1>>(
+                        ws.slice(from, from + 1),
+                        MatrixIdent::B,
+                        4usize,
+                        false,
+                    );
                     #[unroll]
-                    for r in 0..2usize {
-                        operand[r] = Vector::reinterpret(words[tile * 2 + r]);
+                    for tile in 0..2usize {
+                        let mut operand = Array::<Vector<i8, N>>::new(2usize);
+                        #[unroll]
+                        for r in 0..2usize {
+                            operand[r] = Vector::reinterpret(words[tile * 2 + r]);
+                        }
+                        bs.push(operand);
                     }
-                    bs.push(operand);
-                }
-            }
-            #[unroll]
-            for i in 0..ROW_TILES {
-                let from = (plane_row + i * TILE_ROWS + lane % 16) * LINE + at + lane / 16;
-                let words = mma.load_matrix::<Vector<u32, N>, Const<1>>(
-                    xs.slice(from, from + 1),
-                    MatrixIdent::A,
-                    4usize,
-                    false,
-                );
-                let mut a = Array::<Vector<i8, N>>::new(4usize);
-                #[unroll]
-                for r in 0..4usize {
-                    a[r] = Vector::reinterpret(words[r]);
                 }
                 #[unroll]
-                for j in 0..COL_TILES {
-                    mma.execute_inplace(&a, bs.index(j), sums.index_mut(i * COL_TILES + j));
+                for i in 0..ROW_TILES {
+                    let from = (plane_row + i * TILE_ROWS + lane % 16) * LINE + at + lane / 16;
+                    let words = mma.load_matrix::<Vector<u32, N>, Const<1>>(
+                        xs.slice(from, from + 1),
+                        MatrixIdent::A,
+                        4usize,
+                        false,
+                    );
+                    let mut a = Array::<Vector<i8, N>>::new(4usize);
+                    #[unroll]
+                    for r in 0..4usize {
+                        a[r] = Vector::reinterpret(words[r]);
+                    }
+                    #[unroll]
+                    for j in 0..COL_TILES {
+                        mma.execute_inplace(&a, bs.index(j), sums.index_mut(i * COL_TILES + j));
+                    }
                 }
             }
-            let group = stage * comptime!(STAGE / INNER) + step;
+            let scale_at = stage * comptime!(STAGE / GROUP) + group;
             #[unroll]
             for i in 0..ROW_TILES {
                 #[unroll]
@@ -296,7 +304,7 @@ fn gemm_i8<N: Size, P: Size>(
                     let row = row0 + plane_row + i * TILE_ROWS + half * 8 + lane / 4;
                     let mut scale = 0.0f32;
                     if row < rows {
-                        scale = x_scales[row * (k / INNER) + group];
+                        scale = x_scales[row * (k / GROUP) + scale_at];
                     }
                     let scale = Vector::<f32, P>::new(scale);
                     #[unroll]
@@ -396,7 +404,11 @@ pub(super) fn weight_bytes(
             six,
         );
     }
-    Ok(Rounded { bytes, scales })
+    Ok(Rounded {
+        bytes,
+        scales,
+        group: WEIGHT_BLOCK,
+    })
 }
 
 /// `x[rows][k] · w[width][k]ᵀ`, for a weight that [`fits`].
@@ -428,7 +440,7 @@ pub(super) fn run_gemm_i8(
             4,
             2,
             BufferArg::from_raw_parts(x.bytes, rows * k / 4),
-            BufferArg::from_raw_parts(x.scales, rows * k / INNER),
+            BufferArg::from_raw_parts(x.scales, rows * k / GROUP),
             BufferArg::from_raw_parts(w.bytes, width * k / 4),
             BufferArg::from_raw_parts(w.scales, width * k / WEIGHT_BLOCK),
             BufferArg::from_raw_parts(out.clone(), rows * width),

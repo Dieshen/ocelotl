@@ -170,6 +170,13 @@ fn packed_weights_unpack_as_the_loader_dequantizes_them() {
     }
 }
 
+/// Inputs that share a scale.
+const INPUT_GROUP: usize = if cfg!(feature = "cubecl-cuda") {
+    64
+} else {
+    32
+};
+
 /// The scale of a group rounded to signed bytes.
 fn byte_scale(group: &[f32]) -> f64 {
     let peak = group.iter().fold(0.0_f64, |m, v| m.max(f64::from(v.abs())));
@@ -328,9 +335,9 @@ fn rounded_products_are_those_of_the_same_rounding_in_f64() {
         }
 
         let exact = |v: &[f32]| v.iter().map(|v| f64::from(*v)).collect::<Vec<_>>();
-        let (xr, wr) = (rounded(&x, 32), rounded(&w, 256));
-        let ties =
-            halfway(&x, 32) as f64 / x.len() as f64 + halfway(&w, 256) as f64 / w.len() as f64;
+        let (xr, wr) = (rounded(&x, INPUT_GROUP), rounded(&w, 256));
+        let ties = halfway(&x, INPUT_GROUP) as f64 / x.len() as f64
+            + halfway(&w, 256) as f64 / w.len() as f64;
         let (x, w) = (exact(&x), exact(&w));
         let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
         let (mut error, mut cost) = (0.0, 0.0);
