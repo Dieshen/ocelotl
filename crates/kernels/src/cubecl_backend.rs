@@ -55,6 +55,8 @@ mod transducer_gpu;
 #[cfg(all(feature = "_gpu", not(feature = "cubecl-cuda")))]
 mod workgroup_linear;
 #[cfg(feature = "_gpu")]
+pub use decoder_ops::{TOP_GROUP, top_of};
+#[cfg(feature = "_gpu")]
 #[cfg(feature = "_gpu")]
 use decoder_ops::{cell_count, cell_dim};
 use dispatch::grid;

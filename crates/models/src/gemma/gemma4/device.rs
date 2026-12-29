@@ -12,7 +12,7 @@
 
 use ocelotl_core::RuntimeError;
 use ocelotl_kernels::cubecl_backend::{
-    DeviceQueue, PackedFormat, Precision, Recording, RowsWeight, TextSpans,
+    DeviceQueue, PackedFormat, Precision, Recording, RowsWeight, TOP_GROUP, TextSpans, top_of,
 };
 use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::rope::rope_tables_ggml;
@@ -37,6 +37,9 @@ const FEW_ROWS: usize = 8;
 const LAYERS_QUEUED: usize = 7;
 /// Logits one CPU task takes.
 const HOST_CHUNK: usize = 8192;
+/// The parts of the output matrix end where a group of `group_tops_d` does, so that
+/// the groups of all parts are those of the whole row.
+const _: () = assert!(LM_HEAD_ROWS % TOP_GROUP == 0);
 
 /// One weight matrix, `[out][in]`.
 enum Projection {
@@ -146,8 +149,10 @@ struct RecordedStep {
     recording: Recording,
     /// Rewritten for every token.
     inputs: RowInputs,
-    /// What the device leaves: a part of the logits in each.
+    /// What the device leaves: a part of the logits in each,
     logits: Vec<DeviceTensor>,
+    /// and the largest of each group of them.
+    tops: Vec<DeviceTensor>,
 }
 
 /// What the host sends for some rows.
@@ -254,6 +259,12 @@ impl std::fmt::Debug for Gemma4DeviceModel {
             .field("quantization", &self.config.quantization)
             .finish_non_exhaustive()
     }
+}
+
+fn not_finite() -> OcelotlError {
+    OcelotlError::Runtime(RuntimeError {
+        message: "the GPU pass produced logits that are not finite".to_string(),
+    })
 }
 
 fn unsupported(what: &str) -> OcelotlError {
@@ -523,6 +534,42 @@ impl Gemma4DeviceModel {
     /// Read `tokens` after those in `cache`, and return the logits that follow
     /// the last of them, `[vocab]`. On an error the cache keeps what it held.
     pub fn extend(&self, cache: &mut Gemma4DeviceCache, tokens: &[TokenId]) -> Result<Vec<f32>> {
+        self.extend_with(
+            cache,
+            tokens,
+            |step| self.read_logits(1, |b, take| b.read_each_d(&step.logits, take)),
+            |hidden| self.logits(hidden, 1, 0),
+        )
+    }
+
+    /// [`Self::extend`], but only the token with the largest logit, the first of
+    /// equals, and that logit. The device finds it, which spares it a wait while the
+    /// host reads all of them.
+    pub fn extend_top(
+        &self,
+        cache: &mut Gemma4DeviceCache,
+        tokens: &[TokenId],
+    ) -> Result<(TokenId, f32)> {
+        self.extend_with(
+            cache,
+            tokens,
+            |step| self.read_top(&step.tops),
+            |hidden| {
+                let tops = self.tops(&self.queue_logits(hidden)?)?;
+                self.read_top(&tops)
+            },
+        )
+    }
+
+    /// Read `tokens`, then what `replayed` takes from a replayed step, or what
+    /// `launched` makes of the last row of the last layer.
+    fn extend_with<T>(
+        &self,
+        cache: &mut Gemma4DeviceCache,
+        tokens: &[TokenId],
+        replayed: impl FnOnce(&RecordedStep) -> Result<T>,
+        launched: impl FnOnce(&DeviceTensor) -> Result<T>,
+    ) -> Result<T> {
         validate_prompt_tokens(&self.config, tokens)?;
         if tokens.len() > cache.capacity - cache.len {
             return Err(OcelotlError::InvalidRequest(InvalidRequestError {
@@ -536,13 +583,13 @@ impl Gemma4DeviceModel {
             }));
         }
         cache.queue.run(|| match tokens {
-            [token] => self.step(cache, *token),
-            _ => self.launch(cache, tokens),
+            [token] if self.replays(cache, *token) => self.replay(cache, *token, replayed),
+            _ => self.launch(cache, tokens, launched),
         })
     }
 
-    /// One token, replayed where the cache has a recording of this model.
-    fn step(&self, cache: &mut Gemma4DeviceCache, token: TokenId) -> Result<Vec<f32>> {
+    /// Whether the cache has a recording of this model, once it is time for one.
+    fn replays(&self, cache: &mut Gemma4DeviceCache, token: TokenId) -> bool {
         match &mut cache.step {
             Step::RecordAfter(0) => {
                 cache.step = match self.record_step(cache, token) {
@@ -553,21 +600,30 @@ impl Gemma4DeviceModel {
             Step::RecordAfter(more) => *more -= 1,
             _ => {}
         }
+        matches!(&cache.step, Step::Recorded(step) if step.model == self.id)
+    }
+
+    /// One token, by the recording that [`Self::replays`] saw.
+    fn replay<T>(
+        &self,
+        cache: &mut Gemma4DeviceCache,
+        token: TokenId,
+        read: impl FnOnce(&RecordedStep) -> Result<T>,
+    ) -> Result<T> {
         let past = cache.len;
-        let step = match &mut cache.step {
-            Step::Recorded(step) if step.model == self.id => step,
-            _ => return self.launch(cache, &[token]),
+        let Step::Recorded(step) = &mut cache.step else {
+            unreachable!("only called for a recorded step");
         };
         let ropes = (&cache.global_rope, &cache.window_rope);
-        let logits = self
+        let made = self
             .rewrite(&mut step.inputs, token, past, ropes)
             .and_then(|()| step.recording.replay())
-            .and_then(|()| self.read_logits(1, |b, take| b.read_each_d(&step.logits, take)));
-        match &logits {
+            .and_then(|()| read(step));
+        match &made {
             Ok(_) => cache.len = past + 1,
             Err(error) => cache.step = Step::Refused(error.to_string()),
         }
-        logits
+        made
     }
 
     /// Record the step that takes `token`. That does the step, but leaves its
@@ -578,7 +634,7 @@ impl Gemma4DeviceModel {
         let past = cache.len;
         let ropes = (&cache.global_rope, &cache.window_rope);
         let inputs = self.row_inputs(&[token], past, ropes)?;
-        let (recording, logits) = b.record(|| {
+        let (recording, (logits, tops)) = b.record(|| {
             // The layers give this tensor new memory; the input has to keep its own.
             let hidden = b.share_d(&inputs.embeddings)?;
             let prompt = self.prompt(&hidden, &inputs, past, 1)?;
@@ -587,17 +643,16 @@ impl Gemma4DeviceModel {
                 let kv = cache.layers[held].as_ref();
                 self.layer(index, &hidden, &prompt, kv, &mut |_, _| Ok(()))?;
             }
-            let normed = self.output_normed(&hidden, 1)?;
-            self.lm_head
-                .iter()
-                .map(|part| project(b, &normed, 1, part))
-                .collect::<Result<Vec<_>>>()
+            let logits = self.queue_logits(&hidden)?;
+            let tops = self.tops(&logits)?;
+            Ok((logits, tops))
         })?;
         Ok(RecordedStep {
             model: self.id,
             recording,
             inputs,
             logits,
+            tops,
         })
     }
 
@@ -625,8 +680,13 @@ impl Gemma4DeviceModel {
         Ok(())
     }
 
-    /// `extend` launch by launch, for tokens that fit.
-    fn launch(&self, cache: &mut Gemma4DeviceCache, tokens: &[TokenId]) -> Result<Vec<f32>> {
+    /// `extend_with` launch by launch, for tokens that fit.
+    fn launch<T>(
+        &self,
+        cache: &mut Gemma4DeviceCache,
+        tokens: &[TokenId],
+        finish: impl FnOnce(&DeviceTensor) -> Result<T>,
+    ) -> Result<T> {
         let mut past = cache.len;
         let mut last = None;
         for part in tokens.chunks(MAX_PREFILL_ROWS) {
@@ -648,10 +708,14 @@ impl Gemma4DeviceModel {
             }
             last = Some((hidden, prompt.rows));
         }
-        let (hidden, rows) = last.expect("validated as not empty");
-        let logits = self.logits(&hidden, rows, rows - 1)?;
+        let (mut hidden, rows) = last.expect("validated as not empty");
+        if rows > 1 {
+            let width = self.config.embedding_length;
+            hidden = self.backend.rows_from_d(&hidden, width, rows - 1)?;
+        }
+        let made = finish(&hidden)?;
         cache.len = past;
-        Ok(logits)
+        Ok(made)
     }
 
     /// Go on with only the rows from `first` on, once no later layer makes keys
@@ -955,6 +1019,37 @@ impl Gemma4DeviceModel {
         })
     }
 
+    /// Every part of the logits of one row, on the device and before the cap.
+    fn queue_logits(&self, hidden: &DeviceTensor) -> Result<Vec<DeviceTensor>> {
+        let normed = self.output_normed(hidden, 1)?;
+        self.lm_head
+            .iter()
+            .map(|part| project(&self.backend, &normed, 1, part))
+            .collect()
+    }
+
+    /// The largest of each group of those logits.
+    fn tops(&self, logits: &[DeviceTensor]) -> Result<Vec<DeviceTensor>> {
+        logits
+            .iter()
+            .map(|part| self.backend.group_tops_d(part))
+            .collect()
+    }
+
+    /// The largest logit of a row, from its `tops`. The cap comes after: it keeps
+    /// the order, and rounding only ever makes equals of two.
+    fn read_top(&self, tops: &[DeviceTensor]) -> Result<(TokenId, f32)> {
+        let mut groups = Vec::new();
+        self.backend
+            .read_each_d(tops, |_, part| groups.extend_from_slice(part))?;
+        let (at, logit) = top_of(&groups).ok_or_else(not_finite)?;
+        let logit = match self.config.final_logit_softcap {
+            Some(cap) => cap * (logit / cap).tanh(),
+            None => logit,
+        };
+        Ok((TokenId(at as u32), logit))
+    }
+
     fn output_normed(&self, hidden: &DeviceTensor, rows: usize) -> Result<DeviceTensor> {
         let (b, h) = (&self.backend, self.config.embedding_length);
         let normed = b.alloc(rows * h)?;
@@ -991,9 +1086,7 @@ impl Gemma4DeviceModel {
         // In chunks: one value at a time costs more to hand out than to compute.
         let finite = |part: &[f32]| part.iter().all(|logit| logit.is_finite());
         if !logits.par_chunks(HOST_CHUNK).all(finite) {
-            return Err(OcelotlError::Runtime(RuntimeError {
-                message: "the GPU pass produced logits that are not finite".to_string(),
-            }));
+            return Err(not_finite());
         }
         if let Some(cap) = cfg.final_logit_softcap {
             logits.par_chunks_mut(HOST_CHUNK).for_each(|part| {

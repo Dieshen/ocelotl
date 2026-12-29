@@ -10,7 +10,7 @@
 
 #![cfg(feature = "_gpu")]
 
-use ocelotl_kernels::cubecl_backend::DeviceQueue;
+use ocelotl_kernels::cubecl_backend::{DeviceQueue, TOP_GROUP, top_of};
 use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend, DeviceTensor, KernelBackend, mlp};
 
@@ -184,6 +184,44 @@ fn rope_rejects_tables_shorter_than_the_rows_it_rotates() {
     ] {
         assert!(gpu.rope_tables_d(&x, cos, sin, head_dim, heads).is_err());
     }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_top_of_groups_is_the_first_of_the_largest() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let top = |x: &[f32]| {
+        let groups = gpu.group_tops_d(&gpu.upload(x).unwrap()).unwrap();
+        assert_eq!(groups.len(), x.len().div_ceil(TOP_GROUP) * 3);
+        top_of(&groups.to_host_owned().unwrap())
+    };
+    let len = 3 * TOP_GROUP + 77;
+    let x = data(len, 21, 1.0);
+    // At the ends of threads' shares, of a group, and of the values.
+    for at in [0, 255, 256, 1023, 1024, 2047, 3000, len - 1] {
+        let mut x = x.clone();
+        x[at] = 2.0;
+        assert_eq!(top(&x), Some((at, 2.0)));
+        // An equal one later, in the same group or another, is not the first.
+        for later in [at + 1, at + 256, at + 300, len - 1] {
+            if later > at && later < len {
+                let mut x = x.clone();
+                x[later] = 2.0;
+                assert_eq!(top(&x), Some((at, 2.0)), "{at} and {later}");
+            }
+        }
+        for broken in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            x[at] = broken;
+            assert_eq!(top(&x), None, "{broken} at {at}");
+        }
+    }
+    // All below zero, where a result nothing wrote would win.
+    let below: Vec<f32> = x.iter().map(|v| v - 5.0).collect();
+    let want = (0..len)
+        .max_by(|a, b| below[*a].total_cmp(&below[*b]))
+        .unwrap();
+    assert_eq!(top(&below), Some((want, below[want])));
+    assert_eq!(top_of(&[]), None);
 }
 
 /// Needs a device that records: CUDA, ROCm, and Vulkan through CubeCL.

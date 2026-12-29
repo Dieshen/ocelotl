@@ -448,9 +448,37 @@ fn replayed_steps_are_launched_steps() {
     assert_eq!(replayed.replays_steps(), Ok(true));
 }
 
+/// The token the device picks is the one the host picks from all the logits,
+/// launched and replayed.
+#[test]
+#[ignore = "needs a GPU that records and a pinned Gemma4 GGUF"]
+fn the_top_token_is_that_of_the_logits() {
+    let model = model(true);
+    let tokens = text(700);
+    let mut all = model.new_cache(700).unwrap();
+    let mut launched = model.new_cache(700).unwrap();
+    let mut replayed = model.new_cache(700).unwrap().record_steps();
+    let mut check = |tokens: &[TokenId]| {
+        let logits = model.extend(&mut all, tokens).unwrap();
+        // Of equals the two may take different ones.
+        let largest = logits[top(&logits)];
+        for cache in [&mut launched, &mut replayed] {
+            let (token, logit) = model.extend_top(cache, tokens).unwrap();
+            assert_eq!((logits[token.0 as usize], logit), (largest, largest));
+        }
+    };
+    check(&tokens[..500]);
+    for token in tokens[500..600].chunks(1) {
+        check(token);
+    }
+    check(&tokens[600..]);
+    assert_eq!(replayed.replays_steps(), Ok(true));
+}
+
 /// Tokens written a second, at least `SECONDS` of steady work for each context.
 /// `OCELOTL_TIMING_CONTEXT=4096` times that one alone, on a card still cool.
-/// `OCELOTL_TIMING_REPLAY=1` replays the steps.
+/// `OCELOTL_TIMING_REPLAY=1` replays the steps, `OCELOTL_TIMING_TOP=1` has the
+/// device pick the token.
 #[test]
 #[ignore = "needs an idle GPU and the pinned Q4_K_M Gemma4 GGUF"]
 fn cached_decode_timing() {
@@ -463,6 +491,7 @@ fn cached_decode_timing() {
     for context in contexts {
         let room = 512;
         let mut cache = model.new_cache(context + room).unwrap();
+        let on_device = std::env::var_os("OCELOTL_TIMING_TOP").is_some();
         let replay = std::env::var_os("OCELOTL_TIMING_REPLAY").is_some();
         if replay {
             cache = cache.record_steps();
@@ -477,8 +506,12 @@ fn cached_decode_timing() {
                 cache.truncate(context);
             }
             let step = Instant::now();
-            let logits = model.extend(&mut cache, &[TokenId(next as u32)]).unwrap();
-            next = top(&logits);
+            let token = [TokenId(next as u32)];
+            next = if on_device {
+                model.extend_top(&mut cache, &token).unwrap().0.0 as usize
+            } else {
+                top(&model.extend(&mut cache, &token).unwrap())
+            };
             steps.push(step.elapsed().as_secs_f64() * 1e3);
         }
         let average = steps.len() as f64 / started.elapsed().as_secs_f64();
