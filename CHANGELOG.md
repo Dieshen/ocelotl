@@ -25,6 +25,11 @@ versions may make breaking changes.
   and `extend`, `Gemma4DeviceCache::truncate`. On an RTX 4080 SUPER, Q4_K_M writes 93
   tokens/s on CUDA and 76 on Vulkan, Q8_0 73 and 61. On an RX 6600, Q4_K_M writes 25 on
   ROCm and 30 on Vulkan.
+- `sortformer::speaker_cache`: which earlier frames a streaming Sortformer sees again,
+  the first part of speaker diarization. It keeps the frames NeMo keeps on 14 synthetic
+  recordings. The network is not here yet, so it cannot tell speakers apart by itself.
+- `sortformer::audio`: the log-mel that speaker diarization listens to, with the framing of
+  NeMo and the filterbank of the model file.
 - `cubecl-cuda` feature: the GPU kernels and the Gemma4 GPU model on CUDA. It
   needs the CUDA toolkit. Checked with Gemma4, Parakeet and the kernel tests; the
   embedders have not been checked on it.
@@ -43,6 +48,9 @@ versions may make breaking changes.
   devices with an integer dot instruction and no tensor cores. That is about 1.2 times
   as fast on an RTX 4080 SUPER, and 10 to 12 times on an RX 6600M. It costs a little
   accuracy; see `docs/validation/parity.md`. Q8_0 files are not rounded.
+- Gemma4 writes faster, through new kernels for one row: Q4_K_M after 1,024 tokens goes
+  from 29 to 46 tokens/s on an RX 6600M with Vulkan, from 24 to 44 with ROCm, and from 49
+  to 61 or more on an RTX 4080 Laptop with CUDA.
 - Gemma4 prompt rows skip the layers that make no keys and values unless their logits
   are asked for: about 1.4 times as fast on an RTX 4080 Laptop, CUDA.
 - Before those two, a 1,024-token Q4_K_M prompt on an RTX 4080 SUPER: about 6,000 tokens/s

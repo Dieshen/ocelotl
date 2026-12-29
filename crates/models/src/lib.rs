@@ -14,6 +14,7 @@ pub mod eval;
 pub mod gemma;
 pub mod parakeet;
 pub mod qwen;
+pub mod sortformer;
 pub mod whisper;
 
 use ocelotl_kernels::{CpuKernelBackend, CpuKernelMode};

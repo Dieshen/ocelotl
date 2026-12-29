@@ -806,6 +806,19 @@ CUDA. The gate's logits are those of
 b64cbb0 on both, but on ROCm only in two runs of three: the first was wrong
 throughout ([known issues](../known-issues.md)).
 
+**Kernels for one row** (2026-12-29). A written token has new kernels for its
+products, norms and attention. They add in another order, so the errors below moved
+a little; the limits did not. Worst errors against whole passes:
+
+| | commit | cached steps | written text |
+|---|---|---:|---:|
+| RTX 4080 Laptop, CUDA | 1c57afc | 1.58e-5 | 4.57e-6 |
+| RX 6600M, Vulkan | a43307f | 4.6e-10 | 7.3e-10 |
+| RX 6600M, ROCm | a43307f | 2.7e-10 | 1.3e-10 |
+
+Passes over many rows keep their kernels. The gate at 7bb1a02 gives the logits of
+b64cbb0 in all 16 chunks on that AMD card, on Vulkan and on ROCm.
+
 **On an AMD card** (2026-12-24, commit 1b7c096, RX 6600, ROCm 7.2.4 and Vulkan,
 Q4_K_M). The layer check and the cached steps pass on both. The worst cached step
 is 3.2e-10 on ROCm and 4.3e-10 on Vulkan. That is far below the 1.6e-5 above,
@@ -1237,6 +1250,42 @@ decode is token- and frame-exact or it fails.
   candidate, so these two mutations pass and are not bugs in this loop.
 - **Word error rate, measured**: 23 NOTSOFAR windows give a transcript identical
   to the host decode's (31.59%).
+
+## Sortformer Speaker Cache
+
+`sortformer::speaker_cache` chooses which earlier frames a streaming Sortformer sees
+again. It is a selection, so the contract is exact.
+
+- **Against NVIDIA's code, default-on** (`crates/models/tests/sortformer_speaker_cache.rs`):
+  the frames, their order and their probabilities must equal NeMo's after every step of 14
+  synthetic recordings, at the model card's offline and low-latency sizes. Hugging Face
+  Transformers' separate version keeps the same frames.
+- **Ties**: of equal scores the lower place wins, as in NVIDIA's NeMo-Speech.cpp. NeMo
+  leaves this to `torch.topk`. In the fixture it changes only the order.
+- **Tripwires**: frames off by one, no silence between speakers, a wrong update size, the
+  higher place winning ties, probabilities from an earlier step before the first overflow,
+  and no boost for new frames each fail.
+- **Not covered**: averaging the network's 10 ms outputs to 80 ms frames, probabilities
+  from the real network, and how much the order of the cache matters to it.
+
+## Sortformer Front End
+
+`sortformer::audio` shares `audio::nemo`, from pre-emphasis to the log, with Parakeet.
+Its padding, frame count and filterbank are its own, and nothing is normalized.
+
+- **Against NVIDIA's code, default-on** (`crates/models/tests/sortformer_front_end.rs`):
+  NeMo's `FilterbankFeatures` with the model file's filterbank, on eight pieces of the
+  recordings in `fixtures/asr`. Frame counts must be equal.
+- **Bound**: NeMo works in f32, ocelotl in f64 up to the log. Each value has its own limit,
+  from the precision of f32, the level of its frame and its energy. The derivation is on
+  `allowed` in the test, and was written before the values were compared. Observed: at most
+  0.32 of it. The largest difference is `3.4e-4`, in a band near the log guard.
+- **Tripwires**: reflection for silence, one frame more, the f32 Slaney table for the file's,
+  pre-emphasis after padding, a periodic window, and normalization each fail. The smallest
+  of them, the f32 table, is 860 times over its limit.
+- **Parakeet did not move**: its features are bit for bit the same as before the code was
+  shared, on the three recordings in `fixtures/asr`, on one thread and on eight.
+- **Not covered**: audio that arrives in chunks.
 
 ## Parakeet Mel Frontend, f64 FFT
 
