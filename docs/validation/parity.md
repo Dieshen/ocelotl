@@ -816,6 +816,13 @@ a little; the limits did not. Worst errors against whole passes:
 | RX 6600M, Vulkan | a43307f | 4.6e-10 | 7.3e-10 |
 | RX 6600M, ROCm | a43307f | 2.7e-10 | 1.3e-10 |
 
+A replayed step gives the logits of a launched one to the bit, across the edge of the
+512-token window, after going back, with a prompt in between, with two caches taking
+turns and from another thread (`replayed_steps_are_launched_steps`, CUDA). Skipping the
+position, one rope table or the copy of the input each fails it. The token that
+`extend_top` returns is the one the logits give (`the_top_token_is_that_of_the_logits`,
+CUDA, and Vulkan and ROCm on the AMD card).
+
 Passes over many rows keep their kernels. The gate at 7bb1a02 gives the logits of
 b64cbb0 in all 16 chunks on that AMD card, on Vulkan and on ROCm.
 

@@ -1,7 +1,8 @@
 //! Launches recorded once and replayed in one call.
 //!
 //! A decoder makes the same few hundred launches for every token it writes. On
-//! CUDA about 3 of 20 ms a token go into making them one by one.
+//! CUDA, making them one by one costs 1.4 of 15.6 ms a token. On an RX 6600M it is
+//! 1.5 to 2% of a token, on Vulkan and on ROCm. docs/benchmarks/gemma4-gpu.md.
 
 use cubecl::client::Graph;
 use cubecl::prelude::*;
