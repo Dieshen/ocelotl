@@ -686,15 +686,11 @@ pub trait KernelBackend: Debug + Send + Sync {
         lhs.write_from_host_slice(&lhs_host)
     }
 
-    /// Elementwise GELU. Must match
-    /// `crates/models/src/whisper/primitives.rs::gelu_inplace` bit-for-bit
-    /// on CPU (same exact-erf approximation) and within `1e-4` rel/abs on
-    /// GPU. Default impl forces readback + host compute.
+    /// Elementwise GELU. Must match [`activation::gelu_erf_inplace`] bit-for-bit
+    /// on CPU and within `1e-4` rel/abs on GPU. Default impl forces readback + host compute.
     fn gelu_inplace_d(&self, x: &DeviceTensor) -> Result<()> {
         let mut host = x.to_host_owned()?;
-        for v in host.iter_mut() {
-            *v = gelu_scalar(*v);
-        }
+        activation::gelu_erf_inplace(&mut host);
         x.write_from_host_slice(&host)
     }
 
@@ -1092,28 +1088,6 @@ pub trait KernelBackend: Debug + Send + Sync {
         );
         output.write_from_host_slice(&out_buf)
     }
-}
-
-/// Whisper's exact-erf GELU. Mirrors
-/// `crates/models/src/whisper/primitives.rs::gelu` bit-for-bit so the
-/// kernels-crate `gelu_inplace_d` CPU path is a parity oracle for any
-/// GPU implementation.
-#[inline]
-pub(crate) fn gelu_scalar(x: f32) -> f32 {
-    0.5 * x * (1.0 + erf_scalar(x / std::f32::consts::SQRT_2))
-}
-
-#[inline]
-pub(crate) fn erf_scalar(x: f32) -> f32 {
-    let sign = if x.is_sign_negative() { -1.0 } else { 1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let y = 1.0
-        - (((((1.061_405_4 * t - 1.453_152_1) * t + 1.421_413_8) * t - 0.284_496_72) * t
-            + 0.254_829_6)
-            * t
-            * (-x * x).exp());
-    sign * y
 }
 
 /// Deprecated name of [`layer_norm_scalar`], kept for one release.

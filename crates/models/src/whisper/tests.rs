@@ -3,12 +3,13 @@
 use std::{collections::BTreeMap, fs, io::Write, path::PathBuf};
 
 use ocelotl_core::{DType, TokenId};
+use ocelotl_kernels::activation::gelu_erf;
 use ocelotl_kernels::{CpuKernelBackend, CpuKernelMode, default_kernel_backend};
 
 use super::WhisperModel;
 use super::primitives::{
     attention, attention_incremental_from_projected, attention_with_precomputed_kv, conv1d,
-    conv1d_with_backend, gelu, layer_norm, mlp_gelu,
+    conv1d_with_backend, layer_norm, mlp_gelu,
 };
 use super::state::WhisperEncodedAudio;
 use super::weights::expected_shape;
@@ -165,8 +166,8 @@ fn gelu_mlp_projection_path_matches_hand_checked_fixture() {
 
 #[test]
 fn gelu_pins_exact_erf_variant_used_by_openai_whisper() {
-    assert_close(&[gelu(1.0)], &[0.841_344_7], 1.0e-6);
-    assert_close(&[gelu(-1.0)], &[-0.158_655_26], 1.0e-6);
+    assert_close(&[gelu_erf(1.0)], &[0.841_344_7], 1.0e-6);
+    assert_close(&[gelu_erf(-1.0)], &[-0.158_655_26], 1.0e-6);
 }
 
 #[test]

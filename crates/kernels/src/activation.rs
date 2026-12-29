@@ -37,6 +37,41 @@ pub fn sigmoid(z: f32) -> f32 {
     }
 }
 
+/// The most [`gelu_erf`] is off by, for any finite input: the approximation's own
+/// 1.5e-7 on erf and the f32 rounding of it, times half an input of up to about 5,
+/// where erf reaches 1.
+pub const GELU_ERF_MAX_ERROR: f64 = 6e-7;
+
+/// GELU by way of erf, PyTorch's default: `x / 2 * (1 + erf(x / sqrt(2)))`.
+///
+/// The erf is an approximation (Abramowitz and Stegun, 7.1.26), so the result is
+/// within [`GELU_ERF_MAX_ERROR`] of the exact one and not its nearest f32. The tanh
+/// form of GELU is another function, up to 4.7e-4 away.
+#[inline]
+pub fn gelu_erf(x: f32) -> f32 {
+    0.5 * x * (1.0 + erf_approx(x / std::f32::consts::SQRT_2))
+}
+
+/// `x = gelu_erf(x)`.
+pub fn gelu_erf_inplace(x: &mut [f32]) {
+    for value in x.iter_mut() {
+        *value = gelu_erf(*value);
+    }
+}
+
+#[inline]
+fn erf_approx(x: f32) -> f32 {
+    let sign = if x.is_sign_negative() { -1.0 } else { 1.0 };
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let y = 1.0
+        - (((((1.061_405_4 * t - 1.453_152_1) * t + 1.421_413_8) * t - 0.284_496_72) * t
+            + 0.254_829_6)
+            * t
+            * (-x * x).exp());
+    sign * y
+}
+
 /// `x = tanh(x)`.
 pub fn tanh_inplace(x: &mut [f32]) {
     for value in x.iter_mut() {
@@ -102,6 +137,46 @@ pub fn add_scaled_inplace(x: &mut [f32], y: &[f32], alpha: f32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// erf in f64, from a series whose terms are all positive, so nothing cancels.
+    fn erf_f64(x: f64) -> f64 {
+        let (mut term, mut sum, mut n) = (x, x, 1.0);
+        while term.abs() > 1e-18 * sum.abs() {
+            term *= 2.0 * x * x / (2.0 * n + 1.0);
+            sum += term;
+            n += 1.0;
+        }
+        std::f64::consts::FRAC_2_SQRT_PI * (-x * x).exp() * sum
+    }
+
+    #[test]
+    fn gelu_erf_is_within_its_stated_error_of_the_exact_function() {
+        assert!((erf_f64(0.5) - 0.520_499_877_813_046_5).abs() < 1e-15);
+        assert!((erf_f64(3.0) - 0.999_977_909_503_001_4).abs() < 1e-15);
+        let (mut worst, mut at) = (0.0, 0.0);
+        for step in -200_000..=200_000 {
+            let x = step as f32 / 20_000.0;
+            let exact = 0.5 * x as f64 * (1.0 + erf_f64(x as f64 / std::f64::consts::SQRT_2));
+            let error = (gelu_erf(x) as f64 - exact).abs();
+            if error > worst {
+                (worst, at) = (error, x);
+            }
+        }
+        println!("GELU_ERF largest error {worst:.2e}, at {at}");
+        assert!(worst <= GELU_ERF_MAX_ERROR, "{worst:e} at {at}");
+    }
+
+    #[test]
+    fn gelu_erf_at_the_ends_of_its_range() {
+        assert_eq!(gelu_erf(0.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(gelu_erf(-0.0).to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(gelu_erf(30.0), 30.0);
+        assert_eq!(gelu_erf(-30.0), 0.0);
+        assert_eq!(gelu_erf(f32::INFINITY), f32::INFINITY);
+        // The limit is 0, but the formula multiplies infinity by zero.
+        assert!(gelu_erf(f32::NEG_INFINITY).is_nan());
+        assert!(gelu_erf(f32::NAN).is_nan());
+    }
 
     #[test]
     fn relu_clamps_negatives_and_preserves_positives_and_zero() {

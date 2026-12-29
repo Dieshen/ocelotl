@@ -7,6 +7,7 @@
 use ocelotl_kernels::{CpuKernelBackend, CpuKernelMode};
 use ocelotl_models::audio::nemo::{HOP_LENGTH, N_FFT};
 use ocelotl_models::sortformer::audio::{FrontEnd, MEL_BANDS};
+use ocelotl_models::sortformer::weights::SortformerWeights;
 use serde_json::Value;
 
 fn read(path: &str) -> Vec<u8> {
@@ -89,6 +90,16 @@ fn allowed(ln_mel: f32, frame: &[f32], weight: f64) -> f64 {
     let energy = (with_guard - guard).max(0.0);
     let energy_error = 2.0 * d * (energy * weight).sqrt() + d * d * weight + 8.0 * e * energy;
     energy_error / with_guard + 2.0 * e * f64::from(ln_mel.abs())
+}
+
+/// Ties the table built here to the real file, by value and not by fingerprint.
+#[test]
+#[ignore = "requires OCELOTL_SORTFORMER_GGUF"]
+fn sortformer_filterbank_is_the_files() {
+    let path = std::env::var("OCELOTL_SORTFORMER_GGUF").expect("OCELOTL_SORTFORMER_GGUF");
+    let weights = SortformerWeights::from_gguf(path.as_ref()).unwrap();
+    assert!(weights.filterbank == filterbank());
+    FrontEnd::new(&weights.filterbank).unwrap();
 }
 
 #[test]
