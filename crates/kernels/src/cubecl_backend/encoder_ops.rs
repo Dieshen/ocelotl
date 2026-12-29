@@ -12,6 +12,7 @@ use half::f16;
 use ocelotl_core::Result;
 
 use super::decoder_ops::{cell_count, cell_dim, check_len, resident, swap};
+use super::dispatch::wrapped;
 use super::int8_linear::Rounded;
 use super::packed_linear::signed_byte;
 use super::{
@@ -102,14 +103,6 @@ fn has_f16(client: &Client) -> bool {
     let f16 = ElemType::Float(FloatKind::F16);
     let usage = client.features().type_usage(f16);
     usage.contains(TypeUsage::Buffer) && usage.contains(TypeUsage::Arithmetic)
-}
-
-/// `count` workgroups, wrapped onto a second axis at WebGPU's 65,535.
-fn group_count(op: &str, count: usize) -> Result<CubeCount> {
-    let count = u32::try_from(count)
-        .map_err(|_| cubecl_wgpu_err(format!("{op}: too many rows for one dispatch")))?;
-    let x = count.clamp(1, 65_535);
-    Ok(CubeCount::Static(x, count.div_ceil(x), 1))
 }
 
 /// One workgroup for each block of a `rows` by `cols` output.
@@ -276,7 +269,7 @@ impl CubeClKernelBackend {
         unsafe {
             rmsnorm_rows_kernel::launch_unchecked(
                 &x.client,
-                group_count(OP, rows)?,
+                wrapped(OP, rows)?,
                 CubeDim::new_1d(NORM_THREADS),
                 BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
                 BufferArg::from_raw_parts(weight.clone_handle(), hidden),
@@ -310,7 +303,7 @@ impl CubeClKernelBackend {
         unsafe {
             rmsnorm_add_kernel::launch_unchecked(
                 &x.client,
-                group_count(OP, rows)?,
+                wrapped(OP, rows)?,
                 CubeDim::new_1d(NORM_THREADS),
                 BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
                 BufferArg::from_raw_parts(weight.clone_handle(), hidden),
@@ -382,7 +375,7 @@ impl CubeClKernelBackend {
         unsafe {
             rmsnorm_into_kernel::launch_unchecked(
                 &x.client,
-                group_count(OP, rows)?,
+                wrapped(OP, rows)?,
                 CubeDim::new_1d(NORM_THREADS),
                 BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
                 BufferArg::from_raw_parts(weight.clone_handle(), hidden),

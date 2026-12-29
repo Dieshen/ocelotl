@@ -5,18 +5,16 @@
 use cubecl::prelude::*;
 use ocelotl_core::Result;
 
+use super::dispatch::wrapped;
 use super::{CubeClKernelBackend, WgpuDeviceBuffer, cubecl_wgpu_err, extract_wgpu_buf};
 use crate::DeviceTensor;
 
 const ELEMENT_THREADS: u32 = 256;
 
-/// Workgroups of [`ELEMENT_THREADS`] covering `total` cells, at most 65,535 per
-/// axis (the WebGPU limit). Kernels terminate past the output length.
+/// Workgroups of [`ELEMENT_THREADS`] covering `total` cells. Kernels terminate
+/// past the output length.
 pub(super) fn cell_count(total: usize) -> Result<CubeCount> {
-    let groups = u32::try_from(total.div_ceil(ELEMENT_THREADS as usize))
-        .map_err(|_| cubecl_wgpu_err("too many cells for one dispatch"))?;
-    let x = groups.clamp(1, 65_535);
-    Ok(CubeCount::Static(x, groups.div_ceil(x), 1))
+    wrapped("cells", total.div_ceil(ELEMENT_THREADS as usize))
 }
 
 pub(super) fn cell_dim() -> CubeDim {

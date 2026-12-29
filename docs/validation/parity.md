@@ -1192,6 +1192,12 @@ path's channel-major flatten.
     permutation fails both tests.
 - **Word error rate, measured**: 23 NOTSOFAR windows give a transcript identical
   to the CPU subsampler's (31.59%).
+- **Long windows, opt-in local execution** (`crates/models/tests/parakeet_long_window_gpu.rs`),
+  random weights: 2,046, 2,047 and 4,201 mel frames against the CPU, under the two
+  bounds above. One axis of a dispatch takes 65,535 workgroups on Vulkan; the first
+  convolution needs more from 2,047 frames (20.46 s) and the f16 copy before the
+  pointwise linear from about 41 s. `crates/kernels/tests/dispatch_limit_gpu.rs`
+  holds the operations themselves to that limit.
 - **CPU subsampler, channel-last**: `subsample()` runs the `conv_cl` row-range
   bodies on the pool. Row chunks are bit-identical to one call
   (`row_chunks_are_bit_identical_to_one_call`, and the existing pooled-vs-serial
