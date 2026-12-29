@@ -1307,7 +1307,31 @@ are kept as they are.
   own reading of the tensor it is named after, bit for bit. The filterbank equals the one
   the front end is tested with. The four tensors of the activity head are for training, and
   are checked but not kept.
-- **Not covered**: running the network.
+
+## Sortformer Encoder
+
+`sortformer::encoder` runs the 31 blocks on the CPU. The reference is NeMo's own
+`TransformerEncoder` in f32, on the same weights.
+
+- **Tiny encoder, default-on**: random weights, two blocks, every stage held to NeMo's
+  values on each CPU path, with the weights in f32 and in Q8_0. It is put together by the
+  code that loads the released one, so a swap there fails too.
+- **Released model, opt-in** (`OCELOTL_SORTFORMER_GGUF` and `OCELOTL_SORTFORMER_ENCODER`,
+  made as `fixtures/sortformer/README.md` says): all 31 blocks on 11 s of speech, each alone
+  on NeMo's input and all in a row.
+- **Bound**: what f32 rounding can do to a row, worked out from the reference alone before
+  the encoder was written: 2.3e-5 of the row for block 1. A block alone may use its own limit
+  or block 1's, whichever is less, and block `n` of a chain `2 n` times block 1's.
+- **Observed in f32**: at most 0.03 of the limit for a block alone and 0.01 in a row. After
+  all 31 blocks the furthest row is 1.9e-6 of itself from NeMo's.
+- **Observed in 8 bits, with VNNI**: the inputs are rounded too, and the furthest row ends up
+  1.5e-2 from NeMo's f32. A block alone moves as far as the same rounding moves the reference.
+  Without VNNI, Q8_0 weights give the f32 results.
+- **Tripwires**, on the tiny encoder alone: causal attention, the tanh GELU, queries, keys
+  and values swapped in pairs, norms swapped or left out, another rotary base, unrotated
+  keys, another epsilon and missing biases each fail. The closest is the epsilon, 1.6 times
+  over its limit; the tanh GELU is 12 times over.
+- **Not covered**: what 8 bits do to who is heard speaking, and more than one recording.
 
 ## Parakeet Mel Frontend, f64 FFT
 

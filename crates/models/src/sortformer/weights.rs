@@ -68,6 +68,17 @@ pub struct Upsample {
     pub bias: Vec<f32>,
 }
 
+/// The encoder, which [`super::encoder`] runs.
+#[derive(Debug, Clone)]
+pub struct Encoder {
+    pub heads: usize,
+    /// From [`FRAMES_PER_ROW`] joined mel frames to one row.
+    pub stack: PackedLinear,
+    pub embed_norm: Norm,
+    pub blocks: Vec<Block>,
+    pub final_norm: Norm,
+}
+
 /// Every weight that inference reads. Linear layers in Q8_0 stay in 8 bits.
 #[derive(Debug, Clone)]
 pub struct SortformerWeights {
@@ -75,11 +86,7 @@ pub struct SortformerWeights {
     pub filterbank: Vec<f32>,
     /// The row that stands for silence in the speaker cache.
     pub silence: Vec<f32>,
-    /// From [`FRAMES_PER_ROW`] joined mel frames to one row.
-    pub stack: PackedLinear,
-    pub embed_norm: Norm,
-    pub blocks: Vec<Block>,
-    pub final_norm: Norm,
+    pub encoder: Encoder,
     pub to_head: Affine,
     pub upsample: Upsample,
     pub hidden: Affine,
@@ -97,31 +104,10 @@ impl SortformerWeights {
             .collect();
         let mut file = Tensors(load_weights(path, &manifest, &names)?);
 
-        let blocks = (0..BLOCKS)
-            .map(|i| {
-                let name = |s: &str| format!("encoder.layers.{i}.{s}");
-                let [query, key, value] = split_qkv(file.take(&name("attn.w_qkv.weight"))?);
-                Ok(Block {
-                    attention_norm: file.norm(&name("norm1"))?,
-                    query: query.into_linear(WIDTH, WIDTH)?,
-                    key: key.into_linear(WIDTH, WIDTH)?,
-                    value: value.into_linear(WIDTH, WIDTH)?,
-                    attention_out: file.affine(&name("attn.out_proj"), WIDTH, WIDTH)?,
-                    feed_forward_norm: file.norm(&name("norm2"))?,
-                    expand: file.affine(&name("ffn.net.0"), WIDTH, FEED_FORWARD)?,
-                    contract: file.affine(&name("ffn.net.3"), FEED_FORWARD, WIDTH)?,
-                })
-            })
-            .collect::<Result<_>>()?;
         let weights = Self {
             filterbank: file.take("preprocessor.fb")?.into_f32(),
             silence: file.take("learnable_sil_emb")?.into_f32(),
-            stack: file
-                .take("encoder.pre_encode.proj.weight")?
-                .into_linear(FRAMES_PER_ROW * MEL_BANDS, WIDTH)?,
-            embed_norm: file.norm("encoder.embed_norm")?,
-            blocks,
-            final_norm: file.norm("encoder.final_norm")?,
+            encoder: file.encoder(EncoderSize::RELEASED)?,
             to_head: file.affine("encoder_proj", WIDTH, HEAD_WIDTH)?,
             upsample: Upsample {
                 weight: file.take("subpixel_upsample.weight")?.into_f32(),
@@ -137,14 +123,64 @@ impl SortformerWeights {
     }
 }
 
+/// What the encoder's tensors do not say by themselves.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct EncoderSize {
+    pub bands: usize,
+    pub width: usize,
+    pub heads: usize,
+    pub feed_forward: usize,
+    pub blocks: usize,
+}
+
+impl EncoderSize {
+    const RELEASED: Self = Self {
+        bands: MEL_BANDS,
+        width: WIDTH,
+        heads: HEADS,
+        feed_forward: FEED_FORWARD,
+        blocks: BLOCKS,
+    };
+}
+
 /// Tensors read and not yet used.
-struct Tensors(BTreeMap<String, Weights>);
+pub(super) struct Tensors(pub BTreeMap<String, Weights>);
 
 impl Tensors {
     fn take(&mut self, name: &str) -> Result<Weights> {
         self.0
             .remove(name)
             .ok_or_else(|| refused(format!("tensor `{name}` was not read")))
+    }
+
+    /// In a function of its own so that a test can put a small encoder together with it.
+    pub(super) fn encoder(&mut self, size: EncoderSize) -> Result<Encoder> {
+        let (width, wide) = (size.width, size.feed_forward);
+        let blocks = (0..size.blocks)
+            .map(|i| {
+                let name = |s: &str| format!("encoder.layers.{i}.{s}");
+                let [query, key, value] = split_qkv(self.take(&name("attn.w_qkv.weight"))?);
+                Ok(Block {
+                    attention_norm: self.norm(&name("norm1"))?,
+                    query: query.into_linear(width, width)?,
+                    key: key.into_linear(width, width)?,
+                    value: value.into_linear(width, width)?,
+                    attention_out: self.affine(&name("attn.out_proj"), width, width)?,
+                    feed_forward_norm: self.norm(&name("norm2"))?,
+                    expand: self.affine(&name("ffn.net.0"), width, wide)?,
+                    contract: self.affine(&name("ffn.net.3"), wide, width)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Encoder {
+            heads: size.heads,
+            stack: self
+                .take("encoder.pre_encode.proj.weight")?
+                .into_linear(FRAMES_PER_ROW * size.bands, width)?,
+            embed_norm: self.norm("encoder.embed_norm")?,
+            blocks,
+            final_norm: self.norm("encoder.final_norm")?,
+        })
     }
 
     fn norm(&mut self, name: &str) -> Result<Norm> {
@@ -507,11 +543,14 @@ mod tests {
         };
         same(&w.filterbank, "preprocessor.fb");
         same(&w.silence, "learnable_sil_emb");
-        same(&w.stack.to_out_by_in(), "encoder.pre_encode.proj.weight");
-        same(&w.embed_norm.weight, "encoder.embed_norm.weight");
-        same(&w.embed_norm.bias, "encoder.embed_norm.bias");
-        assert_eq!(w.blocks.len(), 31);
-        for (i, b) in w.blocks.iter().enumerate() {
+        same(
+            &w.encoder.stack.to_out_by_in(),
+            "encoder.pre_encode.proj.weight",
+        );
+        same(&w.encoder.embed_norm.weight, "encoder.embed_norm.weight");
+        same(&w.encoder.embed_norm.bias, "encoder.embed_norm.bias");
+        assert_eq!(w.encoder.blocks.len(), 31);
+        for (i, b) in w.encoder.blocks.iter().enumerate() {
             let name = |s: &str| format!("encoder.layers.{i}.{s}");
             let qkv = [&b.query, &b.key, &b.value].map(PackedLinear::to_out_by_in);
             assert!(
@@ -540,8 +579,8 @@ mod tests {
             same(&b.contract.weight.to_out_by_in(), &name("ffn.net.3.weight"));
             same(&b.contract.bias, &name("ffn.net.3.bias"));
         }
-        same(&w.final_norm.weight, "encoder.final_norm.weight");
-        same(&w.final_norm.bias, "encoder.final_norm.bias");
+        same(&w.encoder.final_norm.weight, "encoder.final_norm.weight");
+        same(&w.encoder.final_norm.bias, "encoder.final_norm.bias");
         same(&w.to_head.weight.to_out_by_in(), "encoder_proj.weight");
         same(&w.to_head.bias, "encoder_proj.bias");
         same(&w.upsample.weight, "subpixel_upsample.weight");
