@@ -178,6 +178,62 @@ fn a_norm_with_what_follows_it_matches_the_cpu() {
     }
 }
 
+/// Two or three steps in one launch, against the steps.
+#[test]
+#[ignore = "needs a GPU"]
+fn joined_steps_match_the_cpu() {
+    let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
+    let up = |x: &[f32]| gpu.upload(x).unwrap();
+    // One row takes more threads than many; and a width off their multiples.
+    for (rows, hidden) in [(1, 2048), (3, 2048), (70, 128), (9, 12)] {
+        let what = format!("{rows} rows of {hidden}");
+        let (x, y) = (data(rows * hidden, 1), data(rows * hidden, 2));
+        // Small enough for epsilon to matter.
+        let x: Vec<f32> = x.iter().map(|x| x * 1e-3).collect();
+        let y: Vec<f32> = y.iter().map(|y| y * 1e-3).collect();
+        let w = data(hidden, 3);
+        let sum: Vec<f32> = x.iter().zip(&y).map(|(x, y)| x + y).collect();
+        let normed = |x: &[f32]| {
+            let mut out = vec![0.0; x.len()];
+            cpu.rmsnorm(x, rows, hidden, &w, 1e-6, &mut out).unwrap();
+            out
+        };
+        soil(&gpu, x.len());
+        let (on_device, weight) = (up(&x), up(&w));
+        let got = gpu
+            .add_rmsnorm_d(&on_device, &up(&y), &weight, 1e-6)
+            .unwrap();
+        assert_close(&what, &on_device.to_host_owned().unwrap(), &sum);
+        assert_close(&what, &got.to_host_owned().unwrap(), &normed(&sum));
+        let short = up(&y[1..]);
+        assert!(
+            gpu.add_rmsnorm_d(&on_device, &short, &weight, 1e-6)
+                .is_err()
+        );
+
+        let mut gate = data(rows * hidden, 4);
+        gate[..2].copy_from_slice(&[-200.0, 200.0]);
+        let mut want = gate.clone();
+        cpu.silu_gate(&mut want, &normed(&x)).unwrap();
+        let gated = up(&gate);
+        gpu.silu_gate_rmsnorm_d(&gated, &up(&x), &weight, 1e-6)
+            .unwrap();
+        assert_close(&what, &gated.to_host_owned().unwrap(), &want);
+        assert!(
+            gpu.silu_gate_rmsnorm_d(&short, &up(&x), &weight, 1e-6)
+                .is_err()
+        );
+
+        let mut want = gate.clone();
+        cpu.silu_gate(&mut want, &y).unwrap();
+        let rows = gate.chunks_exact(hidden).zip(y.chunks_exact(hidden));
+        let halves: Vec<f32> = rows.flat_map(|(gate, up)| [gate, up].concat()).collect();
+        let got = gpu.silu_gate_halves_d(&up(&halves), hidden).unwrap();
+        assert_close(&what, &got.to_host_owned().unwrap(), &want);
+        assert!(gpu.silu_gate_halves_d(&up(&halves), hidden + 4).is_err());
+    }
+}
+
 /// Qwen3.5 turns the first quarter of a head, whose values pair up among themselves.
 #[test]
 #[ignore = "needs a GPU"]

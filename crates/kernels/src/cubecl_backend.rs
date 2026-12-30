@@ -62,7 +62,7 @@ pub use decoder_ops::{TOP_GROUP, best_of, top_of};
 #[cfg(feature = "_gpu")]
 use decoder_ops::{cell_count, cell_dim};
 #[cfg(feature = "_gpu")]
-pub use delta_net_ops::{DeltaNetTensors, L2Norm};
+pub use delta_net_ops::DeltaNetTensors;
 use dispatch::grid;
 #[cfg(feature = "_gpu")]
 use dispatch::wrapped;

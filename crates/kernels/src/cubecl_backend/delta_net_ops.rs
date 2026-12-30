@@ -9,8 +9,8 @@ use cubecl::prelude::*;
 use ocelotl_core::Result;
 
 use super::decoder_ops::{cell_count, cell_dim, check_len, resident};
-use super::dispatch::grid;
-use super::{CubeClKernelBackend, TextSpans, cubecl_wgpu_err};
+use super::dispatch::{grid, wrapped};
+use super::{CubeClKernelBackend, TextSpans, cubecl_wgpu_err, tree_sum_shared};
 use crate::delta_net::DeltaNetShape;
 use crate::{DeviceTensor, KernelBackend};
 
@@ -19,6 +19,8 @@ const LANES: usize = 4;
 /// Lines of a head's matrix that one workgroup takes, a thread each. With 64 an RX 6600M
 /// takes 3 to 25% longer, on Vulkan and on ROCm.
 const LINES: usize = 32;
+/// Threads of a workgroup that prepares one head, a power of two.
+const HEAD_THREADS: u32 = 64;
 
 /// The tensors of [`CubeClKernelBackend::gated_delta_net_d`], a row a token.
 #[derive(Clone, Copy)]
@@ -32,31 +34,7 @@ pub struct DeltaNetTensors<'a> {
     pub rates: &'a DeviceTensor,
 }
 
-/// What [`CubeClKernelBackend::l2_normalize_rows_d`] needs for rows of one width.
-pub struct L2Norm {
-    /// `1 / sqrt(width)` for each value.
-    weight: DeviceTensor,
-}
-
 impl CubeClKernelBackend {
-    pub fn place_l2_norm(&self, width: usize) -> Result<L2Norm> {
-        let weight = self.upload(&vec![1.0 / (width as f32).sqrt(); width])?;
-        Ok(L2Norm { weight })
-    }
-
-    /// [`crate::delta_net::l2_normalize_rows`] from `x` to `out`. `x / sqrt(sum + eps)` is
-    /// the RMS norm `x * weight / sqrt(sum / width + eps / width)`.
-    pub fn l2_normalize_rows_d(
-        &self,
-        x: &DeviceTensor,
-        norm: &L2Norm,
-        epsilon: f32,
-        out: &DeviceTensor,
-    ) -> Result<()> {
-        let width = norm.weight.len();
-        self.rmsnorm_rows_d(x, width, &norm.weight, epsilon / width as f32, out)
-    }
-
     /// Copy `width` columns of `x`, from column `first` of each `stride`, to `out`. With
     /// `after`, which `x` holds the new rows of, `out` is a cache: they go behind the
     /// positions that come before them there.
@@ -125,23 +103,67 @@ impl CubeClKernelBackend {
         Ok(())
     }
 
-    /// [`crate::delta_net::causal_depthwise`], then SiLU. `recent` holds the rows before
-    /// those of `x`, one fewer than the kernel; [`Self::keep_recent_rows_d`] moves it on
-    /// afterwards. `weight` is `[channels][kernel]`.
-    pub fn causal_depthwise_silu_d(
+    /// The other way round: the rows of `x`, `width` values each, to column `first` of the
+    /// rows of `out`, which have `stride`.
+    pub fn paste_columns_d(
+        &self,
+        x: &DeviceTensor,
+        width: usize,
+        out: &DeviceTensor,
+        stride: usize,
+        first: usize,
+    ) -> Result<()> {
+        const OP: &str = "paste_columns_d";
+        let (x, out) = (resident(OP, "x", x)?, resident(OP, "out", out)?);
+        let fits = first.checked_add(width).is_some_and(|end| end <= stride);
+        if width == 0 || !fits || x.len_f32 == 0 || x.len_f32 % width != 0 {
+            return Err(cubecl_wgpu_err(format!(
+                "{OP}: {} values, {width} columns at {first} of {stride}",
+                x.len_f32
+            )));
+        }
+        check_len(OP, "out", out, (x.len_f32 / width).checked_mul(stride))?;
+        // SAFETY: the columns lie inside each row, and cells past the last end early.
+        unsafe {
+            paste_columns_kernel::launch_unchecked(
+                &x.client,
+                cell_count(x.len_f32)?,
+                cell_dim(),
+                BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(out.clone_handle(), out.len_f32),
+                width,
+                stride,
+                first,
+            );
+        }
+        Ok(())
+    }
+
+    /// What a layer hands to the DeltaNet, from the product `x` that has a token's
+    /// queries, keys and values side by side: [`crate::delta_net::causal_depthwise`], SiLU,
+    /// and [`crate::delta_net::l2_normalize_rows`] on the queries and keys. Returns those,
+    /// then the values, as [`DeltaNetTensors`] wants them.
+    ///
+    /// `recent` holds the rows before those of `x`, one fewer than the convolution's
+    /// kernel; [`Self::keep_recent_rows_d`] moves it on afterwards. `weight` is
+    /// `[channels][kernel]`.
+    pub fn delta_net_inputs_d(
         &self,
         recent: &DeviceTensor,
         x: &DeviceTensor,
         weight: &DeviceTensor,
-        channels: usize,
-        out: &DeviceTensor,
-    ) -> Result<()> {
-        const OP: &str = "causal_depthwise_silu_d";
+        shape: DeltaNetShape,
+        epsilon: f32,
+    ) -> Result<(DeviceTensor, DeviceTensor)> {
+        const OP: &str = "delta_net_inputs_d";
         let (recent, x) = (resident(OP, "recent", recent)?, resident(OP, "x", x)?);
-        let (weight, out) = (resident(OP, "weight", weight)?, resident(OP, "out", out)?);
-        if channels == 0 || x.len_f32 == 0 || x.len_f32 % channels != 0 {
+        let weight = resident(OP, "weight", weight)?;
+        let pairs = 2 * shape.key_heads;
+        let groups = pairs + shape.value_heads;
+        let channels = groups * shape.width;
+        if pairs == 0 || channels == 0 || x.len_f32 == 0 || x.len_f32 % channels != 0 {
             return Err(cubecl_wgpu_err(format!(
-                "{OP}: {} values are not rows of {channels}",
+                "{OP}: {} values are not rows of {shape:?}",
                 x.len_f32
             )));
         }
@@ -151,22 +173,34 @@ impl CubeClKernelBackend {
         }
         check_len(OP, "weight", weight, Some(kernel * channels))?;
         check_len(OP, "recent", recent, Some((kernel - 1) * channels))?;
-        check_len(OP, "out", out, Some(x.len_f32))?;
-        // SAFETY: the lengths were checked above, and cells past the last end early.
+        let rows = x.len_f32 / channels;
+        let queries_and_keys = self.alloc(rows * pairs * shape.width)?;
+        let values = self.alloc(rows * shape.value_heads * shape.width)?;
+        let (pairs_out, values_out) = (
+            resident(OP, "queries_and_keys", &queries_and_keys)?,
+            resident(OP, "values", &values)?,
+        );
+        // SAFETY: the lengths were checked above, and groups past the last end early.
         unsafe {
-            causal_depthwise_silu_kernel::launch_unchecked(
+            delta_net_inputs_kernel::launch_unchecked(
                 &x.client,
-                cell_count(x.len_f32)?,
-                cell_dim(),
+                wrapped(OP, rows * groups)?,
+                CubeDim::new_1d(HEAD_THREADS),
                 BufferArg::from_raw_parts(recent.clone_handle(), recent.len_f32),
                 BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
                 BufferArg::from_raw_parts(weight.clone_handle(), weight.len_f32),
-                BufferArg::from_raw_parts(out.clone_handle(), out.len_f32),
-                channels,
+                BufferArg::from_raw_parts(pairs_out.clone_handle(), pairs_out.len_f32),
+                BufferArg::from_raw_parts(values_out.clone_handle(), values_out.len_f32),
+                rows * groups,
+                pairs,
+                groups,
+                shape.width,
                 kernel,
+                epsilon,
+                HEAD_THREADS as usize,
             );
         }
-        Ok(())
+        Ok((queries_and_keys, values))
     }
 
     /// Leave in `recent`, in its own memory, the last rows of it and `x` together.
@@ -202,36 +236,35 @@ impl CubeClKernelBackend {
     }
 
     /// For each token and head, `exp(softplus(alpha + bias) * decay)` and
-    /// `sigmoid(beta)`, side by side in `out`.
+    /// `sigmoid(beta)`, side by side in `out`. A row of `x` has the alphas of all heads,
+    /// then the betas.
     pub fn delta_net_rates_d(
         &self,
-        alpha: &DeviceTensor,
-        beta: &DeviceTensor,
+        x: &DeviceTensor,
         bias: &DeviceTensor,
         decay: &DeviceTensor,
         out: &DeviceTensor,
     ) -> Result<()> {
         const OP: &str = "delta_net_rates_d";
-        let (alpha, beta) = (resident(OP, "alpha", alpha)?, resident(OP, "beta", beta)?);
+        let x = resident(OP, "x", x)?;
         let (bias, decay) = (resident(OP, "bias", bias)?, resident(OP, "decay", decay)?);
         let out = resident(OP, "out", out)?;
-        let (cells, heads) = (alpha.len_f32, bias.len_f32);
-        if heads == 0 || cells == 0 || cells % heads != 0 {
+        let (cells, heads) = (x.len_f32 / 2, bias.len_f32);
+        if heads == 0 || cells == 0 || x.len_f32 % (2 * heads) != 0 {
             return Err(cubecl_wgpu_err(format!(
-                "{OP}: {cells} values are not rows of {heads}"
+                "{OP}: {} values are not rows of two for {heads} heads",
+                x.len_f32
             )));
         }
-        check_len(OP, "beta", beta, Some(cells))?;
         check_len(OP, "decay", decay, Some(heads))?;
-        check_len(OP, "out", out, cells.checked_mul(2))?;
+        check_len(OP, "out", out, Some(x.len_f32))?;
         // SAFETY: the lengths were checked above, and cells past the last end early.
         unsafe {
             delta_net_rates_kernel::launch_unchecked(
-                &alpha.client,
+                &x.client,
                 cell_count(cells)?,
                 cell_dim(),
-                BufferArg::from_raw_parts(alpha.clone_handle(), cells),
-                BufferArg::from_raw_parts(beta.clone_handle(), cells),
+                BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
                 BufferArg::from_raw_parts(bias.clone_handle(), heads),
                 BufferArg::from_raw_parts(decay.clone_handle(), heads),
                 BufferArg::from_raw_parts(out.clone_handle(), out.len_f32),
@@ -336,9 +369,18 @@ fn columns_kernel(
     }
 }
 
+#[cube(launch_unchecked)]
+fn paste_columns_kernel(x: &[f32], out: &mut [f32], width: usize, stride: usize, first: usize) {
+    let i = ABSOLUTE_POS;
+    if i >= x.len() {
+        terminate!();
+    }
+    out[i / width * stride + first + i % width] = x[i];
+}
+
 /// `x / (1 + exp(-x))`. Below -88 that is 0 to f32 precision and `exp(-x)` overflows.
 #[cube]
-fn silu(x: f32) -> f32 {
+pub(super) fn silu(x: f32) -> f32 {
     let x = f32::max(x, -88.0);
     x / (1.0 + f32::exp(-x))
 }
@@ -360,28 +402,60 @@ fn row_of_both(
     }
 }
 
+/// A workgroup for one head of a token's queries, keys or values.
 #[cube(launch_unchecked)]
-fn causal_depthwise_silu_kernel(
+#[allow(clippy::too_many_arguments)]
+fn delta_net_inputs_kernel(
     recent: &[f32],
     x: &[f32],
     weight: &[f32],
-    out: &mut [f32],
-    #[comptime] channels: usize,
+    queries_and_keys: &mut [f32],
+    values: &mut [f32],
+    heads: usize,
+    #[comptime] pairs: usize,
+    #[comptime] groups: usize,
+    #[comptime] width: usize,
     #[comptime] kernel: usize,
+    epsilon: f32,
+    #[comptime] threads: usize,
 ) {
-    let cell = ABSOLUTE_POS;
-    if cell >= out.len() {
+    let at = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
+    if at >= heads {
         terminate!();
     }
-    let (row, channel) = (cell / channels, cell % channels);
+    let (row, group) = (at / groups, at % groups);
+    let channels = comptime!(groups * width);
     let history = comptime!(kernel - 1);
-    let mut sum = f32::new(0.0);
-    #[unroll]
-    for i in 0..kernel {
-        let value = row_of_both(recent, x, row + i, channel, channels, history);
-        sum += value * weight[channel * kernel + i];
+    let tid = UNIT_POS as usize;
+    let mut mixed = Shared::<[f32]>::new_slice(width);
+    let mut sums = Shared::<[f32]>::new_slice(threads);
+    let mut squares = f32::new(0.0);
+    for c in range_stepped(tid, width, threads) {
+        let channel = group * width + c;
+        let mut sum = f32::new(0.0);
+        #[unroll]
+        for i in 0..kernel {
+            let value = row_of_both(recent, x, row + i, channel, channels, history);
+            sum += value * weight[channel * kernel + i];
+        }
+        let value = silu(sum);
+        mixed[c] = value;
+        squares += value * value;
     }
-    out[cell] = silu(sum);
+    sums[tid] = squares;
+    sync_cube();
+    tree_sum_shared(&mut sums, tid, threads);
+    if group < pairs {
+        let scale = 1.0 / f32::sqrt(sums[0] + epsilon);
+        for c in range_stepped(tid, width, threads) {
+            queries_and_keys[(row * pairs + group) * width + c] = mixed[c] * scale;
+        }
+    } else {
+        let head = row * (groups - pairs) + group - pairs;
+        for c in range_stepped(tid, width, threads) {
+            values[head * width + c] = mixed[c];
+        }
+    }
 }
 
 /// A thread a channel. It fills the rows from the oldest on, each from a later one, so it
@@ -410,26 +484,23 @@ fn keep_recent_rows_kernel(
 }
 
 #[cube(launch_unchecked)]
-fn delta_net_rates_kernel(
-    alpha: &[f32],
-    beta: &[f32],
-    bias: &[f32],
-    decay: &[f32],
-    out: &mut [f32],
-) {
+fn delta_net_rates_kernel(x: &[f32], bias: &[f32], decay: &[f32], out: &mut [f32]) {
     let i = ABSOLUTE_POS;
-    if i >= alpha.len() {
+    if 2 * i >= x.len() {
         terminate!();
     }
-    let head = i % bias.len();
-    let x = alpha[i] + bias[head];
+    let heads = bias.len();
+    let head = i % heads;
+    let alpha = i / heads * 2 * heads + head;
+    let beta = x[alpha + heads];
+    let x = x[alpha] + bias[head];
     // ggml's softplus.
     let mut soft = x;
     if x <= 20.0 {
         soft = f32::ln(1.0 + f32::exp(x));
     }
     out[2 * i] = f32::exp(soft * decay[head]);
-    out[2 * i + 1] = 1.0 / (1.0 + f32::exp(-f32::max(beta[i], -88.0)));
+    out[2 * i + 1] = 1.0 / (1.0 + f32::exp(-f32::max(beta, -88.0)));
 }
 
 /// A thread a line, which it keeps to itself until the last token. In shared memory the

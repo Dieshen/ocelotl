@@ -6,15 +6,13 @@
 //!
 //! There is one way through a layer here too, for a prompt and for a written token.
 
-use std::sync::Arc;
-
-use ocelotl_kernels::cubecl_backend::{DeltaNetTensors, DeviceQueue, L2Norm, TextSpans, Turn};
+use ocelotl_kernels::cubecl_backend::{DeltaNetTensors, DeviceQueue, TextSpans, Turn};
 use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::{CubeClKernelBackend, DeviceTensor, KernelBackend};
 
 use super::*;
 use crate::gguf::device::{
-    HostRope, Projection, RopeTables, limit_queue, output_logits, place_output, project,
+    HostRope, Joined, Projection, RopeTables, limit_queue, output_logits, place_output, project,
     project_each, scaled_rows,
 };
 
@@ -25,15 +23,13 @@ const MAX_ROWS: usize = 1536;
 struct DeviceDelta {
     qkv: Projection,
     gate: Projection,
-    alpha: Projection,
-    beta: Projection,
+    /// The alphas of all heads, then the betas.
+    alpha_beta: Joined,
     out: Projection,
     conv: DeviceTensor,
     bias: DeviceTensor,
     decay: DeviceTensor,
     norm: DeviceTensor,
-    /// Of the queries and keys, a head at a time.
-    length: Arc<L2Norm>,
 }
 
 struct DeviceAttention {
@@ -54,8 +50,7 @@ struct DeviceLayer {
     norm: DeviceTensor,
     mixer: DeviceMixer,
     ffn_norm: DeviceTensor,
-    ffn_gate: Projection,
-    ffn_up: Projection,
+    ffn_gate_up: Joined,
     ffn_down: Projection,
 }
 
@@ -163,7 +158,6 @@ impl Qwen35DeviceModel {
         } = model;
         let b = &backend;
         let place = |matrix: &GgufMatrix| Projection::place(b, matrix, round);
-        let length = Arc::new(b.place_l2_norm(config.delta.width)?);
         let layers = layers
             .into_iter()
             .map(|layer| {
@@ -171,14 +165,12 @@ impl Qwen35DeviceModel {
                     Mixer::Delta(w) => DeviceMixer::Delta(Box::new(DeviceDelta {
                         qkv: place(&w.qkv)?,
                         gate: place(&w.gate)?,
-                        alpha: place(&w.alpha)?,
-                        beta: place(&w.beta)?,
+                        alpha_beta: Joined::place(b, &[&w.alpha, &w.beta], round)?,
                         out: place(&w.out)?,
                         conv: b.upload(&w.conv)?,
                         bias: b.upload(&w.bias)?,
                         decay: b.upload(&w.decay)?,
                         norm: b.upload(&w.norm)?,
-                        length: length.clone(),
                     })),
                     Mixer::Attention(w) => DeviceMixer::Attention(Box::new(DeviceAttention {
                         q_and_gate: place(&w.q_and_gate)?,
@@ -193,8 +185,7 @@ impl Qwen35DeviceModel {
                     norm: b.upload(&layer.norm)?,
                     mixer,
                     ffn_norm: b.upload(&layer.ffn_norm)?,
-                    ffn_gate: place(&layer.ffn_gate)?,
-                    ffn_up: place(&layer.ffn_up)?,
+                    ffn_gate_up: Joined::place(b, &[&layer.ffn_gate, &layer.ffn_up], round)?,
                     ffn_down: place(&layer.ffn_down)?,
                 })
             })
@@ -342,15 +333,16 @@ impl Qwen35DeviceModel {
         for part in tokens.chunks(MAX_ROWS) {
             let hidden = self.embed(part)?;
             let pass = self.pass(past, part.len())?;
+            let mut normed = self.norm(&hidden, &self.layers[0].norm, self.config.rms_norm_eps)?;
             for (index, kept) in kept.iter().enumerate() {
-                self.layer(index, &hidden, &pass, kept, &mut |_, _| Ok(()))?;
+                normed = self.layer(index, &hidden, normed, &pass, kept, &mut |_, _| Ok(()))?;
                 limit_queue(b, index, part.len())?;
             }
             past += part.len();
             let skipped = first.saturating_sub(before);
             before += part.len();
             if skipped < part.len() {
-                logits.extend(self.logits(&hidden, part.len(), skipped)?);
+                logits.extend(self.logits(&normed, part.len(), skipped)?);
             }
         }
         Ok(logits)
@@ -387,26 +379,29 @@ impl Qwen35DeviceModel {
         Ok(out)
     }
 
-    /// The logits of rows `first..rows` of the last layer's output.
-    fn logits(&self, hidden: &DeviceTensor, rows: usize, first: usize) -> Result<Vec<f32>> {
+    /// The logits of rows `first..rows` of what the last layer returned.
+    fn logits(&self, normed: &DeviceTensor, rows: usize, first: usize) -> Result<Vec<f32>> {
         let (cfg, b) = (&self.config, &self.backend);
-        let wanted = b.rows_from_d(hidden, cfg.embedding_length, first)?;
-        let normed = self.norm(&wanted, &self.output_norm, cfg.rms_norm_eps)?;
-        output_logits(b, &self.output, &normed, rows - first, cfg.vocab)
+        if first == 0 {
+            return output_logits(b, &self.output, normed, rows, cfg.vocab);
+        }
+        let wanted = b.rows_from_d(normed, cfg.embedding_length, first)?;
+        output_logits(b, &self.output, &wanted, rows - first, cfg.vocab)
     }
 
-    /// One layer: `hidden` holds a row a token and is changed.
+    /// One layer: `hidden` holds a row a token and is changed, and `x` is its norm for
+    /// this layer. Returns its norm for what comes next.
     fn layer(
         &self,
         index: usize,
         hidden: &DeviceTensor,
+        x: DeviceTensor,
         pass: &Pass,
         kept: &DeviceLayerState,
         see: DeviceObserver<'_>,
-    ) -> Result<()> {
+    ) -> Result<DeviceTensor> {
         let (b, eps) = (&self.backend, self.config.rms_norm_eps);
         let layer = &self.layers[index];
-        let x = self.norm(hidden, &layer.norm, eps)?;
         see("attn_norm", &x)?;
         let mixed = match (&layer.mixer, kept) {
             (DeviceMixer::Delta(w), DeviceLayerState::Delta { recent, matrices }) => {
@@ -417,17 +412,18 @@ impl Qwen35DeviceModel {
             }
             _ => return Err(refused("state", "of another model".to_string())),
         };
-        b.add_scale_inplace_d(hidden, &mixed, 1.0)?;
+        let x = b.add_rmsnorm_d(hidden, &mixed, &layer.ffn_norm, eps)?;
         see("attn_residual", hidden)?;
-
-        let x = self.norm(hidden, &layer.ffn_norm, eps)?;
         see("attn_post_norm", &x)?;
-        let wide = project_each(b, &x, pass.rows, &[&layer.ffn_gate, &layer.ffn_up])?;
-        b.silu_gate_d(&wide[0], &wide[1])?;
-        let out = project(b, &wide[0], pass.rows, &layer.ffn_down)?;
+        let wide = layer.ffn_gate_up.project(b, &x, pass.rows)?;
+        let gated = b.silu_gate_halves_d(&wide, self.config.feed_forward_length)?;
+        let out = project(b, &gated, pass.rows, &layer.ffn_down)?;
         see("ffn_out", &out)?;
-        b.add_scale_inplace_d(hidden, &out, 1.0)?;
-        see("l_out", hidden)
+        let next = self.layers.get(index + 1);
+        let next = next.map_or(&self.output_norm, |layer| &layer.norm);
+        let normed = b.add_rmsnorm_d(hidden, &out, next, eps)?;
+        see("l_out", hidden)?;
+        Ok(normed)
     }
 
     /// One layer alone, from the start of a text, on `hidden` as another program has it.
@@ -441,7 +437,9 @@ impl Qwen35DeviceModel {
         let rows = hidden.len() / self.config.embedding_length;
         let kept = self.new_layer_state(self.config.recurrent[index], rows)?;
         let hidden = self.backend.upload(hidden)?;
-        self.layer(index, &hidden, &self.pass(0, rows)?, &kept, see)
+        let x = self.norm(&hidden, &self.layers[index].norm, self.config.rms_norm_eps)?;
+        self.layer(index, &hidden, x, &self.pass(0, rows)?, &kept, see)?;
+        Ok(())
     }
 
     fn delta(
@@ -454,30 +452,21 @@ impl Qwen35DeviceModel {
         see: DeviceObserver<'_>,
     ) -> Result<DeviceTensor> {
         let (cfg, b, rows) = (&self.config, &self.backend, pass.rows);
-        let shape = cfg.delta;
-        let channels = cfg.delta_channels();
-        let pairs = 2 * shape.key_heads * shape.width;
-
-        let made = project_each(b, x, rows, &[&w.qkv, &w.gate, &w.alpha, &w.beta])?;
-        let [mixed, z, alpha, beta] = made.as_slice() else {
+        let made = project_each(b, x, rows, &[&w.qkv, &w.gate])?;
+        let [mixed, z] = made.as_slice() else {
             unreachable!("one for each weight");
         };
         see("linear_attn_qkv_mixed", mixed)?;
         see("z", z)?;
-        let rates = b.alloc(2 * alpha.len())?;
-        b.delta_net_rates_d(alpha, beta, &w.bias, &w.decay, &rates)?;
+        let alpha_beta = w.alpha_beta.project(b, x, rows)?;
+        let rates = b.alloc(alpha_beta.len())?;
+        b.delta_net_rates_d(&alpha_beta, &w.bias, &w.decay, &rates)?;
         see("rates", &rates)?;
 
-        let qkv = b.alloc(mixed.len())?;
-        b.causal_depthwise_silu_d(recent, mixed, &w.conv, channels, &qkv)?;
-        b.keep_recent_rows_d(recent, mixed, channels)?;
-        let both = b.alloc(rows * pairs)?;
-        b.columns_d(&qkv, channels, 0, pairs, &both, None)?;
-        let queries_and_keys = b.alloc(both.len())?;
-        b.l2_normalize_rows_d(&both, &w.length, cfg.rms_norm_eps, &queries_and_keys)?;
+        let (queries_and_keys, values) =
+            b.delta_net_inputs_d(recent, mixed, &w.conv, cfg.delta, cfg.rms_norm_eps)?;
+        b.keep_recent_rows_d(recent, mixed, cfg.delta_channels())?;
         see("queries_and_keys", &queries_and_keys)?;
-        let values = b.alloc(rows * cfg.delta_width())?;
-        b.columns_d(&qkv, channels, pairs, cfg.delta_width(), &values, None)?;
 
         let out = b.alloc(values.len())?;
         let tokens = DeltaNetTensors {
@@ -485,10 +474,9 @@ impl Qwen35DeviceModel {
             values: &values,
             rates: &rates,
         };
-        b.gated_delta_net_d(rows, shape, tokens, matrices, &out)?;
+        b.gated_delta_net_d(rows, cfg.delta, tokens, matrices, &out)?;
         see("attn_output", &out)?;
-        let out = self.norm(&out, &w.norm, cfg.rms_norm_eps)?;
-        b.silu_gate_d(z, &out)?;
+        b.silu_gate_rmsnorm_d(z, &out, &w.norm, cfg.rms_norm_eps)?;
         see("final_output", z)?;
         let out = project(b, z, rows, &w.out)?;
         see("linear_attn_out", &out)?;
