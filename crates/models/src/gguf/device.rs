@@ -69,6 +69,51 @@ impl Projection {
     }
 }
 
+/// Matrices with the same inputs whose outputs are wanted side by side.
+pub(crate) enum Joined {
+    /// In one format, as one matrix: one launch for all of them.
+    One(Projection),
+    Each(Vec<Projection>),
+}
+
+impl Joined {
+    pub(crate) fn place(
+        b: &CubeClKernelBackend,
+        matrices: &[&GgufMatrix],
+        round: bool,
+    ) -> Result<Self> {
+        Ok(match GgufMatrix::joined(matrices)? {
+            Some(matrix) => Self::One(Projection::place(b, &matrix, round)?),
+            None => {
+                let each = matrices.iter().map(|m| Projection::place(b, m, round));
+                Self::Each(each.collect::<Result<_>>()?)
+            }
+        })
+    }
+
+    /// `[rows][outputs of the first, of the second, ...]`.
+    pub(crate) fn project(
+        &self,
+        b: &CubeClKernelBackend,
+        x: &DeviceTensor,
+        rows: usize,
+    ) -> Result<DeviceTensor> {
+        let parts = match self {
+            Self::One(matrix) => return project(b, x, rows, matrix),
+            Self::Each(parts) => parts,
+        };
+        let stride = parts.iter().map(Projection::out_features).sum();
+        let out = b.alloc(rows * stride)?;
+        let mut first = 0;
+        for part in parts {
+            let width = part.out_features();
+            b.paste_columns_d(&project(b, x, rows, part)?, width, &out, stride, first)?;
+            first += width;
+        }
+        Ok(out)
+    }
+}
+
 pub(crate) fn not_finite() -> OcelotlError {
     OcelotlError::Runtime(RuntimeError {
         message: "the GPU pass produced logits that are not finite".to_string(),

@@ -143,6 +143,63 @@ impl GgufMatrix {
             .collect()
     }
 
+    /// `matrices` as one with all their outputs, or `None` where their formats differ.
+    #[cfg(any(test, feature = "_gpu"))]
+    pub(crate) fn joined(matrices: &[&Self]) -> Result<Option<Self>> {
+        let Some((first, rest)) = matrices.split_first() else {
+            return Ok(None);
+        };
+        match first {
+            Self::Quantized(kind, table) => {
+                let (mut data, mut outputs) = (table.bytes().to_vec(), table.row_count());
+                for other in rest {
+                    match other {
+                        Self::Quantized(k, t) if k == kind && t.row_len() == table.row_len() => {
+                            data.extend_from_slice(t.bytes());
+                            outputs += t.row_count();
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                let raw = LoadedGgufKQuantTensorBytes {
+                    name: "joined".to_string(),
+                    shape: vec![table.row_len(), outputs],
+                    tensor_type: table.tensor_type(),
+                    data,
+                };
+                Ok(Some(Self::Quantized(
+                    kind.clone(),
+                    GgufQuantizedRows::new(raw)?,
+                )))
+            }
+            Self::Dense {
+                input_features,
+                output_features,
+                values,
+            } => {
+                let (mut all, mut outputs) = (values.clone(), *output_features);
+                for other in rest {
+                    match other {
+                        Self::Dense {
+                            input_features: i,
+                            output_features: o,
+                            values,
+                        } if i == input_features => {
+                            all.extend_from_slice(values);
+                            outputs += o;
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                Ok(Some(Self::Dense {
+                    input_features: *input_features,
+                    output_features: outputs,
+                    values: all,
+                }))
+            }
+        }
+    }
+
     /// `[rows][inputs]` in, `[rows][outputs]` out.
     pub(crate) fn project(
         &self,
@@ -562,4 +619,61 @@ pub(crate) fn invalid_at(path: Option<&Path>, field: &str, message: &str) -> Oce
         field: Some(field.to_string()),
         message: message.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocelotl_kernels::CpuKernelBackend;
+
+    fn quantized(tensor_type: GgmlTensorType, outputs: usize, seed: u8) -> GgufMatrix {
+        let (kind, block, inputs) = match tensor_type {
+            GgmlTensorType::Q8_0 => (NativeProjectionKind::Q8_0, Q8_0_BLOCK_BYTES, QK8_0),
+            _ => (NativeProjectionKind::Q4K, GGML_Q4_K_BLOCK_BYTES, 256),
+        };
+        // Any bytes are weights, but a scale of these is a finite half.
+        let data =
+            (0..outputs * block).map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed) & 0x3f);
+        let raw = LoadedGgufKQuantTensorBytes {
+            name: "w".to_string(),
+            shape: vec![inputs, outputs],
+            tensor_type,
+            data: data.collect(),
+        };
+        GgufMatrix::Quantized(kind, GgufQuantizedRows::new(raw).unwrap())
+    }
+
+    fn dense(outputs: usize, seed: f32) -> GgufMatrix {
+        GgufMatrix::Dense {
+            input_features: 32,
+            output_features: outputs,
+            values: (0..32 * outputs).map(|i| (i as f32 + seed).sin()).collect(),
+        }
+    }
+
+    #[test]
+    fn joined_matrices_give_their_products_side_by_side() {
+        use GgmlTensorType::{Q4K, Q8_0};
+        let kernels = CpuKernelBackend::scalar();
+        for (a, b, inputs) in [
+            (dense(3, 0.0), dense(5, 9.0), 32),
+            (quantized(Q8_0, 3, 1), quantized(Q8_0, 2, 5), 32),
+            (quantized(Q4K, 2, 3), quantized(Q4K, 4, 11), 256),
+        ] {
+            let x: Vec<f32> = (0..2 * inputs).map(|i| (i as f32 * 0.7).cos()).collect();
+            let both = GgufMatrix::joined(&[&a, &b]).unwrap().unwrap();
+            let got = both.project(&kernels, &x, 2).unwrap();
+            let (a, b) = (
+                a.project(&kernels, &x, 2).unwrap(),
+                b.project(&kernels, &x, 2).unwrap(),
+            );
+            let rows = a.chunks_exact(a.len() / 2).zip(b.chunks_exact(b.len() / 2));
+            let want: Vec<f32> = rows.flat_map(|(a, b)| [a, b].concat()).collect();
+            assert!(want.iter().all(|x| x.is_finite() && *x != 0.0));
+            assert_eq!(got, want);
+        }
+        let mixed = [&dense(3, 0.0), &quantized(Q8_0, 3, 1)];
+        assert!(GgufMatrix::joined(&mixed).unwrap().is_none());
+        assert!(GgufMatrix::joined(&[]).unwrap().is_none());
+    }
 }

@@ -12,6 +12,7 @@ use half::f16;
 use ocelotl_core::Result;
 
 use super::decoder_ops::{cell_count, cell_dim, check_len, resident, swap};
+use super::delta_net_ops::silu;
 use super::dispatch::wrapped;
 use super::int8_linear::Rounded;
 use super::packed_linear::signed_byte;
@@ -353,6 +354,105 @@ impl CubeClKernelBackend {
         }
         swap(residual, output);
         Ok(())
+    }
+
+    /// `x += y`, and the norm of the new `x` as `rmsnorm_rows_d` makes it: the end of one
+    /// block of a layer and the start of the next in one launch.
+    pub fn add_rmsnorm_d(
+        &self,
+        x: &DeviceTensor,
+        y: &DeviceTensor,
+        weight: &DeviceTensor,
+        eps: f32,
+    ) -> Result<DeviceTensor> {
+        const OP: &str = "add_rmsnorm_d";
+        let normed = self.alloc(x.len())?;
+        let (x, y) = (resident(OP, "x", x)?, resident(OP, "y", y)?);
+        let weight = resident(OP, "weight", weight)?;
+        let (hidden, out) = (weight.len_f32, resident(OP, "out", &normed)?);
+        let rows = whole_rows(OP, x, hidden)?;
+        check_len(OP, "y", y, Some(x.len_f32))?;
+        let sum = x.client.empty(size_of::<f32>() * x.len_f32);
+        let threads = norm_threads(&x.client, rows);
+        // SAFETY: lengths were checked above and the kernel stops past `rows`.
+        unsafe {
+            add_rmsnorm_kernel::launch_unchecked(
+                &x.client,
+                wrapped(OP, rows)?,
+                CubeDim::new_1d(threads),
+                BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(y.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(weight.clone_handle(), hidden),
+                BufferArg::from_raw_parts(sum.clone(), x.len_f32),
+                BufferArg::from_raw_parts(out.clone_handle(), x.len_f32),
+                rows,
+                hidden,
+                eps,
+                threads as usize,
+            );
+        }
+        swap(x, sum);
+        Ok(normed)
+    }
+
+    /// `gate = silu(gate) * norm(x)`, the norm being that of `rmsnorm_rows_d`.
+    pub fn silu_gate_rmsnorm_d(
+        &self,
+        gate: &DeviceTensor,
+        x: &DeviceTensor,
+        weight: &DeviceTensor,
+        eps: f32,
+    ) -> Result<()> {
+        const OP: &str = "silu_gate_rmsnorm_d";
+        let (gate, x) = (resident(OP, "gate", gate)?, resident(OP, "x", x)?);
+        let weight = resident(OP, "weight", weight)?;
+        let hidden = weight.len_f32;
+        let rows = whole_rows(OP, x, hidden)?;
+        check_len(OP, "gate", gate, Some(x.len_f32))?;
+        let output = x.client.empty(size_of::<f32>() * x.len_f32);
+        // SAFETY: lengths were checked above and the kernel stops past `rows`.
+        unsafe {
+            silu_gate_rmsnorm_kernel::launch_unchecked(
+                &x.client,
+                wrapped(OP, rows)?,
+                CubeDim::new_1d(NORM_THREADS),
+                BufferArg::from_raw_parts(gate.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(weight.clone_handle(), hidden),
+                BufferArg::from_raw_parts(output.clone(), x.len_f32),
+                rows,
+                hidden,
+                eps,
+                NORM_THREADS as usize,
+            );
+        }
+        swap(gate, output);
+        Ok(())
+    }
+
+    /// `silu(gate) * up` for rows that hold `width` values of `gate`, then as many of
+    /// `up`. `width` is a multiple of four.
+    pub fn silu_gate_halves_d(&self, x: &DeviceTensor, width: usize) -> Result<DeviceTensor> {
+        const OP: &str = "silu_gate_halves_d";
+        let out = self.alloc(x.len() / 2)?;
+        let (x, gated) = (resident(OP, "x", x)?, resident(OP, "out", &out)?);
+        whole_rows(OP, x, 2 * width)?;
+        if width % LANES != 0 {
+            return Err(cubecl_wgpu_err(format!("{OP}: a width of {width}")));
+        }
+        // SAFETY: `x` is whole rows, and cells past the last end early.
+        unsafe {
+            silu_gate_halves_kernel::launch_unchecked(
+                &x.client,
+                cell_count(gated.len_f32 / LANES)?,
+                cell_dim(),
+                LANES,
+                BufferArg::from_raw_parts(x.clone_handle(), x.len_f32),
+                BufferArg::from_raw_parts(gated.clone_handle(), gated.len_f32),
+                width / LANES,
+            );
+        }
+        Ok(out)
     }
 
     /// `rmsnorm_rows_d` written into `out` after the positions that `after` puts
@@ -1524,6 +1624,83 @@ fn rmsnorm_add_kernel(
     for c in range_stepped(UNIT_POS as usize, hidden, CUBE_DIM as usize) {
         output[start + c] = residual[start + c] + x[start + c] * inv * weight[c];
     }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn add_rmsnorm_kernel(
+    x: &[f32],
+    y: &[f32],
+    weight: &[f32],
+    sum: &mut [f32],
+    output: &mut [f32],
+    rows: usize,
+    #[comptime] hidden: usize,
+    eps: f32,
+    #[comptime] threads: usize,
+) {
+    let row = cube_row();
+    if row >= rows {
+        terminate!();
+    }
+    let start = row * hidden;
+    let tid = UNIT_POS as usize;
+    let mut sums = Shared::<[f32]>::new_slice(threads);
+    let mut squares = f32::new(0.0);
+    for c in range_stepped(tid, hidden, threads) {
+        let v = x[start + c] + y[start + c];
+        squares += v * v;
+    }
+    sums[tid] = squares;
+    sync_cube();
+    tree_sum_shared(&mut sums, tid, threads);
+    let inv = f32::new(1.0) / f32::sqrt(sums[0] / f32::cast_from(hidden as u32) + eps);
+    for c in range_stepped(tid, hidden, threads) {
+        let v = x[start + c] + y[start + c];
+        sum[start + c] = v;
+        output[start + c] = v * inv * weight[c];
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn silu_gate_rmsnorm_kernel(
+    gate: &[f32],
+    x: &[f32],
+    weight: &[f32],
+    output: &mut [f32],
+    rows: usize,
+    #[comptime] hidden: usize,
+    eps: f32,
+    #[comptime] threads: usize,
+) {
+    let row = cube_row();
+    if row >= rows {
+        terminate!();
+    }
+    let start = row * hidden;
+    let inv = inverse_rms(x, start, hidden, eps, threads);
+    for c in range_stepped(UNIT_POS as usize, hidden, CUBE_DIM as usize) {
+        output[start + c] = silu(gate[start + c]) * (x[start + c] * inv * weight[c]);
+    }
+}
+
+#[cube(launch_unchecked)]
+fn silu_gate_halves_kernel<N: Size>(
+    x: &[Vector<f32, N>],
+    out: &mut [Vector<f32, N>],
+    #[comptime] vectors: usize,
+) {
+    let i = ABSOLUTE_POS;
+    if i >= out.len() {
+        terminate!();
+    }
+    let at = i / vectors * 2 * vectors + i % vectors;
+    let one = Vector::new(1.0);
+    // As in `gate_kernel`.
+    let z = <Vector<f32, N> as FloatOps>::max(x[at], Vector::<f32, N>::new(-88.0));
+    let minus_z = Vector::new(0.0) - z;
+    out[i] = z / (one + Vector::exp(minus_z)) * x[at + vectors];
 }
 
 #[cube(launch_unchecked)]

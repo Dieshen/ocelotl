@@ -217,49 +217,74 @@ fn a_delta_net_that_does_not_fit_is_refused() {
     assert!(run(3, odd, &values, &state).is_err());
 }
 
+/// The convolution, SiLU and the length of queries and keys, in one kernel there and in
+/// three here.
 #[test]
 #[ignore = "needs a GPU"]
-fn the_convolution_goes_on_where_it_stopped() {
+fn inputs_match_the_cpu_and_go_on_where_they_stopped() {
     let gpu = CubeClKernelBackend::new_gpu(0);
-    // Pieces shorter than what it looks back, as long, and longer.
-    for (rows, channels, kernel, sizes) in [
-        (20, 40, 4, &[20][..]),
-        (20, 40, 4, &[1]),
-        (20, 40, 4, &[2, 1, 3, 7]),
-        (11, 300, 2, &[1, 4]),
-        (130, 6144, 4, &[129, 1]),
+    let epsilon = 1e-6;
+    let shape = |key_heads, value_heads, width| DeltaNetShape {
+        key_heads,
+        value_heads,
+        width,
+    };
+    // Pieces shorter than what it looks back, as long, and longer; heads narrower than a
+    // workgroup and wider; and rows so short that epsilon is most of their length.
+    for (rows, shape, kernel, size, sizes) in [
+        (20, shape(2, 6, 4), 4, 1.0, &[20][..]),
+        (20, shape(2, 6, 4), 4, 1.0, &[1]),
+        (20, shape(2, 6, 4), 4, 1e-3, &[2, 1, 3, 7]),
+        (11, shape(1, 3, 100), 2, 1e-3, &[1, 4]),
+        (130, QWEN, 4, 1.0, &[129, 1]),
+        (1, QWEN, 4, 1e-4, &[1]),
     ] {
-        let what = format!("{rows} rows of {channels}, {kernel} deep, by {sizes:?}");
-        let history = kernel - 1;
+        let what = format!("{rows} rows of {shape:?}, {kernel} deep, {size}, by {sizes:?}");
+        let (history, width) = (kernel - 1, shape.width);
+        let pairs = 2 * shape.key_heads * width;
+        let channels = pairs + shape.value_heads * width;
         let all = data((history + rows) * channels, 7);
+        let all: Vec<f32> = all.iter().map(|x| x * size).collect();
         let weight = data(channels * kernel, 8);
-        let mut want = vec![0.0; rows * channels];
-        causal_depthwise(&all, &weight, channels, kernel, &mut want).unwrap();
-        silu_inplace(&mut want);
+        let mut mixed = vec![0.0; rows * channels];
+        causal_depthwise(&all, &weight, channels, kernel, &mut mixed).unwrap();
+        silu_inplace(&mut mixed);
+        let (mut want_pairs, mut want_values) = (Vec::new(), Vec::new());
+        for row in mixed.chunks_exact(channels) {
+            want_pairs.extend_from_slice(&row[..pairs]);
+            want_values.extend_from_slice(&row[pairs..]);
+        }
+        l2_normalize_rows(&mut want_pairs, width, epsilon);
 
-        soil(&gpu, want.len());
+        soil(&gpu, mixed.len());
         let (before, x) = all.split_at(history * channels);
         let recent = gpu.upload(before).unwrap();
         let weight = gpu.upload(&weight).unwrap();
-        let (mut got, mut rest) = (Vec::new(), x);
+        let (mut got_pairs, mut got_values, mut rest) = (Vec::new(), Vec::new(), x);
         for size in sizes.iter().cycle() {
             let (piece, later) = rest.split_at((size * channels).min(rest.len()));
             let x = gpu.upload(piece).unwrap();
-            let out = gpu.alloc(piece.len()).unwrap();
-            gpu.causal_depthwise_silu_d(&recent, &x, &weight, channels, &out)
+            let (pairs, values) = gpu
+                .delta_net_inputs_d(&recent, &x, &weight, shape, epsilon)
                 .unwrap();
             gpu.keep_recent_rows_d(&recent, &x, channels).unwrap();
-            got.extend(out.to_host_owned().unwrap());
+            got_pairs.extend(pairs.to_host_owned().unwrap());
+            got_values.extend(values.to_host_owned().unwrap());
             rest = later;
             if rest.is_empty() {
                 break;
             }
         }
-        assert_close(&what, &got, &want);
+        assert_close(
+            &format!("{what}, queries and keys"),
+            &got_pairs,
+            &want_pairs,
+        );
+        assert_close(&format!("{what}, values"), &got_values, &want_values);
         let left = recent.to_host_owned().unwrap();
         assert!(left == all[rows * channels..], "{what}: what is left");
         assert!(
-            gpu.causal_depthwise_silu_d(&recent, &recent, &recent, channels, &recent)
+            gpu.delta_net_inputs_d(&recent, &recent, &recent, shape, epsilon)
                 .is_err(),
             "{what}: a kernel no deeper than its history"
         );
@@ -288,10 +313,12 @@ fn rates_match_the_cpu() {
             [(soft * decay[i % heads]).exp(), 1.0 / (1.0 + (-beta).exp())]
         })
         .collect();
+    let rows = alpha.chunks_exact(heads).zip(beta.chunks_exact(heads));
+    let x: Vec<f32> = rows.flat_map(|(a, b)| [a, b].concat()).collect();
     soil(&gpu, want.len());
-    let [a, b, bias, decay] = [&alpha, &beta, &bias, &decay].map(|x| gpu.upload(x).unwrap());
+    let [x, bias, decay] = [&x, &bias, &decay].map(|x| gpu.upload(x).unwrap());
     let out = gpu.alloc(want.len()).unwrap();
-    gpu.delta_net_rates_d(&a, &b, &bias, &decay, &out).unwrap();
+    gpu.delta_net_rates_d(&x, &bias, &decay, &out).unwrap();
     let got = out.to_host_owned().unwrap();
     // Apart: one is near 1 where the other may be small.
     let every_other =
@@ -299,34 +326,9 @@ fn rates_match_the_cpu() {
     for (from, what) in [(0, "what is kept"), (1, "the rate")] {
         assert_close(what, &every_other(&got, from), &every_other(&want, from));
     }
-    assert!(gpu.delta_net_rates_d(&a, &b, &a, &decay, &out).is_err());
-    assert!(
-        gpu.delta_net_rates_d(&a, &bias, &bias, &decay, &out)
-            .is_err()
-    );
-}
-
-/// Rows from long to so short that epsilon is most of what they are divided by.
-#[test]
-#[ignore = "needs a GPU"]
-fn l2_norms_match_the_cpu() {
-    let gpu = CubeClKernelBackend::new_gpu(0);
-    for width in [4, 40, 128] {
-        for size in [1.0, 1e-3, 1e-5] {
-            let x: Vec<f32> = data(33 * width, 1).iter().map(|x| x * size).collect();
-            let mut want = x.clone();
-            l2_normalize_rows(&mut want, width, 1e-6);
-            soil(&gpu, x.len());
-            let (norm, out) = (
-                gpu.place_l2_norm(width).unwrap(),
-                gpu.alloc(x.len()).unwrap(),
-            );
-            gpu.l2_normalize_rows_d(&gpu.upload(&x).unwrap(), &norm, 1e-6, &out)
-                .unwrap();
-            let what = format!("rows of {width}, up to {size}");
-            assert_close(&what, &out.to_host_owned().unwrap(), &want);
-        }
-    }
+    assert!(gpu.delta_net_rates_d(&x, &x, &decay, &out).is_err());
+    assert!(gpu.delta_net_rates_d(&x, &bias, &x, &out).is_err());
+    assert!(gpu.delta_net_rates_d(&bias, &bias, &decay, &bias).is_err());
 }
 
 #[test]
@@ -346,6 +348,22 @@ fn columns_go_where_they_are_sent() {
         gpu.columns_d(&on_device, stride, first, width, &out, None)
             .unwrap();
         assert!(out.to_host_owned().unwrap() == want, "{width} from {first}");
+
+        // And back, among columns that stay.
+        let around = data(rows * stride, 5);
+        let pasted = gpu.upload(&around).unwrap();
+        gpu.paste_columns_d(&out, width, &pasted, stride, first)
+            .unwrap();
+        let mut whole = around.clone();
+        for (row, columns) in whole.chunks_exact_mut(stride).zip(want.chunks_exact(width)) {
+            row[first..first + width].copy_from_slice(columns);
+        }
+        assert!(
+            pasted.to_host_owned().unwrap() == whole,
+            "{width} to {first}"
+        );
+        let past = gpu.paste_columns_d(&out, width, &pasted, stride, stride - width + 1);
+        assert!(past.is_err(), "{width} past the last column");
 
         // Into a cache behind three positions, with room for two more.
         let around = data((3 + rows + 2) * width, 9);
@@ -422,17 +440,16 @@ fn delta_net_timing() {
     let weight = up(channels * 4);
     let recent = up(channels * 3);
     let (bias, decay) = (up(16), up(16));
-    let norm = gpu.upload(&vec![1.0; shape.width]).unwrap();
     let state = gpu.upload(&vec![0.0; shape.state_len()]).unwrap();
     for rows in [1, 8, 128, 1024] {
         let queued = if rows < 128 { (100, 600) } else { (10, 40) };
         let tokens = Tokens::new(rows, shape);
         let [keys, values, rates] = &tokens.upload(&gpu, shape, (0, rows));
-        let (mixed, alpha) = (up(rows * channels), up(rows * 16));
-        let alloc = |len: usize| gpu.alloc(rows * len).unwrap();
-        let (conv, pairs) = (alloc(channels), alloc(2 * half));
-        let (out, fresh) = (alloc(half), alloc(32));
-        let normed = alloc(2 * half);
+        let (mixed, alpha_beta) = (up(rows * channels), up(rows * 32));
+        let (out, fresh) = (
+            gpu.alloc(rows * half).unwrap(),
+            gpu.alloc(rows * 32).unwrap(),
+        );
         let name = |step: &str| format!("{rows:4} rows, {step}");
         time(&gpu, &name("gated_delta_net_d"), queued, || {
             let tokens = DeltaNetTensors {
@@ -443,30 +460,17 @@ fn delta_net_timing() {
             gpu.gated_delta_net_d(rows, shape, tokens, &state, &out)
                 .unwrap();
         });
-        time(&gpu, &name("causal_depthwise_silu_d"), queued, || {
-            gpu.causal_depthwise_silu_d(&recent, &mixed, &weight, channels, &conv)
+        time(&gpu, &name("delta_net_inputs_d"), queued, || {
+            gpu.delta_net_inputs_d(&recent, &mixed, &weight, shape, 1e-6)
                 .unwrap();
         });
         time(&gpu, &name("keep_recent_rows_d"), queued, || {
             gpu.keep_recent_rows_d(&recent, &mixed, channels).unwrap();
         });
         time(&gpu, &name("delta_net_rates_d"), queued, || {
-            gpu.delta_net_rates_d(&alpha, &alpha, &bias, &decay, &fresh)
+            gpu.delta_net_rates_d(&alpha_beta, &bias, &decay, &fresh)
                 .unwrap();
         });
-        time(&gpu, &name("columns_d, queries and keys"), queued, || {
-            gpu.columns_d(&conv, channels, 0, 2 * half, &pairs, None)
-                .unwrap();
-        });
-        time(
-            &gpu,
-            &name("rmsnorm_rows_d, queries and keys"),
-            queued,
-            || {
-                gpu.rmsnorm_rows_d(keys, shape.width, &norm, 1e-6, &normed)
-                    .unwrap();
-            },
-        );
         assert!(state.to_host_owned().unwrap().iter().all(|x| x.is_finite()));
     }
 }
