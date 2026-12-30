@@ -1517,7 +1517,7 @@ packed weights multiplied in f32 on both sides:
 | Qwen3.5-2B Q4_K_M, 576 tokens, every step of each layer | 5e-4, then 4e-6 | 4.4e-7 | not run | not run |
 | the 2B's logits in pieces against whole | 5e-4 | 5.5e-7 | not run | not run |
 
-CUDA is an RTX 4080 Laptop, Vulkan and ROCm an RX 6600M. The 2B did not see a 2% error in
+CUDA is an RTX 4080 Laptop, Vulkan and ROCm an RX 6600M. The check on the 2B did not see a 2% error in
 the DeltaNet's decay, nor one in the scale of attention, at the first limit; the tiny model
 sees both. The second limit was chosen after that, with the numbers known.
 
