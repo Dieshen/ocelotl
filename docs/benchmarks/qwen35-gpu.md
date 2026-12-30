@@ -36,3 +36,19 @@ A written token takes 7.1 ms, of which the device needs 6.3 to 6.5. So replaying
 launches, or finding the largest logit on the device, cannot make it much shorter: the
 device has to do less, or the same in fewer launches. The first token written in a process
 takes 0.1 s more.
+
+## Tried and dropped: several tokens in one pass over a DeltaNet line
+
+A thread can take a chunk of tokens at once: the line's products with all their keys, then
+the recurrence on plain numbers, then one update of the line (commit 8f1fb5a, branch
+`qwen35/delta-chunks`). It reads and writes the line once a chunk, passes every test, and is
+slower everywhere. `gated_delta_net_d` for 1,024 rows, in ms:
+
+| tokens a pass | RTX 4080 Laptop, CUDA | RX 6600M, Vulkan | RX 6600M, ROCm |
+|---|---|---|---|
+| one, as it is | 1.27 | 2.05 | 1.98 |
+| 4 | 8.92 | 3.34 | 2.44 |
+| 8 | 6.85 | 3.99 | 3.55 |
+
+Reading and writing the line was not what took the time. Why CUDA lost so much more is not
+known; the compiled kernel was not looked at.
