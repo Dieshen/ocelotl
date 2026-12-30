@@ -21,8 +21,9 @@ tokenizers = { version = "0.23", default-features = false, features = ["fancy-re
 # `ChatTemplate` wrapper; this crate is the only one in the workspace that
 # imports `minijinja`. Sandbox is enabled by default (no filesystem access,
 # no arbitrary code), and `add_template_owned` keeps the source string-owned
-# so we do not surface minijinja lifetimes across the boundary.
-minijinja = { version = "2.19", default-features = false, features = ["builtins", "macros", "serde"] }
+# so we do not surface minijinja lifetimes across the boundary. `preserve_order`: a
+# tool goes into the prompt with its keys in the order it was given.
+minijinja = { version = "2.19", default-features = false, features = ["adjacent_loop_items", "builtins", "macros", "preserve_order", "serde"] }
 # `serde` is needed by minijinja's `serde` feature and by `ChatMessage`'s
 # derive in the chat-template module. Production code depends on it; not
 # limited to dev-dependencies.
@@ -32,4 +33,7 @@ serde.workspace = true
 # Test-only: parse the small JSON fixtures under `fixtures/tokenizer/` and
 # `fixtures/chat/` into typed records for exact assertions. Not needed by
 # production code; the trait surface does not deal in JSON.
-serde_json.workspace = true
+# `preserve_order`: the order of a tool's keys is part of the prompt.
+serde_json = { workspace = true, features = ["preserve_order"] }
+# Test-only: a model file's own chat template.
+ocelotl-loader.workspace = true

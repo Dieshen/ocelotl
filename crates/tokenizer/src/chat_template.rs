@@ -30,8 +30,10 @@
 //!   external-crate-boundary pattern.
 
 use minijinja::{Environment, ErrorKind, context};
-use ocelotl_core::{OcelotlError, Result, TokenizerError, UnsupportedError};
+use ocelotl_core::{InvalidRequestError, OcelotlError, Result, TokenizerError, UnsupportedError};
 use serde::{Deserialize, Serialize};
+
+use crate::jinja_python::{self, Refusal};
 
 /// A structured chat message as understood by the chat-template layer.
 ///
@@ -105,6 +107,7 @@ impl ChatTemplate {
         // fixture-pinned expected output catches accidental drift in
         // semantics.
         env.set_undefined_behavior(minijinja::UndefinedBehavior::Lenient);
+        jinja_python::install(&mut env);
         // `add_template_owned` (minijinja 2.19) accepts `Into<Cow<'source,
         // str>>` for both name and source. Passing owned `String`s lets
         // the Environment hold the source for its own lifetime without
@@ -220,13 +223,20 @@ fn translate_compile_error(e: minijinja::Error) -> OcelotlError {
 
 /// Translate a render-time `minijinja::Error` into a typed Ocelotl error.
 ///
-/// `InvalidOperation`, `BadInclude`, and `UnknownFunction` mean the
+/// A template that calls `raise_exception` refuses the messages: `InvalidRequest`, in
+/// its own words. `InvalidOperation`, `BadInclude`, and `UnknownFunction` mean the
 /// template tried to do something the renderer does not support at
 /// render time (e.g. an undefined custom filter). These map to
 /// `Unsupported`. Everything else (undefined variable in strict mode,
 /// type mismatch, etc.) is a render-time tokenizer error and maps to
 /// `Tokenizer` with the underlying error preserved as `source`.
 fn translate_render_error(e: minijinja::Error) -> OcelotlError {
+    if let Some(Refusal(message)) = Refusal::behind(&e) {
+        return OcelotlError::InvalidRequest(InvalidRequestError {
+            field: "messages".to_string(),
+            message: message.clone(),
+        });
+    }
     match e.kind() {
         ErrorKind::InvalidOperation
         | ErrorKind::BadInclude
@@ -261,6 +271,7 @@ const SUPPORTED_JINJA_FEATURES: &[&str] = &[
     "is defined / is not defined tests",
     "mapping/string/sequence/boolean tests",
     "method calls on context objects",
+    "raise_exception, and startswith/endswith/strip/lstrip/rstrip/split on strings",
 ];
 
 // ---------------------------------------------------------------------------
@@ -408,6 +419,16 @@ mod tests {
                 );
             }
             other => panic!("expected OcelotlError::Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_templates_own_refusal_is_an_invalid_request() {
+        let source = "{% macro m() %}{{ raise_exception('No pictures.') }}{% endmacro %}{{ m() }}";
+        let refused = ChatTemplate::from_jinja(source).unwrap().apply(&[], false);
+        match refused.expect_err("the template refuses") {
+            OcelotlError::InvalidRequest(e) => assert_eq!(e.message, "No pictures."),
+            other => panic!("{other:?}"),
         }
     }
 

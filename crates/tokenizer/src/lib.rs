@@ -7,6 +7,7 @@ use ocelotl_core::{OcelotlError, Result, TokenizerError, UnsupportedError};
 
 mod chat_template;
 mod gguf_bpe;
+mod jinja_python;
 mod spm_bpe;
 mod whisper;
 pub use chat_template::{ChatMessage, ChatTemplate, ChatTemplateOptions};

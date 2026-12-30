@@ -1,0 +1,452 @@
+{
+ "generator": "tools/chat-template-fixture.py, Jinja2 3.1.6",
+ "model": "Qwen3.5-2B-Q4_K_M.gguf",
+ "template_sha256": "7f0e529032c25183bcd66c7f238da2d377f43be754a94e2725a58c4e16d2ed67",
+ "cases": [
+  {
+   "name": "one question",
+   "tools": [],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "rendered": "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "name": "spaces around a question",
+   "tools": [],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "  \n Hi there \n\n"
+    }
+   ],
+   "rendered": "<|im_start|>user\nHi there<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "name": "system first",
+   "tools": [],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "system",
+     "content": " Be brief. "
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "rendered": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "name": "no generation prompt",
+   "tools": [],
+   "add_generation_prompt": false,
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "rendered": "<|im_start|>user\nHi<|im_end|>\n"
+  },
+  {
+   "name": "thinking",
+   "tools": [],
+   "add_generation_prompt": true,
+   "enable_thinking": true,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "rendered": "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "earlier thoughts are dropped",
+   "tools": [],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>\nEasy.\n</think>\n\n4"
+    },
+    {
+     "role": "user",
+     "content": "Sure?"
+    }
+   ],
+   "rendered": "<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nSure?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "name": "thoughts given apart",
+   "tools": [],
+   "add_generation_prompt": false,
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": " Easy. "
+    }
+   ],
+   "rendered": "<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n<think>\nEasy.\n</think>\n\n4<|im_end|>\n"
+  },
+  {
+   "name": "tools",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "weather",
+      "description": "Today's <weather> & \"more\" für Städte",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "default": 1
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is it like in Köln?"
+    }
+   ],
+   "rendered": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Today's <weather> & \\\"more\\\" für Städte\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"default\": 1}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is it like in Köln?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "name": "tools and system",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "weather",
+      "description": "Today's <weather> & \"more\" für Städte",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "default": 1
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "weather",
+      "description": "Today's <weather> & \"more\" für Städte",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "default": 1
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is it like in Köln?"
+    }
+   ],
+   "rendered": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Today's <weather> & \\\"more\\\" für Städte\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"default\": 1}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Today's <weather> & \\\"more\\\" für Städte\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"default\": 1}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is it like in Köln?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "name": "calls and answers",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "weather",
+      "description": "Today's <weather> & \"more\" für Städte",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "default": 1
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is it like in Köln?"
+    },
+    {
+     "role": "assistant",
+     "content": "I'll look.",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "weather",
+        "arguments": {
+         "city": "Köln",
+         "days": 2,
+         "exact": true,
+         "at": 1.5,
+         "note": null
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "weather",
+        "arguments": {
+         "tags": [
+          "a",
+          "ä<b"
+         ],
+         "z": {
+          "y": 1,
+          "x": []
+         }
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "rain"
+    },
+    {
+     "role": "tool",
+     "content": "{\"sun\": 1}"
+    },
+    {
+     "role": "assistant",
+     "content": "Rain."
+    },
+    {
+     "role": "user",
+     "content": "What is it like in Köln?"
+    }
+   ],
+   "rendered": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Today's <weather> & \\\"more\\\" für Städte\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"default\": 1}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is it like in Köln?<|im_end|>\n<|im_start|>assistant\nI'll look.\n\n<tool_call>\n<function=weather>\n<parameter=city>\nKöln\n</parameter>\n<parameter=days>\n2\n</parameter>\n<parameter=exact>\nTrue\n</parameter>\n<parameter=at>\n1.5\n</parameter>\n<parameter=note>\nNone\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=weather>\n<parameter=tags>\n[\"a\", \"ä<b\"]\n</parameter>\n<parameter=z>\n{\"y\": 1, \"x\": []}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nrain\n</tool_response>\n<tool_response>\n{\"sun\": 1}\n</tool_response><|im_end|>\n<|im_start|>assistant\nRain.<|im_end|>\n<|im_start|>user\nWhat is it like in Köln?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "name": "last answer from a tool",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "weather",
+      "description": "Today's <weather> & \"more\" für Städte",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "default": 1
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is it like in Köln?"
+    },
+    {
+     "role": "assistant",
+     "content": "I'll look.",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "weather",
+        "arguments": {
+         "city": "Köln",
+         "days": 2,
+         "exact": true,
+         "at": 1.5,
+         "note": null
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "weather",
+        "arguments": {
+         "tags": [
+          "a",
+          "ä<b"
+         ],
+         "z": {
+          "y": 1,
+          "x": []
+         }
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "rain"
+    }
+   ],
+   "rendered": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Today's <weather> & \\\"more\\\" für Städte\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"default\": 1}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is it like in Köln?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nI'll look.\n\n<tool_call>\n<function=weather>\n<parameter=city>\nKöln\n</parameter>\n<parameter=days>\n2\n</parameter>\n<parameter=exact>\nTrue\n</parameter>\n<parameter=at>\n1.5\n</parameter>\n<parameter=note>\nNone\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=weather>\n<parameter=tags>\n[\"a\", \"ä<b\"]\n</parameter>\n<parameter=z>\n{\"y\": 1, \"x\": []}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nrain\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "name": "content in parts",
+   "tools": [],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Hi "
+      },
+      {
+       "type": "text",
+       "text": "there"
+      }
+     ]
+    }
+   ],
+   "rendered": "<|im_start|>user\nHi there<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "name": "no messages",
+   "tools": [],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "messages": [],
+   "refused": "No messages provided."
+  },
+  {
+   "name": "system later",
+   "tools": [],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "system",
+     "content": "Be brief."
+    }
+   ],
+   "refused": "System message must be at the beginning."
+  },
+  {
+   "name": "no question",
+   "tools": [],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    }
+   ],
+   "refused": "No user query found in messages."
+  },
+  {
+   "name": "unknown role",
+   "tools": [],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "poet",
+     "content": "Ho"
+    }
+   ],
+   "refused": "Unexpected message role."
+  }
+ ]
+}
