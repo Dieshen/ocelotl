@@ -1533,6 +1533,10 @@ without tensor cores, by the rule of Gemma4 ("Q4_K_M in signed bytes on CUDA"):
 | other top-1 than llama.cpp CPU | 295 | 335 | 426 (CUDA 387) |
 | of those, CPU's lead over 0.083 / 0.256 / 0.587 nats | 106 / 9 / 0 | 139 / 21 / 0 | 220 / 51 / 8 |
 
+bda2474 does the same arithmetic in fewer launches: 0.004233 / 0.021932 / 0.172991, 333
+others, 133 / 16 / 1 over the three leads. The largest lead that flipped was 1.33 nats (0.48
+before, llama.cpp CUDA 1.02); that figure has no limit.
+
 Each rounded layer against the CPU doing the same rounding, written separately: worst 2.1e-4
 (`ffn_out-11`), limit 5e-4, chosen before the run. Weights 2% too small go over it. The gate
 has not run on Vulkan or ROCm, rounded or not.
