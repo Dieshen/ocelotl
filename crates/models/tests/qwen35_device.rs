@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use exact::ExactLinears;
+use exact::{ExactLinears, should_round};
 use ocelotl_core::TokenId;
-use ocelotl_kernels::{CpuKernelBackend, CpuKernelMode, CubeClKernelBackend, SharedKernelBackend};
+use ocelotl_kernels::{CpuKernelBackend, CpuKernelMode, CubeClKernelBackend};
 use ocelotl_models::qwen::{Qwen35DeviceModel, Qwen35Model};
 
 /// llama.cpp's limit for a backend against its CPU after a matrix product. For the real
@@ -253,20 +253,37 @@ fn local_qwen35_layers_match_the_cpu() {
     let path = local_path();
     let kernels = Arc::new(ExactLinears::new(scalar(), false));
     let cpu = Qwen35Model::load(&path, kernels.clone()).unwrap();
-    let load: SharedKernelBackend = Arc::new(scalar());
-    let gpu = Qwen35Model::load(&path, load).unwrap();
-    let gpu = Qwen35DeviceModel::place(gpu, CubeClKernelBackend::new_gpu(0)).unwrap();
+    let gpu = Qwen35Model::load(&path, Arc::new(scalar())).unwrap();
+    let gpu = Qwen35DeviceModel::place_unrounded(gpu, CubeClKernelBackend::new_gpu(0)).unwrap();
     let found = compare_layers(&cpu, &gpu, &mixed_text(576));
     kernels.print_peaks();
     judge(&found, MAX_NMSE);
     judge(&found, MAX_CLOSE_NMSE);
 }
 
+/// As prompts run, with the CPU side rounding weights and inputs by the same rule,
+/// written separately. Only the wide limit: a value on the edge between two steps may
+/// go either way.
+#[test]
+#[ignore = "needs a GPU and OCELOTL_QWEN35_GGUF_PATH"]
+fn local_qwen35_rounded_layers_match_the_cpu() {
+    if !should_round() {
+        println!("nothing is rounded on this device");
+        return;
+    }
+    let path = local_path();
+    let cpu = Arc::new(ExactLinears::new(scalar(), true));
+    let cpu = Qwen35Model::load(&path, cpu).unwrap();
+    let gpu = Qwen35Model::load(&path, Arc::new(scalar())).unwrap();
+    let gpu = Qwen35DeviceModel::place(gpu, CubeClKernelBackend::new_gpu(0)).unwrap();
+    judge(&compare_layers(&cpu, &gpu, &mixed_text(576)), MAX_NMSE);
+}
+
 #[test]
 #[ignore = "needs a GPU and OCELOTL_QWEN35_GGUF_PATH"]
 fn local_qwen35_pieces_give_the_logits_of_the_whole() {
     let model = Qwen35Model::load(&local_path(), Arc::new(scalar())).unwrap();
-    let model = Qwen35DeviceModel::place(model, CubeClKernelBackend::new_gpu(0)).unwrap();
+    let model = Qwen35DeviceModel::place_unrounded(model, CubeClKernelBackend::new_gpu(0)).unwrap();
     let tokens = mixed_text(200);
     let whole = in_pieces(&model, &tokens, &[tokens.len()]);
     for sizes in [&[1][..], &[2, 1, 7, 60]] {

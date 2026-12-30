@@ -130,13 +130,29 @@ impl std::fmt::Debug for Qwen35DeviceModel {
 
 impl Qwen35DeviceModel {
     /// Move `model`'s weights to the GPU. The host copies are dropped as each layer is
-    /// placed. No product rounds its inputs to 8 bits.
+    /// placed.
+    ///
+    /// On CUDA, and on Vulkan and ROCm cards without tensor cores, more than 8 tokens at
+    /// once multiply the Q4_K and Q6_K layers in signed bytes; the output matrix, written
+    /// tokens and other formats are not rounded.
     pub fn place(model: Qwen35Model, backend: CubeClKernelBackend) -> Result<Self> {
         let b = backend.clone();
-        b.place_for_good(|| Self::place_weights(model, backend))
+        b.place_for_good(|| Self::place_weights(model, backend, true))
     }
 
-    fn place_weights(model: Qwen35Model, backend: CubeClKernelBackend) -> Result<Self> {
+    /// [`Self::place`] without the signed bytes, so that a prompt and written tokens go
+    /// through the same arithmetic. For tests.
+    #[doc(hidden)]
+    pub fn place_unrounded(model: Qwen35Model, backend: CubeClKernelBackend) -> Result<Self> {
+        let b = backend.clone();
+        b.place_for_good(|| Self::place_weights(model, backend, false))
+    }
+
+    fn place_weights(
+        model: Qwen35Model,
+        backend: CubeClKernelBackend,
+        round: bool,
+    ) -> Result<Self> {
         let Qwen35Model {
             config,
             embedding,
@@ -146,7 +162,7 @@ impl Qwen35DeviceModel {
             ..
         } = model;
         let b = &backend;
-        let place = |matrix: &GgufMatrix| Projection::place(b, matrix);
+        let place = |matrix: &GgufMatrix| Projection::place(b, matrix, round);
         let length = Arc::new(b.place_l2_norm(config.delta.width)?);
         let layers = layers
             .into_iter()
