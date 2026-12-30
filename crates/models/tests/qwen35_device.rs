@@ -17,6 +17,7 @@ mod exact;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use exact::ExactLinears;
 use ocelotl_core::TokenId;
@@ -269,4 +270,61 @@ fn local_qwen35_pieces_give_the_logits_of_the_whole() {
         println!("pieces of {sizes:?}: NMSE {nmse:.2e}");
         assert!(nmse <= MAX_NMSE, "pieces of {sizes:?}: {nmse:e}");
     }
+}
+
+/// Tokens a second, for `llama-bench -p 1024 -n 128`: prompts of 1,024, then written
+/// tokens after one of 128. At least 60 s of steady work each: a card's first seconds
+/// are its fastest. A report, not a gate.
+#[test]
+#[ignore = "needs an idle GPU and OCELOTL_QWEN35_GGUF_PATH"]
+fn local_qwen35_speed() {
+    const SECONDS: f64 = 60.0;
+    const PROMPT: usize = 1024;
+    const CONTEXT: usize = 128;
+    const ROOM: usize = 512;
+    let model = Qwen35Model::load(&local_path(), Arc::new(scalar())).unwrap();
+    let model = Qwen35DeviceModel::place(model, CubeClKernelBackend::new_gpu(0)).unwrap();
+    // Calls `work` until the time is up, and prints how fast it did its `tokens`.
+    let report = |what: &str, tokens: usize, work: &mut dyn FnMut()| {
+        let (started, mut calls) = (Instant::now(), Vec::new());
+        while started.elapsed().as_secs_f64() < SECONDS {
+            let call = Instant::now();
+            work();
+            calls.push(call.elapsed().as_secs_f64() * 1e3);
+        }
+        let speed = (tokens * calls.len()) as f64 / started.elapsed().as_secs_f64();
+        calls.sort_by(f64::total_cmp);
+        let at = |part: usize| calls[(calls.len() - 1) * part / 100];
+        println!(
+            "{what}: {speed:.1} tokens/s; ms a call: median {:.2}, 99th percentile {:.2}, slowest {:.2}",
+            at(50),
+            at(99),
+            at(100)
+        );
+    };
+
+    let prompt = mixed_text(PROMPT);
+    let mut read = || {
+        let state = &mut model.new_state(PROMPT).unwrap();
+        model.extend(state, &prompt, PROMPT - 1).unwrap();
+    };
+    let started = Instant::now();
+    read();
+    println!("the first prompt: {:.2} s", started.elapsed().as_secs_f64());
+    report("prompts of 1,024", PROMPT, &mut read);
+
+    let mut start = model.new_state(CONTEXT + ROOM).unwrap();
+    let logits = model.extend(&mut start, &prompt[..CONTEXT], CONTEXT - 1);
+    let largest = |logits: Vec<f32>| {
+        let best = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b]));
+        TokenId(best.unwrap() as u32)
+    };
+    let first = largest(logits.unwrap());
+    let (mut state, mut next) = (model.copy_state(&start).unwrap(), first);
+    report("written tokens after 128", 1, &mut || {
+        if state.len() == state.capacity() {
+            (state, next) = (model.copy_state(&start).unwrap(), first);
+        }
+        next = largest(model.extend(&mut state, &[next], 0).unwrap());
+    });
 }
