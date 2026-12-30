@@ -145,6 +145,23 @@ impl CubeClKernelBackend {
         Ok(out)
     }
 
+    /// `len` zeros that the device writes itself: uploading 20 MB of them took 14 ms.
+    pub fn zeros_d(&self, len: usize) -> Result<DeviceTensor> {
+        const OP: &str = "zeros_d";
+        let out = self.alloc(len)?;
+        let buffer = resident(OP, "out", &out)?;
+        // SAFETY: the length is the allocated one, and cells past it end early.
+        unsafe {
+            zeros_kernel::launch_unchecked(
+                &buffer.client,
+                cell_count(len)?,
+                cell_dim(),
+                BufferArg::from_raw_parts(buffer.clone_handle(), len),
+            );
+        }
+        Ok(out)
+    }
+
     /// `x *= alpha`.
     pub fn scale_inplace_d(&self, x: &DeviceTensor, alpha: f32) -> Result<()> {
         let x = resident("scale_inplace_d", "x", x)?;
@@ -192,6 +209,15 @@ impl CubeClKernelBackend {
         swap(x, out);
         Ok(())
     }
+}
+
+#[cube(launch_unchecked)]
+fn zeros_kernel(out: &mut [f32]) {
+    let i = ABSOLUTE_POS;
+    if i >= out.len() {
+        terminate!();
+    }
+    out[i] = 0.0;
 }
 
 #[cube(launch_unchecked)]

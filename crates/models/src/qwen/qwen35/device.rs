@@ -234,8 +234,8 @@ impl Qwen35DeviceModel {
         Ok(if recurrent {
             let recent = (cfg.conv_kernel - 1) * cfg.delta_channels();
             DeviceLayerState::Delta {
-                recent: b.upload(&vec![0.0; recent])?,
-                matrices: b.upload(&vec![0.0; cfg.delta.state_len()])?,
+                recent: b.zeros_d(recent)?,
+                matrices: b.zeros_d(cfg.delta.state_len())?,
             }
         } else {
             let len = capacity * cfg.kv_heads * cfg.head_width;
