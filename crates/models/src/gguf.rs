@@ -9,8 +9,9 @@ use ocelotl_kernels::{
     Q8_0MatrixRef, QK8_0,
 };
 use ocelotl_loader::{
-    GgmlTensorType, GgufManifest, GgufMetadataType, GgufMetadataValue, LoadedGgufKQuantTensorBytes,
-    inspect_gguf, load_gguf_k_quant_tensors_bytes,
+    GgmlTensorType, GgufManifest, GgufMetadataType, GgufMetadataValue, GgufQuantizedRows,
+    LoadedGgufKQuantTensorBytes, inspect_gguf, load_gguf_k_quant_tensors_bytes,
+    load_gguf_tensors_f32,
 };
 
 const GGML_K_QUANT_BLOCK_ELEMENTS: usize = 256;
@@ -39,8 +40,7 @@ pub struct NativeProjection {
 }
 
 impl NativeProjection {
-    /// `out = x W` with the weights kept quantized: K-quants against Q8_K
-    /// activations, Q8_0 through the backend's Q8_0 linear.
+    /// `out = x W` with the weights kept quantized.
     pub(crate) fn project(
         &self,
         kernels: &dyn KernelBackend,
@@ -48,36 +48,171 @@ impl NativeProjection {
         rows: usize,
         out: &mut [f32],
     ) -> Result<()> {
-        let k_quant = |kind| GgmlKQuantMatrixRef {
-            input_features: self.input_features,
-            output_features: self.output_features,
-            kind,
-            data: &self.data,
-        };
-        match self.kind {
-            NativeProjectionKind::Q4K => {
-                kernels.linear_q8_k_k_quant(x, rows, k_quant(GgmlKQuantKind::Q4K), out)
+        let width = (self.input_features, self.output_features);
+        quantized_product(kernels, &self.kind, width, &self.data, x, rows, out)
+    }
+}
+
+/// `out = x W` with `W` as the file packs it, `width` being its inputs and outputs:
+/// K-quants against Q8_K activations, Q8_0 through the backend's Q8_0 linear.
+fn quantized_product(
+    kernels: &dyn KernelBackend,
+    kind: &NativeProjectionKind,
+    (input_features, output_features): (usize, usize),
+    data: &[u8],
+    x: &[f32],
+    rows: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    let kind = match kind {
+        NativeProjectionKind::Q4K => GgmlKQuantKind::Q4K,
+        NativeProjectionKind::Q5K => GgmlKQuantKind::Q5K,
+        NativeProjectionKind::Q6K => GgmlKQuantKind::Q6K,
+        NativeProjectionKind::Q8_0 => {
+            let matrix = Q8_0MatrixRef {
+                input_features,
+                output_features,
+                data,
+            };
+            let activations = Q8_0Activations::QuantizedQ8_0;
+            return kernels.linear_q8_0(x, rows, matrix, activations, None, out);
+        }
+    };
+    let matrix = GgmlKQuantMatrixRef {
+        input_features,
+        output_features,
+        kind,
+        data,
+    };
+    kernels.linear_q8_k_k_quant(x, rows, matrix, out)
+}
+
+/// A matrix of the file, one row an output, quantized as it is there or as f32.
+/// The embedding table is one too: a token's row is read, and where the file has no
+/// output matrix the same table makes the logits.
+#[derive(Debug)]
+pub(crate) enum GgufMatrix {
+    Quantized(NativeProjectionKind, GgufQuantizedRows),
+    Dense {
+        input_features: usize,
+        output_features: usize,
+        values: Vec<f32>,
+    },
+}
+
+impl GgufMatrix {
+    /// Load `names`, each with its inputs and outputs, in that order.
+    pub(crate) fn load_all(path: &Path, wanted: &[(String, [usize; 2])]) -> Result<Vec<Self>> {
+        let names: Vec<String> = wanted.iter().map(|(name, _)| name.clone()).collect();
+        let quantized = load_native_k_quant_tensors_or_none(path, &names)?;
+        let dense_names: Vec<&String> = names
+            .iter()
+            .zip(&quantized)
+            .filter_map(|(name, quantized)| quantized.is_none().then_some(name))
+            .collect();
+        let mut dense = load_gguf_tensors_f32(path, &dense_names)?.into_iter();
+        wanted
+            .iter()
+            .zip(quantized)
+            .map(|((name, shape), quantized)| {
+                let Some(raw) = quantized else {
+                    let tensor = dense.next().expect("one dense tensor per name");
+                    check_shape(path, name, &tensor.shape, shape)?;
+                    return Ok(Self::Dense {
+                        input_features: shape[0],
+                        output_features: shape[1],
+                        values: tensor.values,
+                    });
+                };
+                check_shape(path, name, &raw.shape, shape)?;
+                let kind = match raw.tensor_type {
+                    GgmlTensorType::Q4K => NativeProjectionKind::Q4K,
+                    GgmlTensorType::Q5K => NativeProjectionKind::Q5K,
+                    GgmlTensorType::Q6K => NativeProjectionKind::Q6K,
+                    GgmlTensorType::Q8_0 => NativeProjectionKind::Q8_0,
+                    other => {
+                        let message = format!("has no product for {other:?} weights");
+                        return Err(invalid_at(Some(path), name, &message));
+                    }
+                };
+                Ok(Self::Quantized(kind, GgufQuantizedRows::new(raw)?))
+            })
+            .collect()
+    }
+
+    /// `[rows][inputs]` in, `[rows][outputs]` out.
+    pub(crate) fn project(
+        &self,
+        kernels: &dyn KernelBackend,
+        x: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>> {
+        match self {
+            Self::Quantized(kind, table) => {
+                let mut out = vec![0.0; rows * table.row_count()];
+                let width = (table.row_len(), table.row_count());
+                quantized_product(kernels, kind, width, table.bytes(), x, rows, &mut out)?;
+                Ok(out)
             }
-            NativeProjectionKind::Q5K => {
-                kernels.linear_q8_k_k_quant(x, rows, k_quant(GgmlKQuantKind::Q5K), out)
+            Self::Dense {
+                input_features,
+                output_features,
+                values,
+            } => {
+                let mut out = vec![0.0; rows * output_features];
+                kernels.linear_out_by_in(
+                    x,
+                    rows,
+                    *input_features,
+                    values,
+                    *output_features,
+                    None,
+                    &mut out,
+                )?;
+                Ok(out)
             }
-            NativeProjectionKind::Q6K => {
-                kernels.linear_q8_k_k_quant(x, rows, k_quant(GgmlKQuantKind::Q6K), out)
-            }
-            NativeProjectionKind::Q8_0 => kernels.linear_q8_0(
-                x,
-                rows,
-                Q8_0MatrixRef {
-                    input_features: self.input_features,
-                    output_features: self.output_features,
-                    data: &self.data,
-                },
-                Q8_0Activations::QuantizedQ8_0,
-                None,
-                out,
-            ),
         }
     }
+
+    /// Append one output's weights: a token's embedding.
+    pub(crate) fn row_into(&self, row: usize, out: &mut Vec<f32>) -> Result<()> {
+        match self {
+            Self::Quantized(_, table) => table.dequantize_row_into(row, out),
+            Self::Dense {
+                input_features: width,
+                values,
+                ..
+            } => {
+                let row = values
+                    .chunks_exact(*width)
+                    .nth(row)
+                    .ok_or_else(|| invalid("token_embd.weight", &format!("has no row {row}")))?;
+                out.extend_from_slice(row);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Load f32 tensors, each with its shape, in that order.
+pub(crate) fn load_vectors(path: &Path, wanted: &[(String, Vec<usize>)]) -> Result<Vec<Vec<f32>>> {
+    let names: Vec<&String> = wanted.iter().map(|(name, _)| name).collect();
+    load_gguf_tensors_f32(path, &names)?
+        .into_iter()
+        .zip(wanted)
+        .map(|(tensor, (name, shape))| {
+            check_shape(path, name, &tensor.shape, shape)?;
+            Ok(tensor.values)
+        })
+        .collect()
+}
+
+fn check_shape(path: &Path, name: &str, got: &[usize], want: &[usize]) -> Result<()> {
+    if got == want {
+        return Ok(());
+    }
+    let message = format!("tensor `{name}` has shape {got:?}, expected {want:?}");
+    Err(invalid_at(Some(path), name, &message))
 }
 
 /// Raw bytes of every requested tensor the file stores in a native K-quant

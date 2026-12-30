@@ -10,7 +10,10 @@ use ocelotl_core::{OcelotlError, Result, RuntimeError};
 /// Heads of the keys and values, and the width of both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeltaNetShape {
-    /// Heads of the queries and keys. They serve the value heads in turn.
+    /// Heads of the queries and keys. They serve the value heads in turn: value head
+    /// `h` has key head `h % key_heads`. That is the order of a GGUF, whose converter
+    /// puts the value heads so; Hugging Face's weights have those of one key head
+    /// side by side.
     pub key_heads: usize,
     /// Heads of the values, a multiple of `key_heads`. Each has a matrix.
     pub value_heads: usize,
@@ -95,6 +98,47 @@ pub fn gated_delta_net(
         }
     }
     Ok(())
+}
+
+/// Convolve each channel with its own past: `out[row][c]` is the sum over `i` of
+/// `x[row + i][c] * weight[c][i]`. `x` is `[history + rows][channels]` with
+/// `history = kernel - 1`, oldest row first, and `weight` is `[channels][kernel]`.
+pub fn causal_depthwise(
+    x: &[f32],
+    weight: &[f32],
+    channels: usize,
+    kernel: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    if channels == 0 || kernel == 0 || weight.len() != channels * kernel {
+        return Err(refused(format!(
+            "{} weights are not {channels} channels of {kernel}",
+            weight.len()
+        )));
+    }
+    if out.len() % channels != 0 || x.len() != out.len() + (kernel - 1) * channels {
+        return Err(refused(format!(
+            "x has {} values and out {}, with {channels} channels and a kernel of {kernel}",
+            x.len(),
+            out.len()
+        )));
+    }
+    for (row, out) in out.chunks_exact_mut(channels).enumerate() {
+        for (c, (out, weight)) in out.iter_mut().zip(weight.chunks_exact(kernel)).enumerate() {
+            let past = x[row * channels + c..].iter().step_by(channels);
+            *out = past.zip(weight).map(|(x, w)| x * w).sum();
+        }
+    }
+    Ok(())
+}
+
+/// Divide each row of `width` by its length, `sqrt(sum of squares + epsilon)`.
+pub fn l2_normalize_rows(x: &mut [f32], width: usize, epsilon: f32) {
+    for row in x.chunks_exact_mut(width) {
+        let sum: f64 = row.iter().map(|x| f64::from(x * x)).sum();
+        let scale = 1.0 / (sum as f32 + epsilon).sqrt();
+        row.iter_mut().for_each(|x| *x *= scale);
+    }
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -271,5 +315,36 @@ mod tests {
         assert!(run(shape(2, 2, 2), &wide, 7).is_err());
         assert!(run(shape(2, 3, 2), &wide, 12).is_err());
         assert!(run(shape(0, 2, 2), &wide, 8).is_err());
+    }
+
+    /// Two channels, a kernel of three: worked out by hand. The newest row takes the
+    /// last weight.
+    #[test]
+    fn a_channel_is_convolved_with_its_own_past() {
+        let x = [0.0, 0.0, 1.0, 10.0, 2.0, 20.0, 3.0, 30.0];
+        let weight = [100.0, 10.0, 1.0, 1.0, 0.0, 2.0];
+        let mut out = [0.0; 4];
+        causal_depthwise(&x, &weight, 2, 3, &mut out).unwrap();
+        assert_eq!(out, [12.0, 40.0, 123.0, 70.0]);
+        assert!(causal_depthwise(&x[2..], &weight, 2, 3, &mut out).is_err());
+        assert!(causal_depthwise(&x, &weight[1..], 2, 3, &mut out).is_err());
+    }
+
+    #[test]
+    fn a_row_is_divided_by_its_length() {
+        let mut x = [3.0, 4.0, 0.0, 0.0, 0.0, 1.0];
+        l2_normalize_rows(&mut x, 2, 0.0001);
+        let long = 1.0 / 25.0001_f32.sqrt();
+        assert_close(
+            &x,
+            &[
+                3.0 * long,
+                4.0 * long,
+                0.0,
+                0.0,
+                0.0,
+                1.0 / 1.0001_f32.sqrt(),
+            ],
+        );
     }
 }

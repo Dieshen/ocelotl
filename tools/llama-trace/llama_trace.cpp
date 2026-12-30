@@ -1,6 +1,6 @@
 // Writes llama.cpp's own tensors, whole, for comparison with ocelotl's.
 // See README.md. Usage:
-//   llama_trace <model.gguf> <prompt.txt> <out dir> <name regex> [tokens]
+//   llama_trace <model.gguf> <prompt.txt or tokens.u32> <out dir> <name regex> [tokens]
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +13,9 @@
 #include <regex>
 #include <string>
 #include <vector>
+
+#define NOMINMAX
+#include <windows.h>
 
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -68,7 +71,7 @@ static bool on_tensor(ggml_tensor * t, bool ask, void * user) {
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 5) fail("usage: llama_trace <model.gguf> <prompt.txt> <out dir> <name regex> [tokens]");
+    if (argc < 5) fail("usage: llama_trace <model.gguf> <prompt.txt or tokens.u32> <out dir> <name regex> [tokens]");
     Trace trace;
     trace.dir    = argv[3];
     trace.wanted = std::regex(argv[4]);
@@ -80,7 +83,12 @@ int main(int argc, char ** argv) {
     const std::string prompt((std::istreambuf_iterator<char>(in)), {});
 
     // Only the backends beside this program: a CPU release folder gives the CPU.
-    const auto here = std::filesystem::absolute(argv[0]).parent_path().string();
+    // The folder comes from the system: argv[0] may be relative to another one.
+    std::wstring self(32768, L'\0');
+    const DWORD  len = GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size()));
+    if (len == 0 || len >= self.size()) fail("cannot find this program's folder");
+    self.resize(len);
+    const auto here = std::filesystem::path(self).parent_path().string();
     ggml_backend_load_all_from_path(here.c_str());
     llama_backend_init();
 
@@ -90,11 +98,18 @@ int main(int argc, char ** argv) {
     if (!model) fail("cannot load the model");
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
-    std::vector<llama_token> tokens(prompt.size() + 8);
-    const int n = llama_tokenize(vocab, prompt.data(), static_cast<int32_t>(prompt.size()), tokens.data(),
-                                 static_cast<int32_t>(tokens.size()), llama_vocab_get_add_bos(vocab), true);
-    if (n <= 0) fail("the prompt has no tokens");
-    tokens.resize(argc > 5 ? std::min(n, std::atoi(argv[5])) : n);
+    std::vector<llama_token> tokens;
+    if (std::filesystem::path(argv[2]).extension() == ".u32") {
+        tokens.resize(prompt.size() / 4);
+        std::memcpy(tokens.data(), prompt.data(), tokens.size() * 4);
+    } else {
+        tokens.resize(prompt.size() + 8);
+        const int n = llama_tokenize(vocab, prompt.data(), static_cast<int32_t>(prompt.size()), tokens.data(),
+                                     static_cast<int32_t>(tokens.size()), llama_vocab_get_add_bos(vocab), true);
+        tokens.resize(std::max(n, 0));
+    }
+    if (argc > 5) tokens.resize(std::min<size_t>(tokens.size(), std::strtoul(argv[5], nullptr, 10)));
+    if (tokens.empty()) fail("the prompt has no tokens");
 
     // One pass over the whole prompt, with logits for every token: otherwise the
     // last layer keeps only the last row.

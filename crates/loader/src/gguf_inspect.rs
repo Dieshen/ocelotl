@@ -59,6 +59,7 @@ pub enum GgufMetadataValue {
     Bool(bool),
     String(String),
     BoolArray(Vec<bool>),
+    I32Array(Vec<i32>),
     Array {
         element_type: GgufMetadataType,
         len: u64,
@@ -982,6 +983,14 @@ impl GgufReader<'_> {
                         values.push(self.read_bool()?);
                     }
                     GgufMetadataValue::BoolArray(values)
+                } else if element_type == GgufMetadataType::I32 {
+                    let len_usize = array_len_to_usize(self.path, "metadata i32 array", len)?;
+                    let mut values = Vec::new();
+                    try_reserve_exact(self.path, "metadata i32 array", &mut values, len_usize)?;
+                    for _ in 0..len {
+                        values.push(self.read_i32()?);
+                    }
+                    GgufMetadataValue::I32Array(values)
                 } else {
                     for _ in 0..len {
                         self.skip_metadata_value(element_type, depth + 1)?;
@@ -1448,13 +1457,18 @@ mod tests {
         bytes.extend_from_slice(GGUF_MAGIC);
         write_u32(&mut bytes, SUPPORTED_GGUF_VERSION);
         write_u64(&mut bytes, 1);
-        write_u64(&mut bytes, 2);
+        write_u64(&mut bytes, 3);
 
         write_string_metadata(&mut bytes, "general.architecture", "gemma4");
         write_bool_array_metadata(
             &mut bytes,
             "gemma4.attention.sliding_window_pattern",
             &[true, true, false, true],
+        );
+        write_i32_array_metadata(
+            &mut bytes,
+            "qwen35.rope.dimension_sections",
+            &[11, 11, -10, 0],
         );
 
         write_string(&mut bytes, "blk.0.attn_q.weight");
@@ -1541,7 +1555,7 @@ mod tests {
     }
 
     #[test]
-    fn inspect_gguf_preserves_bool_array_metadata_values() {
+    fn inspect_gguf_preserves_bool_and_i32_array_metadata_values() {
         let path = tmp_path("bool_array");
         write_bool_array_fixture(&path);
 
@@ -1550,6 +1564,10 @@ mod tests {
         assert_eq!(
             manifest.metadata_value("gemma4.attention.sliding_window_pattern"),
             Some(&GgufMetadataValue::BoolArray(vec![true, true, false, true]))
+        );
+        assert_eq!(
+            manifest.metadata_value("qwen35.rope.dimension_sections"),
+            Some(&GgufMetadataValue::I32Array(vec![11, 11, -10, 0]))
         );
 
         let _ = std::fs::remove_file(path);

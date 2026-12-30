@@ -5,3 +5,4 @@ fixtures/gemma4/kld_corpus.txt -text
 fixtures/sortformer/*.json -text
 fixtures/sortformer/*.f32 -text
 fixtures/sortformer/*.i8 -text
+fixtures/qwen35/tiny/* -text
