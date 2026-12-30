@@ -12,8 +12,8 @@
 
 use ocelotl_core::RuntimeError;
 use ocelotl_kernels::cubecl_backend::{
-    DeviceQueue, PackedFormat, Precision, Recording, RowsWeight, TOP_GROUP, TextSpans, best_of,
-    top_of,
+    DeviceQueue, PackedFormat, Precision, Recording, RowsWeight, TOP_GROUP, TextSpans, Turn,
+    best_of, top_of,
 };
 use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::rope::rope_tables_ggml;
@@ -927,7 +927,14 @@ impl Gemma4DeviceModel {
 
         let normed = norm(hidden, h, &layer.attn_norm)?;
         observe("attn_norm", &normed)?;
-        let turn = |heads| Some((&rope.cos, &rope.sin, heads));
+        let turn = |heads| {
+            Some(Turn {
+                cos: &rope.cos,
+                sin: &rope.sin,
+                heads,
+                width: head_dim,
+            })
+        };
         let own = layer.kv.as_ref();
         let weights = [Some(&layer.q), own.map(|kv| &kv.k), own.map(|kv| &kv.v)];
         let weights: Vec<_> = weights.into_iter().flatten().collect();

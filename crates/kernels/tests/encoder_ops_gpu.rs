@@ -8,8 +8,9 @@
 
 use std::time::Instant;
 
-use ocelotl_kernels::cubecl_backend::{Precision, RowsWeight};
+use ocelotl_kernels::cubecl_backend::{Precision, RowsWeight, Turn};
 use ocelotl_kernels::encoder::{FullAttentionShape, RopeTables};
+use ocelotl_kernels::rope::rope_tables_ggml;
 use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend, KernelBackend};
 
 fn data(len: usize, seed: u32) -> Vec<f32> {
@@ -142,7 +143,13 @@ fn a_norm_with_what_follows_it_matches_the_cpu() {
             .unzip();
         let short = up(&cos[1..]);
         let (cos, sin) = (up(&cos), up(&sin));
-        for (rope, want) in [(None, &normed), (Some((&cos, &sin, heads)), &turned)] {
+        let turn = |sin| Turn {
+            cos: &cos,
+            sin,
+            heads,
+            width: hidden,
+        };
+        for (rope, want) in [(None, &normed), (Some(turn(&sin)), &turned)] {
             // Into the middle of a longer buffer, which keeps the rest.
             let (from, spare) = (3 * heads * hidden, 2 * hidden);
             let to = from + want.len();
@@ -165,9 +172,48 @@ fn a_norm_with_what_follows_it_matches_the_cpu() {
             assert_close(&what, &got[..want.len()], want);
             assert!(got[want.len()..] == around[want.len()..], "{what}: start");
         }
-        let (rope, out) = (Some((&short, &sin, heads)), up(&normed));
+        let (rope, out) = (Some(turn(&short)), up(&normed));
         let result = gpu.rmsnorm_into_d(&x, hidden, &w, 1e-6, rope, &out, None);
         assert!(result.is_err(), "{what}: a short table");
+    }
+}
+
+/// Qwen3.5 turns the first quarter of a head, whose values pair up among themselves.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_part_of_a_row_can_turn() {
+    let (gpu, cpu) = (CubeClKernelBackend::new_gpu(0), CpuKernelBackend::scalar());
+    let up = |x: &[f32]| gpu.upload(x).unwrap();
+    // More of a row left over than the workgroup has threads, and less.
+    for (hidden, width) in [(256, 64), (12, 8), (40, 2), (256, 256)] {
+        let (positions, heads) = (5, 3);
+        let rows = positions * heads;
+        let (x, w) = (data(rows * hidden, 1), data(hidden, 2));
+        let mut want = vec![0.0; x.len()];
+        cpu.rmsnorm(&x, rows, hidden, &w, 1e-6, &mut want).unwrap();
+        for (row, values) in want.chunks_exact_mut(hidden).enumerate() {
+            cpu.rope_apply_inplace(&mut values[..width], width, row / heads, 1e4)
+                .unwrap();
+        }
+        let (cos, sin) = rope_tables_ggml(width, positions, 1e4, None).unwrap();
+        let (x, w, cos, sin) = (up(&x), up(&w), up(&cos), up(&sin));
+        let run = |width| {
+            soil(&gpu, want.len());
+            let out = gpu.alloc(want.len()).unwrap();
+            let turn = Turn {
+                cos: &cos,
+                sin: &sin,
+                heads,
+                width,
+            };
+            gpu.rmsnorm_into_d(&x, hidden, &w, 1e-6, Some(turn), &out, None)
+                .map(|()| out)
+        };
+        let got = run(width).unwrap().to_host_owned().unwrap();
+        assert_close(&format!("{width} of {hidden}"), &got, &want);
+        for width in [0, width - 1, hidden + 2] {
+            assert!(run(width).is_err(), "{width} of {hidden}");
+        }
     }
 }
 
@@ -351,6 +397,13 @@ fn gates_match_the_cpu() {
     };
     run(true);
     run(false);
+
+    let want: Vec<f32> = (gate.iter().zip(&up))
+        .map(|(gate, up)| up / (1.0 + (-gate.max(-88.0)).exp()))
+        .collect();
+    let (g, u) = (gpu.upload(&gate).unwrap(), gpu.upload(&up).unwrap());
+    gpu.sigmoid_gate_d(&g, &u).unwrap();
+    assert_within(1e-12, "sigmoid", &g.to_host_owned().unwrap(), &want);
 }
 
 #[test]
