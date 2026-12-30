@@ -11,8 +11,8 @@ use ocelotl_core::Result;
 use super::decoder_ops::{cell_count, cell_dim, check_len, resident};
 use super::dispatch::grid;
 use super::{CubeClKernelBackend, TextSpans, cubecl_wgpu_err};
-use crate::DeviceTensor;
 use crate::delta_net::DeltaNetShape;
+use crate::{DeviceTensor, KernelBackend};
 
 /// Values per vector load.
 const LANES: usize = 4;
@@ -32,7 +32,31 @@ pub struct DeltaNetTensors<'a> {
     pub rates: &'a DeviceTensor,
 }
 
+/// What [`CubeClKernelBackend::l2_normalize_rows_d`] needs for rows of one width.
+pub struct L2Norm {
+    /// `1 / sqrt(width)` for each value.
+    weight: DeviceTensor,
+}
+
 impl CubeClKernelBackend {
+    pub fn place_l2_norm(&self, width: usize) -> Result<L2Norm> {
+        let weight = self.upload(&vec![1.0 / (width as f32).sqrt(); width])?;
+        Ok(L2Norm { weight })
+    }
+
+    /// [`crate::delta_net::l2_normalize_rows`] from `x` to `out`. `x / sqrt(sum + eps)` is
+    /// the RMS norm `x * weight / sqrt(sum / width + eps / width)`.
+    pub fn l2_normalize_rows_d(
+        &self,
+        x: &DeviceTensor,
+        norm: &L2Norm,
+        epsilon: f32,
+        out: &DeviceTensor,
+    ) -> Result<()> {
+        let width = norm.weight.len();
+        self.rmsnorm_rows_d(x, width, &norm.weight, epsilon / width as f32, out)
+    }
+
     /// Copy `width` columns of `x`, from column `first` of each `stride`, to `out`. With
     /// `after`, which `x` holds the new rows of, `out` is a cache: they go behind the
     /// positions that come before them there.

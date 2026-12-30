@@ -6,7 +6,9 @@
 //!
 //! There is one way through a layer here too, for a prompt and for a written token.
 
-use ocelotl_kernels::cubecl_backend::{DeltaNetTensors, DeviceQueue, TextSpans, Turn};
+use std::sync::Arc;
+
+use ocelotl_kernels::cubecl_backend::{DeltaNetTensors, DeviceQueue, L2Norm, TextSpans, Turn};
 use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::{CubeClKernelBackend, DeviceTensor, KernelBackend};
 
@@ -30,8 +32,8 @@ struct DeviceDelta {
     bias: DeviceTensor,
     decay: DeviceTensor,
     norm: DeviceTensor,
-    /// Makes an RMS norm of a head divide by its length instead.
-    unit: DeviceTensor,
+    /// Of the queries and keys, a head at a time.
+    length: Arc<L2Norm>,
 }
 
 struct DeviceAttention {
@@ -145,8 +147,7 @@ impl Qwen35DeviceModel {
         } = model;
         let b = &backend;
         let place = |matrix: &GgufMatrix| Projection::place(b, matrix);
-        let width = config.delta.width;
-        let unit = b.upload(&vec![1.0 / (width as f32).sqrt(); width])?;
+        let length = Arc::new(b.place_l2_norm(config.delta.width)?);
         let layers = layers
             .into_iter()
             .map(|layer| {
@@ -161,7 +162,7 @@ impl Qwen35DeviceModel {
                         bias: b.upload(&w.bias)?,
                         decay: b.upload(&w.decay)?,
                         norm: b.upload(&w.norm)?,
-                        unit: b.share_d(&unit)?,
+                        length: length.clone(),
                     })),
                     Mixer::Attention(w) => DeviceMixer::Attention(Box::new(DeviceAttention {
                         q_and_gate: place(&w.q_and_gate)?,
@@ -456,8 +457,8 @@ impl Qwen35DeviceModel {
         b.keep_recent_rows_d(recent, mixed, channels)?;
         let both = b.alloc(rows * pairs)?;
         b.columns_d(&qkv, channels, 0, pairs, &both, None)?;
-        // `x / sqrt(sum + eps)`, as the RMS norm that `unit` makes of it.
-        let queries_and_keys = self.norm(&both, &w.unit, cfg.rms_norm_eps / shape.width as f32)?;
+        let queries_and_keys = b.alloc(both.len())?;
+        b.l2_normalize_rows_d(&both, &w.length, cfg.rms_norm_eps, &queries_and_keys)?;
         see("queries_and_keys", &queries_and_keys)?;
         let values = b.alloc(rows * cfg.delta_width())?;
         b.columns_d(&qkv, channels, pairs, cfg.delta_width(), &values, None)?;

@@ -306,6 +306,29 @@ fn rates_match_the_cpu() {
     );
 }
 
+/// Rows from long to so short that epsilon is most of what they are divided by.
+#[test]
+#[ignore = "needs a GPU"]
+fn l2_norms_match_the_cpu() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    for width in [4, 40, 128] {
+        for size in [1.0, 1e-3, 1e-5] {
+            let x: Vec<f32> = data(33 * width, 1).iter().map(|x| x * size).collect();
+            let mut want = x.clone();
+            l2_normalize_rows(&mut want, width, 1e-6);
+            soil(&gpu, x.len());
+            let (norm, out) = (
+                gpu.place_l2_norm(width).unwrap(),
+                gpu.alloc(x.len()).unwrap(),
+            );
+            gpu.l2_normalize_rows_d(&gpu.upload(&x).unwrap(), &norm, 1e-6, &out)
+                .unwrap();
+            let what = format!("rows of {width}, up to {size}");
+            assert_close(&what, &out.to_host_owned().unwrap(), &want);
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn columns_go_where_they_are_sent() {
