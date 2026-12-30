@@ -526,6 +526,11 @@ impl GgufQuantizedRows {
         self.data.len()
     }
 
+    /// Every row as the file packs it, one after the other.
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
     /// Row `row` as the file packs it.
     pub fn row_bytes(&self, row: usize) -> Result<&[u8]> {
         if row >= self.row_count {

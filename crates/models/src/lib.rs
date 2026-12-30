@@ -12,6 +12,7 @@ pub mod audio;
 pub mod embedding;
 pub mod eval;
 pub mod gemma;
+mod gguf;
 pub mod parakeet;
 pub mod qwen;
 pub mod sortformer;

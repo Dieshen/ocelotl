@@ -1467,3 +1467,26 @@ basis. The old basis took `cos`/`sin` in f32 of an unreduced phase
   locally.)
 - **Parakeet**: its power-of-two path is untouched; frontend parity is still
   `1.559e-4` / `7.135e-5` / `1.581e-4`.
+
+## Qwen3.5 (GGUF architecture `qwen35`), CPU
+
+Compared 2026-12-30 with the official llama.cpp b11606 CPU release, whose tensors
+`tools/llama-trace` writes whole. Squared error over squared size:
+
+| what | limit | worst |
+|---|---|---|
+| a random 5-layer f32 model, whole pass and each layer (`fixtures/qwen35`, runs in CI) | 1e-6 | passes |
+| Qwen3.5-2B Q4_K_M, 295 tokens, every step of each layer from llama.cpp's own input | 5e-4 | 3.5e-4 (`ffn_out-7`) |
+| the same, one whole pass, difference carried along | none | 8.0e-3 after layer 23, 5.1e-3 for the logits |
+
+The third row went past 5e-4, the limit it was first held to, from the third of 24 layers on.
+llama.cpp cannot hold that either: its own SSE4.2 and AVX2 builds are 8.0e-3 and 5.0e-3
+apart at the same places, because products with 8-bit activations turn a difference in
+the last bit into a whole step. So the limit judges each layer from the same input.
+
+DeltaNet layers agree to about 1e-13, or 1e-6 at most where a step flips. Attention
+layers differ by up to 9.4e-5, because llama.cpp rounds keys and values to 16 bits and
+ocelotl does not; exact arithmetic with only that rounding added is 1e-12 from llama.cpp.
+
+A text given in pieces, or token by token, gives the same bits as in one call. No gate on
+the logits over a corpus has run for this model yet.

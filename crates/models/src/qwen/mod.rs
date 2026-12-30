@@ -1,12 +1,13 @@
 //! Qwen-family model implementations.
 //!
-//! Each family is its own submodule (`qwen2_5`, `qwen3_5`). The publicly
+//! Each family is its own submodule (`qwen2_5`, `qwen35`, `qwen3_5`). The publicly
 //! visible family types are re-exported at this level so call sites read
 //! `ocelotl_models::qwen::Qwen2_5Model` rather than exposing the internal
 //! per-family file layout (`qwen2_5/config.rs`, `qwen2_5/model.rs`, etc.).
 
 pub mod pplx_embed;
 pub mod qwen2_5;
+pub mod qwen35;
 pub mod qwen3_5;
 
 #[cfg(feature = "_gpu")]
@@ -17,3 +18,4 @@ pub use qwen2_5::{
     transpose_2d, validate_qwen2_5_tensors,
 };
 pub use qwen3_5::{Qwen3_5Config, parse_qwen3_5_config_json};
+pub use qwen35::{Qwen35Config, Qwen35Model, Qwen35State};
