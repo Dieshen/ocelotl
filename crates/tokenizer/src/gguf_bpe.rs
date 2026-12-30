@@ -25,6 +25,9 @@ pub enum GgufPreTokenizer {
     /// GPT-2 byte-level BPE with Qwen2's split: digits one at a time, among
     /// other differences (`model = "gpt2"`, `pre = "qwen2"`).
     Qwen2,
+    /// Qwen2's split with combining marks counted as letters (`model = "gpt2"`,
+    /// `pre = "qwen35"`): Qwen3.5 and later.
+    Qwen35,
     /// SentencePiece-style BPE over raw UTF-8 with `▁` for spaces
     /// (`model = "gemma4"`; llama.cpp sets `pre = "gemma4"` itself).
     SentencePieceBpe,
@@ -32,6 +35,9 @@ pub enum GgufPreTokenizer {
 
 /// Qwen2's split, as llama.cpp writes it for `LLAMA_VOCAB_PRE_TYPE_QWEN2`.
 const QWEN2_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Qwen3.5's, as llama.cpp writes it for `LLAMA_VOCAB_PRE_TYPE_QWEN35`.
+const QWEN35_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 impl GgufPreTokenizer {
     pub fn select(model: Option<&str>, pre: Option<&str>) -> Result<Self> {
@@ -43,9 +49,10 @@ impl GgufPreTokenizer {
             ))),
             (Some("gpt2"), Some("gpt2")) => Ok(Self::Gpt2),
             (Some("gpt2"), Some("qwen2")) => Ok(Self::Qwen2),
+            (Some("gpt2"), Some("qwen35")) => Ok(Self::Qwen35),
             (Some("gpt2"), pre) => Err(tokenizer_error(format!(
                 "unsupported GGUF pre-tokenizer {pre:?} for tokenizer.ggml.model = \"gpt2\"; \
-                 supported: \"gpt2\", \"qwen2\""
+                 supported: \"gpt2\", \"qwen2\", \"qwen35\""
             ))),
             (model, _) => Err(tokenizer_error(format!(
                 "unsupported GGUF tokenizer.ggml.model {model:?}; supported: \"gemma4\", \"gpt2\""
@@ -204,14 +211,19 @@ impl GgufBpeTokenizer {
             GgufPreTokenizer::Gpt2 => {
                 inner.with_pre_tokenizer(Some(byte_level));
             }
-            GgufPreTokenizer::Qwen2 => {
+            GgufPreTokenizer::Qwen2 | GgufPreTokenizer::Qwen35 => {
+                let pattern = if pre_tokenizer == GgufPreTokenizer::Qwen2 {
+                    QWEN2_SPLIT
+                } else {
+                    QWEN35_SPLIT
+                };
                 let split = Split::new(
-                    SplitPattern::Regex(QWEN2_SPLIT.to_string()),
+                    SplitPattern::Regex(pattern.to_string()),
                     SplitDelimiterBehavior::Isolated,
                     false,
                 )
                 .map_err(|source| {
-                    tokenizer_error_with_source("failed to build the Qwen2 split", source)
+                    tokenizer_error_with_source("failed to build the Qwen split", source)
                 })?;
                 inner.with_pre_tokenizer(Some(Sequence::new(vec![
                     split.into(),
@@ -615,6 +627,7 @@ mod tests {
         );
         assert_eq!(P::select(Some("gpt2"), Some("gpt2")).unwrap(), P::Gpt2);
         assert_eq!(P::select(Some("gpt2"), Some("qwen2")).unwrap(), P::Qwen2);
+        assert_eq!(P::select(Some("gpt2"), Some("qwen35")).unwrap(), P::Qwen35);
         for (model, pre) in [
             (Some("gemma4"), Some("qwen2")),
             (Some("gpt2"), None),
@@ -629,6 +642,26 @@ mod tests {
                 "{model:?}/{pre:?}: {err:?}"
             );
         }
+    }
+
+    /// A letter and its combining mark merge for Qwen3.5, and are apart for Qwen2.
+    #[test]
+    fn combining_marks_stay_with_their_letters_for_qwen35_only() {
+        // "e" and U+0301, whose bytes CC 81 are written "Ì" and "ģ" in this vocabulary.
+        let tokens = ["e", "\u{cc}", "\u{123}", "e\u{cc}", "e\u{cc}\u{123}"];
+        let merges = ["e \u{cc}", "e\u{cc} \u{123}"];
+        let ids = |pre: &str| {
+            let mut spec = GgufBpeTokenizerSpec::new(
+                tokens.map(String::from).to_vec(),
+                merges.map(String::from).to_vec(),
+            );
+            spec.model = Some("gpt2".to_string());
+            spec.pre = Some(pre.to_string());
+            let tokenizer = GgufBpeTokenizer::from_spec(spec).unwrap();
+            tokenizer.encode("e\u{301}").unwrap()
+        };
+        assert_eq!(ids("qwen35"), [TokenId(4)]);
+        assert_eq!(ids("qwen2"), [TokenId(0), TokenId(1), TokenId(2)]);
     }
 
     #[test]

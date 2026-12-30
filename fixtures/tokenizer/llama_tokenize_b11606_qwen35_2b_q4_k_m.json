@@ -1,0 +1,3560 @@
+{
+ "fixture_version": 1,
+ "name": "llama_tokenize_b11606_qwen35_2b_q4_k_m",
+ "generator": "llama.cpp b11606 (1b70350c92563449576bcbbf552994b1d1ed847d) llama-tokenize from the official CPU release asset, one process per string: -m <gguf> -f <utf8 file, read verbatim> --ids --no-escape --log-disable",
+ "request_flags": {
+  "add_special": "model default (tokenizer.ggml.add_bos_token; llama.cpp forces it on for gemma4)",
+  "parse_special": true,
+  "escape": false
+ },
+ "vocab": {
+  "path_hint": "Qwen3.5-2B-Q4_K_M.gguf",
+  "sha256": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223"
+ },
+ "cases": [
+  {
+   "category": "scheme-differs",
+   "text": " leading space",
+   "ids": [
+    6187,
+    3433
+   ]
+  },
+  {
+   "category": "scheme-differs",
+   "text": "double  space",
+   "ids": [
+    4190,
+    220,
+    3433
+   ]
+  },
+  {
+   "category": "scheme-differs",
+   "text": "trailing space ",
+   "ids": [
+    371,
+    13868,
+    3433,
+    220
+   ]
+  },
+  {
+   "category": "scheme-differs",
+   "text": "\n\n",
+   "ids": [
+    271
+   ]
+  },
+  {
+   "category": "scheme-differs",
+   "text": "a\n\nb",
+   "ids": [
+    64,
+    271,
+    65
+   ]
+  },
+  {
+   "category": "scheme-differs",
+   "text": "  two leading",
+   "ids": [
+    220,
+    1330,
+    6187
+   ]
+  },
+  {
+   "category": "scheme-differs",
+   "text": "tab\there",
+   "ids": [
+    5999,
+    197,
+    6527
+   ]
+  },
+  {
+   "category": "scheme-differs",
+   "text": "x\n",
+   "ids": [
+    87,
+    198
+   ]
+  },
+  {
+   "category": "scheme-differs",
+   "text": "\n",
+   "ids": [
+    198
+   ]
+  },
+  {
+   "category": "scheme-differs",
+   "text": " ",
+   "ids": [
+    220
+   ]
+  },
+  {
+   "category": "scheme-differs",
+   "text": "  ",
+   "ids": [
+    256
+   ]
+  },
+  {
+   "category": "scheme-differs",
+   "text": "   three",
+   "ids": [
+    256,
+    2250
+   ]
+  },
+  {
+   "category": "scheme-differs",
+   "text": "end.\n\n\n",
+   "ids": [
+    400,
+    13,
+    1358
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "The capital of France is",
+   "ids": [
+    760,
+    6511,
+    314,
+    9338,
+    369
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "Hello world",
+   "ids": [
+    9419,
+    1814
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "Hello, world!",
+   "ids": [
+    9419,
+    11,
+    1814,
+    0
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "The quick brown fox jumps over the lazy dog.",
+   "ids": [
+    760,
+    3841,
+    13477,
+    37550,
+    33075,
+    888,
+    279,
+    15217,
+    5388,
+    13
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "It was the best of times, it was the worst of times.",
+   "ids": [
+    2064,
+    557,
+    279,
+    1786,
+    314,
+    2942,
+    11,
+    424,
+    557,
+    279,
+    11447,
+    314,
+    2942,
+    13
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "Summarize the meeting in three bullet points.",
+   "ids": [
+    8917,
+    5437,
+    537,
+    279,
+    6236,
+    303,
+    2250,
+    16916,
+    3387,
+    13
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "Action items: send the draft to Dana by Friday.",
+   "ids": [
+    2432,
+    3470,
+    25,
+    3502,
+    279,
+    9665,
+    310,
+    45055,
+    539,
+    6394,
+    13
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "We agreed to ship on Tuesday, pending QA sign-off.",
+   "ids": [
+    1596,
+    7003,
+    310,
+    8026,
+    383,
+    7348,
+    11,
+    14836,
+    63683,
+    1777,
+    12105,
+    13
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "What did the customer say about pricing?",
+   "ids": [
+    3710,
+    1467,
+    279,
+    5813,
+    1910,
+    883,
+    20568,
+    30
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "I'm not sure we're ready; let's revisit next week.",
+   "ids": [
+    40,
+    2688,
+    524,
+    2617,
+    567,
+    2224,
+    5354,
+    26,
+    1042,
+    579,
+    62586,
+    1727,
+    1936,
+    13
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "Don't, won't, can't, shouldn't, it's, they're, we've, I'd, you'll.",
+   "ids": [
+    7751,
+    914,
+    11,
+    2677,
+    914,
+    11,
+    628,
+    914,
+    11,
+    12752,
+    914,
+    11,
+    424,
+    579,
+    11,
+    781,
+    2224,
+    11,
+    567,
+    2908,
+    11,
+    353,
+    4035,
+    11,
+    488,
+    3172,
+    13
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "e.g. i.e. etc. vs. Mr. Dr. St.",
+   "ids": [
+    68,
+    1257,
+    13,
+    585,
+    1673,
+    13,
+    4831,
+    13,
+    5972,
+    13,
+    4248,
+    13,
+    2832,
+    13,
+    769,
+    13
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "CamelCaseIdentifier and snake_case_identifier and kebab-case-identifier",
+   "ids": [
+    24601,
+    300,
+    4068,
+    8449,
+    321,
+    24463,
+    18521,
+    32074,
+    321,
+    1895,
+    46133,
+    37208,
+    12,
+    15441
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "https://example.com/path?query=1&b=2#frag",
+   "ids": [
+    2349,
+    1074,
+    8422,
+    877,
+    49259,
+    30,
+    1574,
+    28,
+    16,
+    5,
+    65,
+    28,
+    17,
+    2,
+    32096
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "user@example.com",
+   "ids": [
+    846,
+    34314,
+    877
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "C:\\Users\\name\\file.txt",
+   "ids": [
+    34,
+    6964,
+    6914,
+    59,
+    591,
+    59,
+    1152,
+    3778
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "fn main() { println!(\"hi\"); }",
+   "ids": [
+    8556,
+    1822,
+    363,
+    313,
+    13356,
+    16715,
+    5834,
+    4876,
+    333
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "SELECT * FROM users WHERE id = 42;",
+   "ids": [
+    4703,
+    348,
+    4154,
+    3719,
+    5120,
+    850,
+    283,
+    220,
+    19,
+    17,
+    26
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "<div class=\"x\">y</div>",
+   "ids": [
+    2539,
+    523,
+    420,
+    87,
+    731,
+    88,
+    510,
+    596,
+    29
+   ]
+  },
+  {
+   "category": "multi-word",
+   "text": "Speaker 1: Okay, let's get started.\nSpeaker 2: Sounds good.",
+   "ids": [
+    79204,
+    220,
+    16,
+    25,
+    34267,
+    11,
+    1042,
+    579,
+    615,
+    3727,
+    13,
+    198,
+    79204,
+    220,
+    17,
+    25,
+    42674,
+    1603,
+    13
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a b",
+   "ids": [
+    64,
+    292
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a  b",
+   "ids": [
+    64,
+    220,
+    292
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a   b",
+   "ids": [
+    64,
+    256,
+    292
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a    b",
+   "ids": [
+    64,
+    262,
+    292
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": " a",
+   "ids": [
+    264
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "  a",
+   "ids": [
+    220,
+    264
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "   a",
+   "ids": [
+    256,
+    264
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a ",
+   "ids": [
+    64,
+    220
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a  ",
+   "ids": [
+    64,
+    256
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a   ",
+   "ids": [
+    64,
+    262
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": " a ",
+   "ids": [
+    264,
+    220
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "  a  ",
+   "ids": [
+    220,
+    264,
+    256
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a\tb",
+   "ids": [
+    64,
+    2161
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a\t\tb",
+   "ids": [
+    64,
+    197,
+    2161
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "\ta",
+   "ids": [
+    10996
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a\t",
+   "ids": [
+    64,
+    197
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a \tb",
+   "ids": [
+    64,
+    220,
+    2161
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a\t b",
+   "ids": [
+    64,
+    197,
+    292
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a\nb",
+   "ids": [
+    64,
+    198,
+    65
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a\n\n\nb",
+   "ids": [
+    64,
+    1358,
+    65
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a\n \nb",
+   "ids": [
+    64,
+    25952,
+    65
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a \nb",
+   "ids": [
+    64,
+    695,
+    65
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a\n b",
+   "ids": [
+    64,
+    198,
+    292
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "\na",
+   "ids": [
+    198,
+    64
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "\n\na",
+   "ids": [
+    271,
+    64
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a\r\nb",
+   "ids": [
+    64,
+    317,
+    65
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a\rb",
+   "ids": [
+    64,
+    201,
+    65
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": " \n ",
+   "ids": [
+    695,
+    220
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "\n \n",
+   "ids": [
+    25952
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "\t\n\t",
+   "ids": [
+    1517,
+    197
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "line one\nline two\nline three",
+   "ids": [
+    1021,
+    799,
+    198,
+    1021,
+    1330,
+    198,
+    1021,
+    2250
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "para one.\n\npara two.",
+   "ids": [
+    14365,
+    799,
+    13,
+    271,
+    14365,
+    1330,
+    13
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "  indented\n    more indented\n",
+   "ids": [
+    220,
+    1214,
+    15397,
+    198,
+    262,
+    777,
+    1214,
+    15397,
+    198
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a b",
+   "ids": [
+    64,
+    3966,
+    65
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a b",
+   "ids": [
+    64,
+    373,
+    225,
+    65
+   ]
+  },
+  {
+   "category": "whitespace",
+   "text": "a　b",
+   "ids": [
+    64,
+    21742,
+    65
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "!",
+   "ids": [
+    0
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "?",
+   "ids": [
+    30
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": ".",
+   "ids": [
+    13
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": ",",
+   "ids": [
+    11
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "...",
+   "ids": [
+    1076
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "?!",
+   "ids": [
+    25153
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "!!!",
+   "ids": [
+    11726
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "…",
+   "ids": [
+    1873
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "--",
+   "ids": [
+    312
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "—",
+   "ids": [
+    2218
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "–",
+   "ids": [
+    4006
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "(a)",
+   "ids": [
+    2784,
+    8
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "[a]",
+   "ids": [
+    15027,
+    60
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "{a}",
+   "ids": [
+    90,
+    64,
+    92
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "\"quoted\"",
+   "ids": [
+    1,
+    61574,
+    1
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "'single'",
+   "ids": [
+    579,
+    2104,
+    6
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "“smart”",
+   "ids": [
+    2005,
+    38482,
+    828
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "‘smart’",
+   "ids": [
+    13607,
+    38482,
+    515
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "a,b",
+   "ids": [
+    64,
+    8142
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "a, b",
+   "ids": [
+    64,
+    11,
+    292
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "a.b",
+   "ids": [
+    64,
+    918
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "a. b",
+   "ids": [
+    64,
+    13,
+    292
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "a;b",
+   "ids": [
+    64,
+    53086
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "a: b",
+   "ids": [
+    64,
+    25,
+    292
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "#hashtag",
+   "ids": [
+    2,
+    4497,
+    33175
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "@mention",
+   "ids": [
+    31,
+    28291
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "$100",
+   "ids": [
+    3,
+    16,
+    15,
+    15
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "50%",
+   "ids": [
+    20,
+    15,
+    4
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "a/b",
+   "ids": [
+    64,
+    3359
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "a\\b",
+   "ids": [
+    64,
+    42020
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "a|b",
+   "ids": [
+    64,
+    91,
+    65
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "a&b",
+   "ids": [
+    64,
+    5,
+    65
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "a*b",
+   "ids": [
+    64,
+    32176
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "~tilde",
+   "ids": [
+    93,
+    1589,
+    442
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "`code`",
+   "ids": [
+    63,
+    1787,
+    63
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "^caret",
+   "ids": [
+    61,
+    52404
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "<>",
+   "ids": [
+    20475
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "==",
+   "ids": [
+    410
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "!=",
+   "ids": [
+    5643
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "->",
+   "ids": [
+    397
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "=>",
+   "ids": [
+    2110
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "::",
+   "ids": [
+    476
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "&&",
+   "ids": [
+    7429
+   ]
+  },
+  {
+   "category": "punctuation",
+   "text": "||",
+   "ids": [
+    8224
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "0",
+   "ids": [
+    15
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "1",
+   "ids": [
+    16
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "12",
+   "ids": [
+    16,
+    17
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "123",
+   "ids": [
+    16,
+    17,
+    18
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "1234",
+   "ids": [
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "12345",
+   "ids": [
+    16,
+    17,
+    18,
+    19,
+    20
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "123456",
+   "ids": [
+    16,
+    17,
+    18,
+    19,
+    20,
+    21
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "1234567",
+   "ids": [
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "12345678901234567890",
+   "ids": [
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    15
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "3.14159",
+   "ids": [
+    18,
+    13,
+    16,
+    19,
+    16,
+    20,
+    24
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "1,000,000",
+   "ids": [
+    16,
+    11,
+    15,
+    15,
+    15,
+    11,
+    15,
+    15,
+    15
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "1 000 000",
+   "ids": [
+    16,
+    220,
+    15,
+    15,
+    15,
+    220,
+    15,
+    15,
+    15
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "-42",
+   "ids": [
+    12,
+    19,
+    17
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "+42",
+   "ids": [
+    10,
+    19,
+    17
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "1e10",
+   "ids": [
+    16,
+    68,
+    16,
+    15
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "0x1F",
+   "ids": [
+    15,
+    87,
+    16,
+    37
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "2026-12-17",
+   "ids": [
+    17,
+    15,
+    17,
+    21,
+    12,
+    16,
+    17,
+    12,
+    16,
+    22
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "12:30:45",
+   "ids": [
+    16,
+    17,
+    25,
+    18,
+    15,
+    25,
+    19,
+    20
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "v1.2.3",
+   "ids": [
+    85,
+    16,
+    13,
+    17,
+    13,
+    18
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "100%",
+   "ids": [
+    16,
+    15,
+    15,
+    4
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "$3.50",
+   "ids": [
+    3,
+    18,
+    13,
+    20,
+    15
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "1/2",
+   "ids": [
+    16,
+    14,
+    17
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "10x",
+   "ids": [
+    16,
+    15,
+    87
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "x10",
+   "ids": [
+    87,
+    16,
+    15
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "a1b2c3",
+   "ids": [
+    64,
+    16,
+    65,
+    17,
+    66,
+    18
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "007",
+   "ids": [
+    15,
+    15,
+    22
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "9999999999",
+   "ids": [
+    24,
+    24,
+    24,
+    24,
+    24,
+    24,
+    24,
+    24,
+    24,
+    24
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "3rd",
+   "ids": [
+    18,
+    6295
+   ]
+  },
+  {
+   "category": "numbers",
+   "text": "21st",
+   "ids": [
+    17,
+    16,
+    267
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "café",
+   "ids": [
+    895,
+    56868
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "naïve",
+   "ids": [
+    3267,
+    36328,
+    571
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "résumé",
+   "ids": [
+    41196,
+    168699
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "Zürich",
+   "ids": [
+    57,
+    5021,
+    693
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "åäö",
+   "ids": [
+    3657,
+    2230,
+    2862
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "señor",
+   "ids": [
+    323,
+    5476,
+    269
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "ça va",
+   "ids": [
+    16953,
+    10840
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "café",
+   "ids": [
+    895,
+    1795,
+    52033
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "你好",
+   "ids": [
+    109266
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "你好，世界",
+   "ids": [
+    109266,
+    3709,
+    96748
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "日本語のテキスト",
+   "ids": [
+    247359,
+    15303,
+    210342
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "한국어",
+   "ids": [
+    174675,
+    30061
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "مرحبا",
+   "ids": [
+    148739,
+    28850,
+    150027
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "שלום",
+   "ids": [
+    209565,
+    173924
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "Привет мир",
+   "ids": [
+    51844,
+    26125,
+    7921,
+    160202
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "नमस्ते",
+   "ids": [
+    58069,
+    84237,
+    150104,
+    153348
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "สวัสดี",
+   "ids": [
+    34469,
+    168607
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "αβγ Δ",
+   "ids": [
+    18374,
+    49531,
+    57369,
+    78365
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "😀",
+   "ids": [
+    169706
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "👍🏽",
+   "ids": [
+    9008,
+    239,
+    235,
+    9008,
+    237,
+    121
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "👨‍👩‍👧",
+   "ids": [
+    9008,
+    239,
+    101,
+    373,
+    235,
+    9008,
+    239,
+    102,
+    373,
+    235,
+    9008,
+    239,
+    100
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "🇺🇸",
+   "ids": [
+    9008,
+    229,
+    118,
+    9008,
+    229,
+    116
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "I ❤️ Rust",
+   "ids": [
+    40,
+    68089,
+    29545,
+    32671
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "☃",
+   "ids": [
+    17115,
+    225
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "½",
+   "ids": [
+    25229
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "™",
+   "ids": [
+    15635
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "∞",
+   "ids": [
+    21033,
+    252
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "© 2026",
+   "ids": [
+    19433,
+    220,
+    17,
+    15,
+    17,
+    21
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "ﬁ",
+   "ids": [
+    169752
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "𝕏",
+   "ids": [
+    54362,
+    243,
+    237
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "mixed 中文 and English",
+   "ids": [
+    54789,
+    220,
+    99986,
+    321,
+    6163
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "emoji🚀rocket",
+   "ids": [
+    36280,
+    9008,
+    248,
+    222,
+    45226
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "​",
+   "ids": [
+    15231
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "a​b",
+   "ids": [
+    64,
+    15231,
+    65
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "́",
+   "ids": [
+    52033
+   ]
+  },
+  {
+   "category": "unicode",
+   "text": "﻿bom",
+   "ids": [
+    3121,
+    65,
+    315
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<|turn>user\nHello<turn|>",
+   "ids": [
+    27,
+    91,
+    404,
+    29,
+    846,
+    198,
+    9419,
+    27,
+    404,
+    91,
+    29
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<|turn>model\n",
+   "ids": [
+    27,
+    91,
+    404,
+    29,
+    2448,
+    198
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<bos>Hello",
+   "ids": [
+    32075,
+    428,
+    76759
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "Hello<eos>",
+   "ids": [
+    9419,
+    27,
+    81486,
+    29
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n",
+   "ids": [
+    27,
+    91,
+    404,
+    29,
+    846,
+    198,
+    3710,
+    369,
+    220,
+    17,
+    10,
+    17,
+    72840,
+    404,
+    91,
+    29,
+    198,
+    27,
+    91,
+    404,
+    29,
+    2448,
+    198
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<turn|>",
+   "ids": [
+    27,
+    404,
+    91,
+    29
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<|turn>",
+   "ids": [
+    27,
+    91,
+    404,
+    29
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "text <turn|> text",
+   "ids": [
+    1272,
+    361,
+    404,
+    91,
+    29,
+    1414
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<pad>",
+   "ids": [
+    7676,
+    327,
+    29
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<unk>",
+   "ids": [
+    168945,
+    29
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<mask>",
+   "ids": [
+    27,
+    10931,
+    29
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<|turn>system\nBe brief.<turn|>",
+   "ids": [
+    27,
+    91,
+    404,
+    29,
+    8678,
+    198,
+    3320,
+    9522,
+    15294,
+    404,
+    91,
+    29
+   ]
+  },
+  {
+   "category": "empty",
+   "text": "",
+   "ids": []
+  },
+  {
+   "category": "greedy-prompt",
+   "text": "Write a short story about a lighthouse keeper who",
+   "ids": [
+    7734,
+    264,
+    2716,
+    3255,
+    883,
+    264,
+    324,
+    55965,
+    51624,
+    852
+   ]
+  },
+  {
+   "category": "greedy-prompt",
+   "text": "def fibonacci(n):\n    \"\"\"",
+   "ids": [
+    727,
+    73111,
+    1393,
+    1590,
+    198,
+    262,
+    4071
+   ]
+  },
+  {
+   "category": "greedy-prompt",
+   "text": "Explain why the sky is blue in simple terms.",
+   "ids": [
+    814,
+    20139,
+    3069,
+    279,
+    12515,
+    369,
+    6105,
+    303,
+    4145,
+    3665,
+    13
+   ]
+  },
+  {
+   "category": "greedy-prompt",
+   "text": "It is a truth universally acknowledged, that a single man in possession of a good fortune",
+   "ids": [
+    2064,
+    369,
+    264,
+    7793,
+    58391,
+    24687,
+    11,
+    421,
+    264,
+    3074,
+    855,
+    303,
+    18158,
+    314,
+    264,
+    1603,
+    31249
+   ]
+  },
+  {
+   "category": "greedy-prompt",
+   "text": "The three laws of thermodynamics can be summarized as follows:",
+   "ids": [
+    760,
+    2250,
+    6657,
+    314,
+    28868,
+    76214,
+    628,
+    381,
+    66307,
+    430,
+    10695,
+    25
+   ]
+  },
+  {
+   "category": "greedy-prompt",
+   "text": "A recipe for bread needs four ingredients:",
+   "ids": [
+    32,
+    10793,
+    364,
+    15530,
+    3749,
+    2943,
+    13565,
+    25
+   ]
+  },
+  {
+   "category": "greedy-prompt",
+   "text": "In 1969, the Apollo 11 mission",
+   "ids": [
+    623,
+    220,
+    16,
+    24,
+    21,
+    24,
+    11,
+    279,
+    33986,
+    220,
+    16,
+    16,
+    8684
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "the the",
+   "ids": [
+    1719,
+    279
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "the  meeting",
+   "ids": [
+    1719,
+    220,
+    6236
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "the\tRust",
+   "ids": [
+    1719,
+    10819,
+    575
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "the\ncafé",
+   "ids": [
+    1719,
+    198,
+    895,
+    56868
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "the\n\n你好",
+   "ids": [
+    1719,
+    271,
+    109266
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "the, 42",
+   "ids": [
+    1719,
+    11,
+    220,
+    19,
+    17
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "the. don't",
+   "ids": [
+    1719,
+    13,
+    1459,
+    914
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "the - U.S.",
+   "ids": [
+    1719,
+    471,
+    533,
+    782,
+    13
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "meeting café",
+   "ids": [
+    59183,
+    50203
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "meeting  你好",
+   "ids": [
+    59183,
+    220,
+    220,
+    109266
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "meeting\t42",
+   "ids": [
+    59183,
+    197,
+    19,
+    17
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "meeting\ndon't",
+   "ids": [
+    59183,
+    198,
+    14572,
+    914
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "meeting\n\nU.S.",
+   "ids": [
+    59183,
+    271,
+    52,
+    782,
+    13
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "meeting, 😀",
+   "ids": [
+    59183,
+    11,
+    87209
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "meeting. x",
+   "ids": [
+    59183,
+    13,
+    830
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "meeting - the",
+   "ids": [
+    59183,
+    471,
+    279
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "Rust don't",
+   "ids": [
+    49,
+    575,
+    1459,
+    914
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "Rust  U.S.",
+   "ids": [
+    49,
+    575,
+    220,
+    533,
+    782,
+    13
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "Rust\t😀",
+   "ids": [
+    49,
+    575,
+    197,
+    169706
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "Rust\nx",
+   "ids": [
+    49,
+    575,
+    198,
+    87
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "Rust\n\nthe",
+   "ids": [
+    49,
+    575,
+    271,
+    1719
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "Rust, meeting",
+   "ids": [
+    49,
+    575,
+    11,
+    6236
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "Rust. Rust",
+   "ids": [
+    49,
+    575,
+    13,
+    32671
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "Rust - café",
+   "ids": [
+    49,
+    575,
+    471,
+    50203
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "café x",
+   "ids": [
+    895,
+    56868,
+    830
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "café  the",
+   "ids": [
+    895,
+    56868,
+    220,
+    279
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "café\tmeeting",
+   "ids": [
+    895,
+    56868,
+    47636,
+    11286
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "café\nRust",
+   "ids": [
+    895,
+    56868,
+    198,
+    49,
+    575
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "café\n\ncafé",
+   "ids": [
+    895,
+    56868,
+    271,
+    895,
+    56868
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "café, 你好",
+   "ids": [
+    895,
+    56868,
+    11,
+    220,
+    109266
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "café. 42",
+   "ids": [
+    895,
+    56868,
+    13,
+    220,
+    19,
+    17
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "café - don't",
+   "ids": [
+    895,
+    56868,
+    471,
+    1459,
+    914
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "你好 Rust",
+   "ids": [
+    109266,
+    32671
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "你好  café",
+   "ids": [
+    109266,
+    220,
+    50203
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "你好\t你好",
+   "ids": [
+    109266,
+    197,
+    109266
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "你好\n42",
+   "ids": [
+    109266,
+    198,
+    19,
+    17
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "你好\n\ndon't",
+   "ids": [
+    109266,
+    271,
+    14572,
+    914
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "你好, U.S.",
+   "ids": [
+    109266,
+    11,
+    533,
+    782,
+    13
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "你好. 😀",
+   "ids": [
+    109266,
+    13,
+    87209
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "你好 - x",
+   "ids": [
+    109266,
+    471,
+    830
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "42 42",
+   "ids": [
+    19,
+    17,
+    220,
+    19,
+    17
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "42  don't",
+   "ids": [
+    19,
+    17,
+    220,
+    1459,
+    914
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "42\tU.S.",
+   "ids": [
+    19,
+    17,
+    15508,
+    782,
+    13
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "42\n😀",
+   "ids": [
+    19,
+    17,
+    198,
+    169706
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "42\n\nx",
+   "ids": [
+    19,
+    17,
+    271,
+    87
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "42, the",
+   "ids": [
+    19,
+    17,
+    11,
+    279
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "42. meeting",
+   "ids": [
+    19,
+    17,
+    13,
+    6236
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "42 - Rust",
+   "ids": [
+    19,
+    17,
+    471,
+    32671
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "don't 😀",
+   "ids": [
+    14572,
+    914,
+    87209
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "don't  x",
+   "ids": [
+    14572,
+    914,
+    220,
+    830
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "don't\tthe",
+   "ids": [
+    14572,
+    914,
+    31031
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "don't\nmeeting",
+   "ids": [
+    14572,
+    914,
+    198,
+    59183
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "don't\n\nRust",
+   "ids": [
+    14572,
+    914,
+    271,
+    49,
+    575
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "don't, café",
+   "ids": [
+    14572,
+    914,
+    11,
+    50203
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "don't. 你好",
+   "ids": [
+    14572,
+    914,
+    13,
+    220,
+    109266
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "don't - 42",
+   "ids": [
+    14572,
+    914,
+    471,
+    220,
+    19,
+    17
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "U.S. meeting",
+   "ids": [
+    52,
+    782,
+    13,
+    6236
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "U.S.  Rust",
+   "ids": [
+    52,
+    782,
+    13,
+    220,
+    32671
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "U.S.\tcafé",
+   "ids": [
+    52,
+    782,
+    13,
+    197,
+    895,
+    56868
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "U.S.\n你好",
+   "ids": [
+    52,
+    782,
+    13,
+    198,
+    109266
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "U.S.\n\n42",
+   "ids": [
+    52,
+    782,
+    13,
+    271,
+    19,
+    17
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "U.S., don't",
+   "ids": [
+    52,
+    782,
+    2487,
+    1459,
+    914
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "U.S.. U.S.",
+   "ids": [
+    52,
+    782,
+    486,
+    533,
+    782,
+    13
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "U.S. - 😀",
+   "ids": [
+    52,
+    782,
+    13,
+    471,
+    87209
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "😀 你好",
+   "ids": [
+    169706,
+    220,
+    109266
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "😀  42",
+   "ids": [
+    169706,
+    220,
+    220,
+    19,
+    17
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "😀\tdon't",
+   "ids": [
+    169706,
+    2611,
+    263,
+    914
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "😀\nU.S.",
+   "ids": [
+    169706,
+    198,
+    52,
+    782,
+    13
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "😀\n\n😀",
+   "ids": [
+    169706,
+    271,
+    169706
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "😀, x",
+   "ids": [
+    169706,
+    11,
+    830
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "😀. the",
+   "ids": [
+    169706,
+    13,
+    279
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "😀 - meeting",
+   "ids": [
+    169706,
+    471,
+    6236
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "x U.S.",
+   "ids": [
+    87,
+    533,
+    782,
+    13
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "x  😀",
+   "ids": [
+    87,
+    220,
+    87209
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "x\tx",
+   "ids": [
+    87,
+    9921
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "x\nthe",
+   "ids": [
+    87,
+    198,
+    1719
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "x\n\nmeeting",
+   "ids": [
+    87,
+    271,
+    59183
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "x, Rust",
+   "ids": [
+    87,
+    11,
+    32671
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "x. café",
+   "ids": [
+    87,
+    13,
+    50203
+   ]
+  },
+  {
+   "category": "combination",
+   "text": "x - 你好",
+   "ids": [
+    87,
+    471,
+    220,
+    109266
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "~~~~~",
+   "ids": [
+    10007,
+    93
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "~~~~~~~~~~~",
+   "ids": [
+    17351,
+    5636,
+    93
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "!!!!!!!!!",
+   "ids": [
+    16582,
+    67437
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "x!!!!!!!!!!!!y",
+   "ids": [
+    87,
+    48962,
+    16582,
+    88
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "??????",
+   "ids": [
+    25758,
+    7403
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "x???????????y",
+   "ids": [
+    87,
+    25758,
+    25758,
+    31921,
+    88
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "+++++",
+   "ids": [
+    14146,
+    10
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "+++++++++++",
+   "ids": [
+    24588,
+    60617
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "\\\\\\\\\\",
+   "ids": [
+    49289,
+    59
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "x\\\\\\\\\\\\\\\\\\\\y",
+   "ids": [
+    87,
+    49289,
+    49289,
+    3312,
+    88
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "|||",
+   "ids": [
+    8224,
+    91
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "x|||||||||y",
+   "ids": [
+    87,
+    74304,
+    74304,
+    91,
+    88
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xaaaay",
+   "ids": [
+    87,
+    31564,
+    347
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xababababy",
+   "ids": [
+    50844,
+    365,
+    365,
+    5923
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xbbbby",
+   "ids": [
+    47299,
+    65,
+    1634
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xbbbbbbbbbby",
+   "ids": [
+    47299,
+    84589,
+    51365,
+    1634
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xcccy",
+   "ids": [
+    45801,
+    10807
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "ccccccccccc",
+   "ids": [
+    53730,
+    53730,
+    35824
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xxxxxx",
+   "ids": [
+    17962,
+    4010
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xxxxxxxxxxxxy",
+   "ids": [
+    42638,
+    23295,
+    3994
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "yyy",
+   "ids": [
+    38019
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xyyyyyyyyyyy",
+   "ids": [
+    3994,
+    14339,
+    14339,
+    4654
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xzzzzy",
+   "ids": [
+    87,
+    10090,
+    89,
+    4107
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xzzzzzzzzzzy",
+   "ids": [
+    87,
+    10090,
+    10090,
+    10090,
+    10090,
+    89,
+    4107
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xAAAy",
+   "ids": [
+    87,
+    48421,
+    88
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xAAAAAAAAAAy",
+   "ids": [
+    87,
+    55961,
+    5840,
+    88
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "EEEEE",
+   "ids": [
+    6878,
+    31749
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xEEEEEEEEEEy",
+   "ids": [
+    74488,
+    87520,
+    87520,
+    88
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "IIIII",
+   "ids": [
+    5370,
+    21912
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "IIIIIIIIIII",
+   "ids": [
+    5370,
+    5370,
+    5370,
+    5370,
+    21912
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "OOO",
+   "ids": [
+    18907,
+    46
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "OOOOOOOOOO",
+   "ids": [
+    18907,
+    18907,
+    18907,
+    18907,
+    18907
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "UUU",
+   "ids": [
+    83574,
+    52
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xUUUUUUUUUy",
+   "ids": [
+    87,
+    83574,
+    83574,
+    83574,
+    83574,
+    52,
+    88
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "üüü",
+   "ids": [
+    2314,
+    2314,
+    2314
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "xüüüüüüüüüüy",
+   "ids": [
+    87,
+    2314,
+    2314,
+    2314,
+    2314,
+    2314,
+    2314,
+    2314,
+    2314,
+    2314,
+    159386
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+   "ids": [
+    76374
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n ",
+   "ids": [
+    76374,
+    987,
+    220
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": " \n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+   "ids": [
+    220,
+    76374
+   ]
+  },
+  {
+   "category": "merge-order",
+   "text": " \n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+   "ids": [
+    220,
+    76374,
+    987
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "नमस्ते दुनिया",
+   "ids": [
+    58069,
+    84237,
+    150104,
+    153348,
+    184642,
+    235886
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "हिन्दी में लिखा",
+   "ids": [
+    215989,
+    150127,
+    177453,
+    170239,
+    196915,
+    162823
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "สวัสดีชาวโลก",
+   "ids": [
+    34469,
+    168607,
+    153738,
+    151606
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "ภาษาไทยที่นี่",
+   "ids": [
+    229936,
+    161300
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "café",
+   "ids": [
+    895,
+    1795,
+    52033
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "été naïve",
+   "ids": [
+    68,
+    52033,
+    647,
+    52033,
+    238883,
+    136,
+    230,
+    571
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "Việt Nam",
+   "ids": [
+    53,
+    627,
+    136,
+    96,
+    136,
+    224,
+    83,
+    28996
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "́alone",
+   "ids": [
+    52033,
+    30537
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "a ́b",
+   "ids": [
+    64,
+    220,
+    52033,
+    65
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "x́̂̃y",
+   "ids": [
+    87,
+    52033,
+    136,
+    224,
+    136,
+    225,
+    88
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "שָׁלוֹם עוֹלָם",
+   "ids": [
+    56442,
+    169404,
+    147,
+    223,
+    179240,
+    146,
+    117,
+    148505,
+    150581,
+    30654,
+    146,
+    117,
+    47633,
+    169404,
+    148505
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "مَرْحَبًا",
+   "ids": [
+    9873,
+    164865,
+    28850,
+    150765,
+    150021
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "বাংলা ভাষা",
+   "ids": [
+    188623,
+    150521,
+    151185,
+    155801,
+    39947,
+    149187,
+    39947
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "தமிழ் மொழி",
+   "ids": [
+    148562,
+    168804,
+    44808,
+    151063,
+    150906,
+    152098,
+    87485
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "မြန်မာ",
+   "ids": [
+    244367,
+    161567,
+    150002,
+    149263
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "1́ 2̂",
+   "ids": [
+    16,
+    52033,
+    220,
+    17,
+    136,
+    224
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "!́?",
+   "ids": [
+    0,
+    52033,
+    30
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "doń't",
+   "ids": [
+    14572,
+    52033,
+    914
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "한국어가",
+   "ids": [
+    174675,
+    30061,
+    157,
+    226,
+    222,
+    157,
+    227,
+    94
+   ]
+  },
+  {
+   "category": "marks",
+   "text": "が゙が",
+   "ids": [
+    27279,
+    3293,
+    247,
+    30031,
+    3293,
+    247
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n",
+   "ids": [
+    248045,
+    846,
+    198,
+    9419,
+    248046,
+    198,
+    248045,
+    74455,
+    198
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<think>\n\n</think>\n\nYes.",
+   "ids": [
+    248068,
+    271,
+    248069,
+    271,
+    9175,
+    13
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<tool_call>\n<function=f>\n</function>\n</tool_call>",
+   "ids": [
+    248058,
+    198,
+    27,
+    1628,
+    17572,
+    29,
+    198,
+    510,
+    1628,
+    29,
+    198,
+    248059
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<|endoftext|>",
+   "ids": [
+    248044
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "a<|im_end|>b",
+   "ids": [
+    64,
+    248046,
+    65
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "< |im_end|>",
+   "ids": [
+    27,
+    735,
+    316,
+    6018,
+    91,
+    29
+   ]
+  },
+  {
+   "category": "special-tokens",
+   "text": "<|vision_start|><|image_pad|><|vision_end|>",
+   "ids": [
+    248053,
+    248056,
+    248054
+   ]
+  }
+ ]
+}

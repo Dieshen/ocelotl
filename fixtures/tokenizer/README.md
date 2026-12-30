@@ -191,3 +191,9 @@ Regenerate only when the pin changes. The generator verifies the release zip
 and model hashes, extracts the zip into a new folder, and requires the Qwen2
 vocabulary file to be unmodified at the pinned commit. Any regeneration must
 show that cases kept from the previous fixture are unchanged.
+
+## `llama_tokenize_b11606_qwen35_2b_q4_k_m.json`
+
+The same contract for unsloth's `Qwen3.5-2B-Q4_K_M.gguf` (`pre = "qwen35"`), written by
+`tools/tokenizer-fixture.py` on 2026-12-30: the Qwen2 texts above, texts with combining
+marks (`marks`), which alone tell Qwen3.5's split from Qwen2's, and its own special tokens.
