@@ -16,8 +16,8 @@ use crate::delta_net::DeltaNetShape;
 
 /// Values per vector load.
 const LANES: usize = 4;
-/// The most lines of a head's matrix that one workgroup takes, a thread each. Their
-/// 128 values fill 16 KiB, the least shared memory a WebGPU device has.
+/// Lines of a head's matrix that one workgroup takes, a thread each. With 64 an RX 6600M
+/// takes 3 to 25% longer, on Vulkan and on ROCm.
 const LINES: usize = 32;
 
 /// The tensors of [`CubeClKernelBackend::gated_delta_net_d`], a row a token.
@@ -262,21 +262,13 @@ impl CubeClKernelBackend {
         check_len(OP, "out", out, values_len)?;
 
         let client = &values.client;
-        let shared = client.properties().hardware.max_shared_memory_size;
-        let line = width * size_of::<f32>();
-        let lines = LINES.min(shared / line);
-        if lines == 0 {
-            return Err(cubecl_wgpu_err(format!(
-                "{OP}: a line of {width} values does not fit {shared} bytes of shared memory"
-            )));
-        }
         // SAFETY: the lengths were checked above, each line has one thread, and threads
         // past the last line end early.
         unsafe {
             gated_delta_net_kernel::launch_unchecked(
                 client,
-                grid(client, OP, [width.div_ceil(lines), value_heads, 1])?,
-                CubeDim::new_1d(lines as u32),
+                grid(client, OP, [width.div_ceil(LINES), value_heads, 1])?,
+                CubeDim::new_1d(LINES as u32),
                 LANES,
                 BufferArg::from_raw_parts(keys.clone_handle(), keys.len_f32),
                 BufferArg::from_raw_parts(values.clone_handle(), values.len_f32),
@@ -288,7 +280,6 @@ impl CubeClKernelBackend {
                 key_heads,
                 value_heads,
                 width / LANES,
-                lines,
             );
         }
         Ok(())
@@ -417,8 +408,9 @@ fn delta_net_rates_kernel(
     out[2 * i + 1] = 1.0 / (1.0 + f32::exp(-f32::max(beta[i], -88.0)));
 }
 
-/// One workgroup for `lines` lines of a head. Its shared memory keeps vector `c` of all
-/// lines side by side, so that threads side by side read values side by side.
+/// A thread a line, which it keeps to itself until the last token. In shared memory the
+/// lines took twice as long on Vulkan (RX 6600M, 1,024 rows: 3.9 against 2.1 ms) and as
+/// long on ROCm.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gated_delta_net_kernel<N: Size>(
@@ -432,20 +424,18 @@ fn gated_delta_net_kernel<N: Size>(
     #[comptime] key_heads: usize,
     #[comptime] value_heads: usize,
     #[comptime] vectors: usize,
-    #[comptime] lines: usize,
 ) {
     let head = CUBE_POS_Y as usize;
-    let me = UNIT_POS as usize;
-    let line = CUBE_POS_X as usize * lines + me;
+    let line = CUBE_POS_X as usize * LINES + UNIT_POS as usize;
     let width = vectors * N::value();
     if line >= width {
         terminate!();
     }
     let kept_at = (head * width + line) * vectors;
-    let mut kept = Shared::<[Vector<f32, N>]>::new_slice(lines * vectors);
+    let mut kept = Array::<Vector<f32, N>>::new(vectors);
     #[unroll]
     for c in 0..vectors {
-        kept[c * lines + me] = state[kept_at + c];
+        kept[c] = state[kept_at + c];
     }
     for row in 0..rows {
         let at = row * value_heads + head;
@@ -455,8 +445,8 @@ fn gated_delta_net_kernel<N: Size>(
         let mut said = Vector::<f32, N>::new(0.0);
         #[unroll]
         for c in 0..vectors {
-            let faded = kept[c * lines + me] * keep;
-            kept[c * lines + me] = faded;
+            let faded = kept[c] * keep;
+            kept[c] = faded;
             said = fma(faded, keys[key + c], said);
         }
         let error = values[at * width + line] - sum_of(said);
@@ -464,15 +454,15 @@ fn gated_delta_net_kernel<N: Size>(
         let mut answer = Vector::<f32, N>::new(0.0);
         #[unroll]
         for c in 0..vectors {
-            let corrected = fma(change, keys[key + c], kept[c * lines + me]);
-            kept[c * lines + me] = corrected;
+            let corrected = fma(change, keys[key + c], kept[c]);
+            kept[c] = corrected;
             answer = fma(corrected, keys[query + c], answer);
         }
         out[at * width + line] = sum_of(answer) * scale;
     }
     #[unroll]
     for c in 0..vectors {
-        state[kept_at + c] = kept[c * lines + me];
+        state[kept_at + c] = kept[c];
     }
 }
 
