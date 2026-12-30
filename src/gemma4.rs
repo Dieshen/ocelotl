@@ -32,11 +32,6 @@ fn tokenizer_error(message: impl Into<String>) -> OcelotlError {
 }
 
 #[cfg(test)]
-mod confident;
-#[cfg(test)]
-mod kld;
-
-#[cfg(test)]
 mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -49,8 +44,8 @@ mod tests {
     use ocelotl_core::TokenId;
     use ocelotl_loader::inspect_gguf;
     use ocelotl_models::gemma::{
-        Gemma4Config, Gemma4NativeProjectionKind, Gemma4Quantization, Gemma4TextModel,
-        Gemma4TextWeights, load_gemma4_dequantized_tensors_from_gguf,
+        Gemma4Config, Gemma4NativeProjectionKind, Gemma4TextModel, Gemma4TextWeights,
+        load_gemma4_dequantized_tensors_from_gguf,
         load_gemma4_native_attention_projections_from_gguf,
         load_gemma4_native_attn_q_projections_from_gguf, load_gemma4_text_model_from_gguf,
     };
@@ -59,6 +54,10 @@ mod tests {
     use serde::Deserialize;
 
     use super::*;
+    use crate::logit_gate::{
+        GatedFile, argmax_first, judge_logits_against_llama_cpp_cpu, load_gate_fixture,
+        logits_fingerprint,
+    };
 
     const GEMMA4_GGUF_REVISION: &str = "c04cb322fd63e347db759a08b6249b867488ccf8";
     const GEMMA4_LOGITS_FIXTURE_NAME: &str = "gemma4_q4_k_m_basic_prompt_logits_reference";
@@ -1266,302 +1265,6 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         );
     }
 
-    /// The pinned Gemma4 artifact a gate run judges. Each has its own measured
-    /// fixtures (noise floor, confident disagreement, regression lock), and a
-    /// run reads the quant from the model file itself, so no switch can pair
-    /// a model with another artifact's fixtures.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum GateQuant {
-        Q4KM,
-        Q8_0,
-    }
-
-    impl GateQuant {
-        const ALL: [GateQuant; 2] = [GateQuant::Q4KM, GateQuant::Q8_0];
-
-        fn label(self) -> &'static str {
-            match self {
-                GateQuant::Q4KM => "q4_k_m",
-                GateQuant::Q8_0 => "q8_0",
-            }
-        }
-
-        /// The upload's file name, as `llama_cpp_reference.json` pins it.
-        fn artifact(self) -> &'static str {
-            match self {
-                GateQuant::Q4KM => "gemma-4-E4B-it-Q4_K_M.gguf",
-                GateQuant::Q8_0 => "gemma-4-E4B-it-Q8_0.gguf",
-            }
-        }
-
-        /// From the GGUF's own `general.file_type`.
-        fn of_model(model_path: &Path) -> Self {
-            let manifest = inspect_gguf(model_path).expect("local Gemma4 GGUF must inspect");
-            let config =
-                Gemma4Config::try_from(&manifest).expect("local Gemma4 GGUF config must parse");
-            match config.quantization {
-                Gemma4Quantization::Q4KM => GateQuant::Q4KM,
-                Gemma4Quantization::Q8_0 => GateQuant::Q8_0,
-                other => panic!(
-                    "{} is {other:?}: no Gemma4 gate fixtures for it",
-                    model_path.display()
-                ),
-            }
-        }
-    }
-
-    /// `fixtures/gemma4/<kind>_<quant>.json`. Refuses a fixture measured on
-    /// another artifact than the quant's own.
-    fn load_gate_fixture(kind: &str, quant: GateQuant) -> serde_json::Value {
-        let file = format!("{kind}_{}.json", quant.label());
-        load_gate_fixture_file(&file, quant)
-    }
-
-    fn load_gate_fixture_file(file: &str, quant: GateQuant) -> serde_json::Value {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("fixtures")
-            .join("gemma4")
-            .join(file);
-        let fixture: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(&path).unwrap_or_else(|err| panic!("{file} must read: {err}")),
-        )
-        .unwrap_or_else(|err| panic!("{file} must parse: {err}"));
-        let measured_on = fixture
-            .get("model")
-            .or_else(|| fixture.get("artifact"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_else(|| panic!("{file} must name the artifact it was measured on"));
-        assert_eq!(
-            measured_on,
-            quant.artifact(),
-            "{file} was measured on {measured_on}; refusing it for a {} run",
-            quant.label()
-        );
-        fixture
-    }
-
-    #[test]
-    fn confident_disagreement_fixtures_follow_their_rule() {
-        for quant in GateQuant::ALL {
-            confident_disagreement_fixture_follows_its_rule(quant);
-        }
-    }
-
-    fn confident_disagreement_fixture_follows_its_rule(quant: GateQuant) {
-        let fixture = load_gate_fixture("confident_disagreement", quant);
-        let floor = load_gate_fixture("noise_floor", quant);
-        assert_eq!(fixture["scored_tokens"], floor["scored_tokens"]);
-        // The stored records reproduce llama.cpp's printed CUDA top-1 rate.
-        let from_records = fixture["cuda_top1_agreement_pct_from_stored_records"]
-            .as_f64()
-            .unwrap();
-        let printed = fixture_f64(&floor, "/cuda_vs_cpu/top1_agreement_pct");
-        assert!(
-            (from_records - printed).abs() < 5e-4,
-            "{from_records} vs {printed}"
-        );
-        let c = fixture["cuda_disagreements"].as_u64().unwrap() as f64;
-        let tokens = fixture["scored_tokens"].as_u64().unwrap() as f64;
-        assert!(
-            (100.0 * (1.0 - c / tokens) - from_records).abs() < 1e-9,
-            "cuda_disagreements must be the count behind the agreement rate"
-        );
-        let thresholds = fixture["thresholds"].as_array().unwrap();
-        let percentiles: Vec<u64> = thresholds
-            .iter()
-            .map(|t| t["percentile"].as_u64().unwrap())
-            .collect();
-        assert_eq!(
-            percentiles,
-            confident::GRID_PERCENTILES.map(u64::from).to_vec()
-        );
-        let mut previous = 0.0;
-        for t in thresholds {
-            let x = t["cpu_lead_nats"].as_f64().unwrap();
-            assert!(x > previous, "thresholds rise with the percentile");
-            previous = x;
-            let c = t["cuda_count"].as_u64().unwrap() as usize;
-            assert_eq!(t["allowed"].as_f64().unwrap(), confident::allowed(c));
-        }
-    }
-
-    fn fixture_f64(value: &serde_json::Value, pointer: &str) -> f64 {
-        value
-            .pointer(pointer)
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or_else(|| panic!("noise floor fixture must have number {pointer}"))
-    }
-
-    fn local_gemma4_kld_base_path() -> PathBuf {
-        std::env::var("OCELOTL_GEMMA4_KLD_BASE_PATH")
-            .map(PathBuf::from)
-            .expect("set OCELOTL_GEMMA4_KLD_BASE_PATH to the llama.cpp CPU --kl-divergence-base file; see docs/artifact-preparation.md")
-    }
-
-    /// Builds `fixtures/gemma4/confident_disagreement_<quant>.json` from the
-    /// llama.cpp CPU base file and a llama.cpp CUDA base file written over the
-    /// same corpus (`llama-perplexity -ngl 99 --kl-divergence-base`), for the
-    /// quant of the model at `OCELOTL_GEMMA4_GGUF_PATH`. Nothing in it comes
-    /// from ocelotl.
-    #[test]
-    #[ignore = "requires the llama.cpp CPU and CUDA KLD base files; see docs/artifact-preparation.md"]
-    fn local_confident_disagreement_thresholds_from_llama_cpp_cuda() {
-        let cuda_path = std::env::var("OCELOTL_GEMMA4_KLD_CUDA_BASE_PATH")
-            .map(PathBuf::from)
-            .expect("set OCELOTL_GEMMA4_KLD_CUDA_BASE_PATH to the llama.cpp CUDA base file");
-        let mut cpu = kld::KldBaseReader::open(&local_gemma4_kld_base_path()).expect("CPU base");
-        let mut cuda = kld::KldBaseReader::open(&cuda_path).expect("CUDA base");
-        let header = cpu.header().clone();
-        let cuda_header = cuda.header().clone();
-        assert_eq!(
-            (header.n_ctx, header.n_vocab, header.n_chunk),
-            (cuda_header.n_ctx, cuda_header.n_vocab, cuda_header.n_chunk),
-            "the two base files must cover the same corpus"
-        );
-        assert_eq!(
-            header.tokens, cuda_header.tokens,
-            "same tokens on both backends"
-        );
-        let record_len = header.record_len();
-        let mut positions = 0_usize;
-        let mut flip_leads = Vec::new();
-        while let Some(cpu_chunk) = cpu.next_chunk().expect("CPU chunk") {
-            let cuda_chunk = cuda.next_chunk().expect("CUDA chunk").expect("CUDA chunk");
-            for (c, g) in cpu_chunk
-                .chunks_exact(record_len)
-                .zip(cuda_chunk.chunks_exact(record_len))
-            {
-                positions += 1;
-                let (cpu_top, cpu_lead) = confident::record_top1_lead(c, header.n_vocab);
-                let (cuda_top, _) = confident::record_top1_lead(g, header.n_vocab);
-                if cpu_top != cuda_top {
-                    flip_leads.push(cpu_lead);
-                }
-            }
-        }
-        assert!(cuda.next_chunk().expect("CUDA end").is_none());
-        let quant = GateQuant::of_model(&local_gemma4_gguf_path());
-        let floor = load_gate_fixture("noise_floor", quant);
-        assert_eq!(
-            positions as u64,
-            floor["scored_tokens"].as_u64().unwrap(),
-            "every scored position, once"
-        );
-        let same_top_pct = 100.0 * (positions - flip_leads.len()) as f64 / positions as f64;
-        let thresholds = confident::thresholds_from_cuda(&flip_leads);
-        let max_flipped_lead = flip_leads.iter().copied().fold(0.0_f64, f64::max);
-        let fixture = serde_json::json!({
-            "fixture_version": 1,
-            "name": format!("gemma4_{}_confident_disagreement", quant.label()),
-            "model": quant.artifact(),
-            "source": format!("llama.cpp b11606 CPU --kl-divergence-base (reference) and CUDA 13.4 -ngl 99 --kl-divergence-base, same corpus, chunks and settings as noise_floor_{}.json; top-1 and lead read from the stored 16-bit log-probabilities", quant.label()),
-            "rule": "At each threshold X, the judged backend's count of positions where its top-1 differs from llama.cpp CPU's and CPU's top-1 lead exceeds X must be at most cuda_count + 2*sqrt(cuda_count). X is a percentile of CPU's lead over the positions where llama.cpp CUDA's top-1 differs. The percentile grid and the 2-sigma margin are chosen, not measured.",
-            "scored_tokens": positions,
-            "cuda_disagreements": flip_leads.len(),
-            "cuda_top1_agreement_pct_from_stored_records": same_top_pct,
-            "cuda_max_flipped_lead_nats_information_only": max_flipped_lead,
-            "thresholds": thresholds.iter().map(|t| serde_json::json!({
-                "percentile": t.percentile,
-                "cpu_lead_nats": t.lead_nats,
-                "cuda_count": t.cuda_count,
-                "allowed": t.allowed,
-            })).collect::<Vec<_>>(),
-        });
-        let text = serde_json::to_string_pretty(&fixture).unwrap();
-        eprintln!("{text}");
-        eprintln!(
-            "CUDA top-1 agreement from stored records {same_top_pct:.3}%, llama.cpp printed {:.3}%",
-            fixture_f64(&floor, "/cuda_vs_cpu/top1_agreement_pct")
-        );
-        if let Ok(out) = std::env::var("OCELOTL_GEMMA4_CONFIDENT_FIXTURE_OUT") {
-            fs::write(out, text + "\n").expect("fixture must write");
-        }
-    }
-
-    /// llama.cpp CUDA scored against llama.cpp CPU with the same scoring code
-    /// ocelotl is judged by, per chunk: CUDA's stored log-probabilities stand
-    /// in for its logits. Gives a like-for-like noise reference for a partial
-    /// run (chunk 1 is an easier stretch than the whole corpus), and its
-    /// all-chunk numbers check the method against llama.cpp's printed ones.
-    #[test]
-    #[ignore = "requires the llama.cpp CPU and CUDA KLD base files; see docs/artifact-preparation.md"]
-    fn local_llama_cpp_cuda_kld_per_chunk_from_base_files() {
-        let cuda_path = std::env::var("OCELOTL_GEMMA4_KLD_CUDA_BASE_PATH")
-            .map(PathBuf::from)
-            .expect("set OCELOTL_GEMMA4_KLD_CUDA_BASE_PATH to the llama.cpp CUDA base file");
-        let mut cpu = kld::KldBaseReader::open(&local_gemma4_kld_base_path()).expect("CPU base");
-        let mut cuda = kld::KldBaseReader::open(&cuda_path).expect("CUDA base");
-        let header = cpu.header().clone();
-        assert_eq!(header.tokens, cuda.header().tokens, "same corpus");
-        let (record_len, vocab, first) = (
-            header.record_len(),
-            header.n_vocab,
-            header.first_scored_position(),
-        );
-        let mut all = Vec::new();
-        let mut chunk = 0;
-        while let Some(cpu_chunk) = cpu.next_chunk().expect("CPU chunk") {
-            let cuda_chunk = cuda.next_chunk().expect("CUDA chunk").expect("CUDA chunk");
-            let tokens = header.chunk_tokens(chunk);
-            let mut scores = Vec::new();
-            for (row, (c, g)) in cpu_chunk
-                .chunks_exact(record_len)
-                .zip(cuda_chunk.chunks_exact(record_len))
-                .enumerate()
-            {
-                let logprobs = kld::decode_base_record(g, vocab);
-                let target = tokens[first + row + 1] as usize;
-                scores.push(kld::score_token(&logprobs, c, target));
-            }
-            let s = kld::summarize(&scores);
-            eprintln!(
-                "CUDA chunk {:2}: mean KLD {:.6}  p99 {:.6}  max {:.6}  top-1 {:.3}%",
-                chunk + 1,
-                s.mean_kld,
-                s.p99_kld,
-                s.max_kld,
-                100.0 * s.same_top
-            );
-            all.extend(scores);
-            chunk += 1;
-        }
-        let s = kld::summarize(&all);
-        eprintln!(
-            "CUDA all {chunk} chunks: mean KLD {:.6}  p99 {:.6}  max {:.6}  top-1 {:.3}%",
-            s.mean_kld,
-            s.p99_kld,
-            s.max_kld,
-            100.0 * s.same_top
-        );
-    }
-
-    #[test]
-    fn noise_floor_fixtures_name_their_gate_metrics() {
-        for quant in GateQuant::ALL {
-            noise_floor_fixture_names_its_gate_metrics(quant);
-        }
-    }
-
-    fn noise_floor_fixture_names_its_gate_metrics(quant: GateQuant) {
-        let floor = load_gate_fixture("noise_floor", quant);
-        assert_eq!(floor["scored_tokens"], 16 * (1024 - 1 - 512));
-        for metric in ["mean_kld", "p99_kld", "max_kld", "top1_agreement_pct"] {
-            let cuda = fixture_f64(&floor, &format!("/cuda_vs_cpu/{metric}"));
-            let control = fixture_f64(&floor, &format!("/cpu_vs_cpu_control/{metric}"));
-            if metric == "top1_agreement_pct" {
-                assert!(
-                    cuda < control,
-                    "{metric}: noise pair must be worse than the control"
-                );
-            } else {
-                assert!(
-                    cuda > control,
-                    "{metric}: noise pair must be worse than the control"
-                );
-            }
-        }
-    }
-
     /// Opt-in layer trace: prefill the token ids in `OCELOTL_GEMMA4_TRACE_TOKENS`
     /// (little-endian u32) and write every traced tensor to
     /// `OCELOTL_GEMMA4_TRACE_DIR/<name>.f32` as `int64 ne[4]` then f32 values,
@@ -1612,44 +1315,6 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         );
     }
 
-    /// The decoder reads llama.cpp's base file the way llama.cpp does: the
-    /// perplexity it decodes from the stored log-probs equals the
-    /// `Mean PPL(base)` llama.cpp printed for the same file.
-    #[test]
-    #[ignore = "requires OCELOTL_GEMMA4_KLD_BASE_PATH (4.3 GB, from tools/gemma4-noise-floor.ps1) and its model at OCELOTL_GEMMA4_GGUF_PATH"]
-    fn local_kld_base_decodes_to_llama_cpp_mean_ppl_base() {
-        let floor = load_gate_fixture(
-            "noise_floor",
-            GateQuant::of_model(&local_gemma4_gguf_path()),
-        );
-        let mut reader = kld::KldBaseReader::open(&local_gemma4_kld_base_path())
-            .expect("kld base file must open");
-        let header = reader.header().clone();
-        assert_eq!(header.n_ctx, 1024);
-        assert_eq!(header.n_chunk, 16);
-        let first = header.first_scored_position();
-        let record_len = header.record_len();
-        let mut nll_sum = 0.0_f64;
-        let mut count = 0_usize;
-        let mut chunk = 0;
-        while let Some(records) = reader.next_chunk().expect("kld chunk must read") {
-            let tokens = header.chunk_tokens(chunk);
-            for (row, record) in records.chunks_exact(record_len).enumerate() {
-                let target = tokens[first + row + 1] as usize;
-                nll_sum += kld::base_nll(record, target);
-                count += 1;
-            }
-            chunk += 1;
-        }
-        assert_eq!(count, floor["scored_tokens"].as_u64().unwrap() as usize);
-        let ppl_base = (nll_sum / count as f64).exp();
-        let expected = fixture_f64(&floor, "/base_file/mean_ppl_base");
-        assert!(
-            (ppl_base - expected).abs() < 5.0e-6 * expected,
-            "decoded Mean PPL(base) {ppl_base} != llama.cpp {expected}"
-        );
-    }
-
     /// Ocelotl's logits on the corpus, scored against llama.cpp CPU, must be
     /// no further from it than llama.cpp CUDA is (the noise pair).
     #[test]
@@ -1662,6 +1327,7 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             .cpu_thread_pool()
             .map_or(1, |p| p.current_num_threads());
         judge_logits_against_llama_cpp_cpu(
+            &local_gemma4_gguf_path(),
             serde_json::json!({ "backend": "cpu", "threads": threads }),
             |tokens, first| {
                 model
@@ -1691,316 +1357,13 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         let model = Gemma4DeviceModel::place(model, backend).expect("weights must place");
         eprintln!("placed in {:.1}s", started.elapsed().as_secs_f64());
         judge_logits_against_llama_cpp_cpu(
+            &local_gemma4_gguf_path(),
             serde_json::json!({ "backend": "gpu" }),
             |tokens, first| {
                 model
                     .prefill_logits_from(tokens, first)
                     .expect("Gemma4 GPU prefill over the chunk must run")
             },
-        );
-    }
-
-    /// Score `forward`'s logits for every chunk of the corpus and hold them to
-    /// the gate. `forward(tokens, first)` returns the logits of positions
-    /// `first..tokens.len()`.
-    fn judge_logits_against_llama_cpp_cpu(
-        run: serde_json::Value,
-        forward: impl Fn(&[TokenId], usize) -> Vec<f32>,
-    ) {
-        let model_path = local_gemma4_gguf_path();
-        let quant = GateQuant::of_model(&model_path);
-        eprintln!("gate: {} against its own fixtures", quant.artifact());
-        let floor = load_gate_fixture("noise_floor", quant);
-        let metadata = inspect_gguf_tokenizer(&model_path).expect("tokenizer metadata must read");
-        let bos = metadata.bos_token_id.expect("Gemma4 declares a BOS token");
-        assert_eq!(
-            metadata.add_bos_token,
-            Some(true),
-            "llama.cpp replaces each chunk's first token with BOS only when add_bos is set"
-        );
-
-        let mut reader = kld::KldBaseReader::open(&local_gemma4_kld_base_path())
-            .expect("kld base file must open");
-        let header = reader.header().clone();
-        assert_eq!(
-            header.tokens[0], bos,
-            "llama.cpp tokenized the corpus with BOS"
-        );
-        let manifest = inspect_gguf(&model_path).expect("local Gemma4 GGUF must inspect");
-        let config = Gemma4Config::try_from(&manifest).expect("Gemma4 config must parse");
-        assert_eq!(config.tokenizer_token_count, header.n_vocab);
-
-        let first = header.first_scored_position();
-        let scored = header.scored_per_chunk();
-        let record_len = header.record_len();
-        let vocab = header.n_vocab;
-        let chunk_limit = std::env::var("OCELOTL_GEMMA4_KLD_CHUNKS")
-            .ok()
-            .map(|v| {
-                v.parse::<usize>()
-                    .expect("OCELOTL_GEMMA4_KLD_CHUNKS must be a count")
-            })
-            .unwrap_or(header.n_chunk);
-        let mut scores = Vec::with_capacity(header.n_chunk * scored);
-        let mut fingerprints = Vec::new();
-        // CPU's top-1 lead at every position where ocelotl's top-1 differs.
-        let mut flip_leads = Vec::new();
-        let mut positions_csv =
-            String::from("chunk,position,target,cpu_top1,cpu_lead_nats,ocelotl_top1,kld\n");
-        let mut chunk = 0;
-        while chunk < chunk_limit {
-            let Some(records) = reader.next_chunk().expect("kld chunk must read") else {
-                break;
-            };
-            let started = std::time::Instant::now();
-            let chunk_tokens = header.chunk_tokens(chunk);
-            let mut tokens: Vec<TokenId> = chunk_tokens.iter().map(|&t| TokenId(t)).collect();
-            tokens[0] = TokenId(bos);
-            let logits = forward(&tokens, first);
-            let forward_seconds = started.elapsed().as_secs_f64();
-            for (row, record) in records.chunks_exact(record_len).enumerate() {
-                let target = chunk_tokens[first + row + 1] as usize;
-                let row_logits = &logits[row * vocab..(row + 1) * vocab];
-                let score = kld::score_token(row_logits, record, target);
-                let (cpu_top, cpu_lead) = confident::record_top1_lead(record, vocab);
-                if !score.same_top {
-                    flip_leads.push(cpu_lead);
-                }
-                positions_csv.push_str(&format!(
-                    "{chunk},{},{target},{cpu_top},{cpu_lead},{},{}\n",
-                    first + row,
-                    argmax_first(row_logits),
-                    score.kld
-                ));
-                scores.push(score);
-            }
-            let so_far = kld::summarize(&scores);
-            let fingerprint = logits_fingerprint(&logits);
-            fingerprints.push(format!("{fingerprint:016x}"));
-            eprintln!(
-                "chunk {:2}/{}: {:.3}s  logits fnv1a64 {fingerprint:016x}  mean KLD {:.6}  max KLD {:.6}  top-1 {:.3}%  PPL {:.4}",
-                chunk + 1,
-                header.n_chunk,
-                forward_seconds,
-                so_far.mean_kld,
-                so_far.max_kld,
-                100.0 * so_far.same_top,
-                so_far.ppl
-            );
-            chunk += 1;
-        }
-
-        let s = kld::summarize(&scores);
-        if let Ok(path) = std::env::var("OCELOTL_GEMMA4_KLD_POSITIONS") {
-            fs::write(&path, &positions_csv).expect("per-position data must write");
-        }
-        let confident_fixture = load_gate_fixture("confident_disagreement", quant);
-        let verdict = judge_gate(quant, &s, &flip_leads);
-        let report = serde_json::json!({
-            "model": quant.artifact(),
-            "chunks": chunk,
-            "run": run,
-            "logits_fnv1a64": fingerprints,
-            "scored_tokens": s.count,
-            "mean_kld": s.mean_kld,
-            "median_kld": s.median_kld,
-            "p99_kld": s.p99_kld,
-            "p999_kld": s.p999_kld,
-            "max_kld": s.max_kld,
-            "top1_agreement_pct": 100.0 * s.same_top,
-            "mean_ppl": s.ppl,
-            "mean_ppl_base": s.ppl_base,
-            "confident_disagreement": verdict.confident_rows,
-            "ocelotl_disagreements": flip_leads.len(),
-            "cuda_disagreements": verdict.cuda_disagreements,
-            "allowed_disagreements": verdict.allowed_disagreements,
-            "ocelotl_max_flipped_lead_nats_information_only":
-                flip_leads.iter().copied().fold(0.0_f64, f64::max),
-            "cuda_max_flipped_lead_nats_information_only":
-                confident_fixture["cuda_max_flipped_lead_nats_information_only"],
-        });
-        eprintln!("{}", serde_json::to_string_pretty(&report).unwrap());
-        if let Ok(path) = std::env::var("OCELOTL_GEMMA4_KLD_REPORT") {
-            fs::write(&path, serde_json::to_string_pretty(&report).unwrap())
-                .expect("KLD report must write");
-        }
-
-        assert_eq!(
-            s.count,
-            floor["scored_tokens"].as_u64().unwrap() as usize,
-            "the gate is defined on the whole corpus; OCELOTL_GEMMA4_KLD_CHUNKS is for diagnosis only"
-        );
-        assert!(
-            verdict.failures.is_empty(),
-            "outside the llama.cpp noise floor: {:?}",
-            verdict.failures
-        );
-    }
-
-    struct GateVerdict {
-        confident_rows: Vec<serde_json::Value>,
-        cuda_disagreements: usize,
-        allowed_disagreements: f64,
-        failures: Vec<String>,
-    }
-
-    /// The whole gate's verdict on one run, for the live gate and for
-    /// re-scoring a saved one. `flip_leads` holds CPU's top-1 lead at every
-    /// position where ocelotl's top-1 differs, so its length is ocelotl's
-    /// top-1 disagreement count.
-    fn judge_gate(quant: GateQuant, s: &kld::KldSummary, flip_leads: &[f64]) -> GateVerdict {
-        let floor = load_gate_fixture("noise_floor", quant);
-        let confident_fixture = load_gate_fixture("confident_disagreement", quant);
-        let mut failures = Vec::new();
-        for (metric, value) in [
-            ("mean_kld", s.mean_kld),
-            ("p99_kld", s.p99_kld),
-            ("max_kld", s.max_kld),
-        ] {
-            let cuda = fixture_f64(&floor, &format!("/cuda_vs_cpu/{metric}"));
-            if value > cuda {
-                failures.push(format!("{metric} {value:.6} > noise pair {cuda:.6}"));
-            }
-        }
-        // Top-1: a disagreement count, with the confident rule's own margin.
-        let cuda_disagreements = confident_fixture["cuda_disagreements"]
-            .as_u64()
-            .expect("cuda_disagreements") as usize;
-        let allowed_disagreements = confident::allowed(cuda_disagreements);
-        if flip_leads.len() as f64 > allowed_disagreements {
-            failures.push(format!(
-                "top-1 disagreements: {} > allowed {allowed_disagreements:.1} (CUDA {cuda_disagreements})",
-                flip_leads.len()
-            ));
-        }
-        let mut confident_rows = Vec::new();
-        for t in confident_fixture["thresholds"]
-            .as_array()
-            .expect("thresholds")
-        {
-            let x = t["cpu_lead_nats"].as_f64().expect("cpu_lead_nats");
-            let allowed = t["allowed"].as_f64().expect("allowed");
-            let count = confident::count_above(flip_leads, x);
-            let within = count as f64 <= allowed;
-            if !within {
-                failures.push(format!(
-                    "confident disagreements above p{} ({x:.4} nats): {count} > allowed {allowed:.1} (CUDA {})",
-                    t["percentile"], t["cuda_count"]
-                ));
-            }
-            confident_rows.push(serde_json::json!({
-                "percentile": t["percentile"],
-                "cpu_lead_nats": x,
-                "ocelotl_count": count,
-                "cuda_count": t["cuda_count"],
-                "allowed": allowed,
-                "within": within,
-            }));
-        }
-        GateVerdict {
-            confident_rows,
-            cuda_disagreements,
-            allowed_disagreements,
-            failures,
-        }
-    }
-
-    /// Top-1 disagreements are allowed up to CUDA's count for the same upload
-    /// plus two counting standard deviations, and no further: the last
-    /// allowed count passes and the next one fails, per upload.
-    #[test]
-    fn top1_rule_allows_cudas_count_plus_two_sigma_per_upload() {
-        for (quant, last_allowed) in [(GateQuant::Q4KM, 564), (GateQuant::Q8_0, 229)] {
-            let perfect_kld = kld::summarize(&[kld::TokenScore {
-                kld: 0.0,
-                same_top: true,
-                nll: 0.0,
-                nll_base: 0.0,
-            }]);
-            // Zero leads: no disagreement is a confident one.
-            let at = judge_gate(quant, &perfect_kld, &vec![0.0; last_allowed]);
-            assert!(
-                at.failures.is_empty(),
-                "{quant:?}: {last_allowed} disagreements must pass: {:?}",
-                at.failures
-            );
-            let over = judge_gate(quant, &perfect_kld, &vec![0.0; last_allowed + 1]);
-            assert!(
-                over.failures.len() == 1 && over.failures[0].starts_with("top-1 disagreements:"),
-                "{quant:?}: {} disagreements must fail on top-1 alone: {:?}",
-                last_allowed + 1,
-                over.failures
-            );
-        }
-    }
-
-    /// Judges a finished gate run again from its saved report and
-    /// per-position CSV, without the model: for a change to the rules, not to
-    /// the numbers. Every gated statistic is recomputed from the CSV and must
-    /// equal the report's.
-    #[test]
-    #[ignore = "requires OCELOTL_GEMMA4_KLD_REPORT and OCELOTL_GEMMA4_KLD_POSITIONS from a finished gate run"]
-    fn local_gemma4_rescore_saved_gate_run() {
-        let read = |var: &str| {
-            let path = std::env::var(var).unwrap_or_else(|_| panic!("set {var}"));
-            fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}"))
-        };
-        let report: serde_json::Value =
-            serde_json::from_str(&read("OCELOTL_GEMMA4_KLD_REPORT")).expect("report must parse");
-        let quant = GateQuant::ALL
-            .into_iter()
-            .find(|q| report["model"] == q.artifact())
-            .expect("the report names a pinned upload");
-        let mut scores = Vec::new();
-        let mut flip_leads = Vec::new();
-        for line in read("OCELOTL_GEMMA4_KLD_POSITIONS").lines().skip(1) {
-            let f: Vec<&str> = line.split(',').collect();
-            assert_eq!(f.len(), 7, "{line}");
-            let same_top = f[3] == f[5];
-            if !same_top {
-                flip_leads.push(f[4].parse::<f64>().expect("cpu_lead_nats"));
-            }
-            scores.push(kld::TokenScore {
-                kld: f[6].parse().expect("kld"),
-                same_top,
-                nll: 0.0,
-                nll_base: 0.0,
-            });
-        }
-        let s = kld::summarize(&scores);
-        let floor = load_gate_fixture("noise_floor", quant);
-        assert_eq!(s.count as u64, floor["scored_tokens"].as_u64().unwrap());
-        assert_eq!(report["ocelotl_disagreements"], flip_leads.len());
-        for (metric, value) in [
-            ("mean_kld", s.mean_kld),
-            ("p99_kld", s.p99_kld),
-            ("max_kld", s.max_kld),
-            ("top1_agreement_pct", 100.0 * s.same_top),
-        ] {
-            let saved = report[metric].as_f64().expect("report metric");
-            assert!(
-                (value - saved).abs() <= 1.0e-12 * saved.abs(),
-                "{metric}: {value} from the CSV, {saved} in the report"
-            );
-        }
-        let verdict = judge_gate(quant, &s, &flip_leads);
-        eprintln!(
-            "re-scored {}: mean {:.6} p99 {:.6} max {:.6} top-1 {:.3}%, {} disagreements, allowed {:.1} (CUDA {}); confident {}; failures {:?}",
-            quant.artifact(),
-            s.mean_kld,
-            s.p99_kld,
-            s.max_kld,
-            100.0 * s.same_top,
-            flip_leads.len(),
-            verdict.allowed_disagreements,
-            verdict.cuda_disagreements,
-            serde_json::json!(verdict.confident_rows),
-            verdict.failures
-        );
-        assert!(
-            verdict.failures.is_empty(),
-            "outside the llama.cpp noise floor: {:?}",
-            verdict.failures
         );
     }
 
@@ -2071,16 +1434,6 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
         let total: f32 = (0..5).map(|i| lp(i).exp()).sum();
         assert!((total - 1.0).abs() < 1e-6);
         assert!((lp(1) - lp(3) - 3.0).abs() < 1e-6);
-    }
-
-    fn argmax_first(row: &[f32]) -> u32 {
-        let mut best = 0;
-        for (i, &v) in row.iter().enumerate().skip(1) {
-            if v > row[best] {
-                best = i;
-            }
-        }
-        best as u32
     }
 
     #[test]
@@ -2340,12 +1693,12 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
 
     #[test]
     fn regression_lock_fixtures_are_well_formed() {
-        for quant in GateQuant::ALL {
+        for quant in GatedFile::GEMMA4 {
             regression_lock_fixture_is_well_formed(quant);
         }
     }
 
-    fn regression_lock_fixture_is_well_formed(quant: GateQuant) {
+    fn regression_lock_fixture_is_well_formed(quant: GatedFile) {
         let lock = load_gate_fixture("regression_lock", quant);
         let tokens = lock["tokens"].as_array().expect("tokens");
         let first = lock["first_scored_position"].as_u64().unwrap() as usize;
@@ -2392,7 +1745,7 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             return;
         }
         let model_path = local_gemma4_gguf_path();
-        let quant = GateQuant::of_model(&model_path);
+        let quant = GatedFile::of_model(&model_path);
         let lock = load_gate_fixture("regression_lock", quant);
         let bytes = fs::metadata(&model_path)
             .unwrap_or_else(|err| panic!("{}: {err}", model_path.display()))
@@ -2455,37 +1808,6 @@ common_debug_cb_eval: result_norm = (f32) OP(a{1}, }) = {1, 1, 1, 1}
             }
             Err(_) => ocelotl_kernels::default_kernel_backend(),
         }
-    }
-
-    /// FNV-1a 64 over the logits' bit patterns: equal fingerprints across two
-    /// runs mean bit-identical logits (barring a 64-bit collision), and any
-    /// single changed bit changes it.
-    fn logits_fingerprint(logits: &[f32]) -> u64 {
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for value in logits {
-            for byte in value.to_bits().to_le_bytes() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        }
-        hash
-    }
-
-    #[test]
-    fn logits_fingerprint_is_fnv1a_and_sees_one_ulp() {
-        // FNV-1a 64 of the empty input is the offset basis.
-        assert_eq!(logits_fingerprint(&[]), 0xcbf2_9ce4_8422_2325);
-        // FNV-1a 64 of the four bytes 00 00 80 3f (1.0f32, little-endian).
-        let mut want = 0xcbf2_9ce4_8422_2325_u64;
-        for byte in [0x00_u8, 0x00, 0x80, 0x3f] {
-            want = (want ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        assert_eq!(logits_fingerprint(&[1.0]), want);
-        let one_ulp_up = f32::from_bits(1.0_f32.to_bits() + 1);
-        assert_ne!(
-            logits_fingerprint(&[1.0, 2.0]),
-            logits_fingerprint(&[one_ulp_up, 2.0])
-        );
     }
 
     fn local_gemma4_gguf_path() -> PathBuf {

@@ -5,6 +5,8 @@ pub mod gemma4;
 pub mod gguf_tokenizer;
 
 #[cfg(test)]
+mod logit_gate;
+#[cfg(test)]
 mod tokenizer_fixtures;
 
 pub use chat::{ChatModel, ChatResponse};

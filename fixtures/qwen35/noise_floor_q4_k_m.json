@@ -1,0 +1,47 @@
+{
+ "fixture_version": 1,
+ "name": "qwen35_2b_q4_k_m_llama_cpp_noise_floor",
+ "purpose": "llama.cpp measured against itself on the reference corpus. Ocelotl's logits are scored against the same CPU base and must be no further from it than llama.cpp CUDA is. Measured, never relaxed: see docs/validation/parity.md. Written before ocelotl ran on the corpus.",
+ "reference": "fixtures/gemma4/llama_cpp_reference.json (llama.cpp b11606, its release assets, settings and corpus)",
+ "produced_by": "the three llama-perplexity commands of tools/gemma4-noise-floor.ps1, run by hand",
+ "measured": "2026-12-30, RTX 4080 SUPER, i9-14900KF",
+ "model": "Qwen3.5-2B-Q4_K_M.gguf",
+ "model_source": "unsloth/Qwen3.5-2B-GGUF, SHA-256 aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223, equal to Hugging Face's LFS oid on 2026-12-30",
+ "ctx": 1024,
+ "chunks": 16,
+ "scored_tokens": 8176,
+ "base_file": {
+  "description": "llama-perplexity --kl-divergence-base output of the CPU build on the corpus. Not committed (4.1 GB).",
+  "mean_ppl_base": 12.766226,
+  "mean_ppl_base_note": "PPL as decoded from the quantized base file, printed by llama.cpp as Mean PPL(base). The decoder must reproduce it."
+ },
+ "cpu_mean_ppl": 12.7662,
+ "cuda_vs_cpu": {
+  "mean_kld": 0.006165,
+  "median_kld": 0.00442,
+  "p99_kld": 0.031608,
+  "p999_kld": 0.101851,
+  "max_kld": 0.21061,
+  "top1_agreement_pct": 95.267
+ },
+ "cpu_vs_cpu_control": {
+  "mean_kld": -0.0,
+  "median_kld": -0.0,
+  "p99_kld": 3.6e-05,
+  "p999_kld": 4.9e-05,
+  "max_kld": 5.7e-05,
+  "top1_agreement_pct": 100.0
+ },
+ "gate": {
+  "at_most_cuda": [
+   "mean_kld",
+   "p99_kld",
+   "max_kld"
+  ],
+  "top1_disagreements": "at most c + 2*sqrt(c), c = cuda_disagreements in confident_disagreement_q4_k_m.json",
+  "reported_not_gated": [
+   "median_kld",
+   "p999_kld"
+  ]
+ }
+}

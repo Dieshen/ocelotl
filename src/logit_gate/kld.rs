@@ -9,8 +9,7 @@
 //! starts with two `f32` (scale, minimum log-prob) packed into four `u16`,
 //! followed by one quantized log-prob per vocabulary entry.
 //!
-//! Test-only: Gemma4 is the one user. It moves to `ocelotl_models::eval` with
-//! the second model that scores against llama.cpp this way.
+//! Test-only.
 
 use std::fs::File;
 use std::io::{BufReader, Read};

@@ -89,7 +89,7 @@ pub(crate) fn thresholds_from_cuda(cuda_flip_leads: &[f64]) -> Vec<Threshold> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gemma4::kld::encode_base_record;
+    use crate::logit_gate::kld::encode_base_record;
 
     #[test]
     fn top1_lead_reads_the_top_two_stored_log_probs() {
