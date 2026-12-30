@@ -1521,15 +1521,21 @@ CUDA is an RTX 4080 Laptop, Vulkan and ROCm an RX 6600M. The check on the 2B did
 the DeltaNet's decay, nor one in the scale of attention, at the first limit; the tiny model
 sees both. The second limit was chosen after that, with the numbers known.
 
-The logit gate on CUDA, commit c807b36, the limits as above:
+The logit gate on CUDA, the limits as above. Since 86c2811 more than 8 tokens at once
+multiply the Q4_K and Q6_K layers in signed bytes, on CUDA and on Vulkan and ROCm cards
+without tensor cores, by the rule of Gemma4 ("Q4_K_M in signed bytes on CUDA"):
 
-| | ocelotl | limit |
-|---|---|---|
-| mean KLD | 0.003285 | 0.006165 |
-| p99 KLD | 0.017555 | 0.031608 |
-| max KLD | 0.130585 | 0.210610 |
-| other top-1 than llama.cpp CPU | 295 | 426 (CUDA 387) |
-| of those, CPU's lead over 0.083 / 0.256 / 0.587 nats | 106 / 9 / 0 | 220 / 51 / 8 |
+| | not rounded, c807b36 | in signed bytes, 86c2811 | limit |
+|---|---|---|---|
+| mean KLD | 0.003285 | 0.004240 | 0.006165 |
+| p99 KLD | 0.017555 | 0.021410 | 0.031608 |
+| max KLD | 0.130585 | 0.181997 | 0.210610 |
+| other top-1 than llama.cpp CPU | 295 | 335 | 426 (CUDA 387) |
+| of those, CPU's lead over 0.083 / 0.256 / 0.587 nats | 106 / 9 / 0 | 139 / 21 / 0 | 220 / 51 / 8 |
+
+Each rounded layer against the CPU doing the same rounding, written separately: worst 2.1e-4
+(`ffn_out-11`), limit 5e-4, chosen before the run. Weights 2% too small go over it. The gate
+has not run on Vulkan or ROCm, rounded or not.
 
 Its tokenizer gives the ids of `llama-tokenize` for 345 texts, and its chat template the
 text of Python's Jinja2 for 16 conversations (`fixtures/tokenizer`, `fixtures/chat`).
