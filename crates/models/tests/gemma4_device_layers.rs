@@ -28,11 +28,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use exact::ExactLinears;
+use exact::{ExactLinears, should_round};
 use ocelotl_core::TokenId;
-use ocelotl_kernels::cubecl_backend::GPU_F32_KIND;
 use ocelotl_kernels::{
-    CpuKernelBackend, CpuKernelMode, CubeClKernelBackend, DeviceTensor, KernelBackend, LinearWeight,
+    CpuKernelBackend, CpuKernelMode, CubeClKernelBackend, DeviceTensor, KernelBackend,
 };
 use ocelotl_loader::inspect_gguf;
 use ocelotl_models::gemma::gemma4::device::{DeviceKv, Gemma4DeviceModel};
@@ -42,16 +41,6 @@ const NMSE_LIMIT: f64 = 5e-4;
 /// Past the 512-token sliding window, so its edge is exercised.
 const ROWS: usize = 576;
 const FAULT_LAYER: usize = 20;
-
-/// Whether prompts are rounded here: on CUDA, and on Vulkan and ROCm cards
-/// without tensor cores.
-fn should_round() -> bool {
-    let small = LinearWeight::F32(vec![0.0; 256]);
-    let gpu = CubeClKernelBackend::new_gpu(0);
-    let kind = gpu.place_linear(&small, 16, 16).unwrap().kind();
-    cfg!(feature = "cubecl-cuda")
-        || cfg!(any(feature = "cubecl-vulkan", feature = "cubecl-hip")) && kind == GPU_F32_KIND
-}
 
 /// NMSE over the whole tensor, and the largest over any one row.
 ///

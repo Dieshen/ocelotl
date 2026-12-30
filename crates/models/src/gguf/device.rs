@@ -43,15 +43,18 @@ impl Projection {
         }
     }
 
-    /// Place a matrix of the file, its products not rounded.
-    pub(crate) fn place(b: &CubeClKernelBackend, matrix: &GgufMatrix) -> Result<Self> {
+    /// Place a matrix of the file. `round` lets prompts multiply it in signed bytes.
+    pub(crate) fn place(b: &CubeClKernelBackend, matrix: &GgufMatrix, round: bool) -> Result<Self> {
         Ok(match matrix {
-            GgufMatrix::Quantized(kind, table) => Self::Packed(b.place_packed_linear(
-                packed_format(kind),
-                table.bytes(),
-                table.row_count(),
-                table.row_len(),
-            )?),
+            GgufMatrix::Quantized(kind, table) => {
+                let (format, data) = (packed_format(kind), table.bytes());
+                let (outputs, inputs) = (table.row_count(), table.row_len());
+                Self::Packed(if round {
+                    b.place_rounded_linear(format, data, outputs, inputs)?
+                } else {
+                    b.place_packed_linear(format, data, outputs, inputs)?
+                })
+            }
             GgufMatrix::Dense {
                 input_features,
                 output_features,

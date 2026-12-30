@@ -6,9 +6,13 @@ use std::sync::Mutex;
 
 use ocelotl_core::Result;
 use ocelotl_kernels::bf16::{Bf16Activations, Bf16MatrixRef};
+use ocelotl_kernels::cubecl_backend::GPU_F32_KIND;
 use ocelotl_kernels::k_quant::{GgmlKQuantKind, GgmlKQuantMatrixRef};
 use ocelotl_kernels::q8_0::{Q8_0Activations, Q8_0MatrixRef};
-use ocelotl_kernels::{CpuKernelBackend, KernelBackend, KernelContext, RopeArithmetic};
+use ocelotl_kernels::{
+    CpuKernelBackend, CubeClKernelBackend, KernelBackend, KernelContext, LinearWeight,
+    RopeArithmetic,
+};
 use ocelotl_loader::{GgmlTensorType, GgufQuantizedRows, LoadedGgufKQuantTensorBytes};
 use rayon::prelude::*;
 
@@ -20,6 +24,16 @@ pub struct ExactLinears {
     peaks: Mutex<BTreeMap<(usize, usize), f32>>,
     /// Round Q4_K and Q6_K layers as the GPU does for a prompt.
     rounds: bool,
+}
+
+/// Whether prompts are rounded here: on CUDA, and on Vulkan and ROCm cards
+/// without tensor cores.
+pub fn should_round() -> bool {
+    let small = LinearWeight::F32(vec![0.0; 256]);
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let kind = gpu.place_linear(&small, 16, 16).unwrap().kind();
+    cfg!(feature = "cubecl-cuda")
+        || cfg!(any(feature = "cubecl-vulkan", feature = "cubecl-hip")) && kind == GPU_F32_KIND
 }
 
 /// Inputs that share a scale.

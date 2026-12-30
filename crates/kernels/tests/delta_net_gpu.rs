@@ -372,6 +372,21 @@ fn columns_go_where_they_are_sent() {
     }
 }
 
+#[test]
+#[ignore = "needs a GPU"]
+fn zeros_are_all_written() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    // On and off a whole workgroup, and more of them than one dispatch axis holds.
+    for len in [1, 256, 1000, 65_536 * 256 + 7] {
+        soil(&gpu, len);
+        let zeros = gpu.zeros_d(len).unwrap().to_host_owned().unwrap();
+        assert!(
+            zeros.len() == len && zeros.iter().all(|x| *x == 0.0),
+            "{len}"
+        );
+    }
+}
+
 /// Milliseconds a call: the slope between a short and a long queue, so that the wait at
 /// the end cancels. Median of five, and the range.
 fn time(gpu: &CubeClKernelBackend, what: &str, (few, many): (usize, usize), call: impl Fn()) {
