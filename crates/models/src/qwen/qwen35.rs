@@ -27,6 +27,9 @@ use crate::gguf::{
     optional_usize, required_f32, required_usize, validate_finite_positive, validate_positive,
 };
 
+#[cfg(feature = "_gpu")]
+pub mod device;
+
 const ARCHITECTURE: &str = "qwen35";
 
 /// What the `qwen35.*` settings of a GGUF say.
@@ -177,6 +180,31 @@ impl Qwen35Config {
     fn delta_width(&self) -> usize {
         self.delta.value_heads * self.delta.width
     }
+
+    /// Whether `tokens` can follow `past` others, with logits from the `first`th on.
+    fn check_tokens(&self, tokens: &[TokenId], first: usize, past: usize) -> Result<()> {
+        let message = if first >= tokens.len() {
+            format!("{} tokens have no row {first}", tokens.len())
+        } else if past + tokens.len() > self.context_length {
+            format!(
+                "{} after {past} are more than the model's {}",
+                tokens.len(),
+                self.context_length
+            )
+        } else if let Some(token) = tokens.iter().find(|t| t.0 as usize >= self.vocab) {
+            format!("{} is not one of {}", token.0, self.vocab)
+        } else {
+            return Ok(());
+        };
+        Err(refused("tokens", message))
+    }
+}
+
+fn refused(field: &str, message: String) -> OcelotlError {
+    OcelotlError::InvalidRequest(InvalidRequestError {
+        field: field.to_string(),
+        message,
+    })
 }
 
 fn rope_sections(m: &GgufManifest) -> Result<[usize; 4]> {
@@ -466,32 +494,11 @@ impl Qwen35Model {
         seen: Observer<'_>,
     ) -> Result<Vec<f32>> {
         let cfg = &self.config;
-        let refuse = |field: &str, message: String| {
-            Err(OcelotlError::InvalidRequest(InvalidRequestError {
-                field: field.to_string(),
-                message,
-            }))
-        };
         if state.layers.len() != self.layers.len() {
             let message = "not a state of this model, or lost in a failed step".to_string();
-            return refuse("state", message);
+            return Err(refused("state", message));
         }
-        if first >= tokens.len() {
-            let message = format!("{} tokens have no row {first}", tokens.len());
-            return refuse("tokens", message);
-        }
-        if state.tokens + tokens.len() > cfg.context_length {
-            let message = format!(
-                "{} after {} are more than the model's {}",
-                tokens.len(),
-                state.tokens,
-                cfg.context_length
-            );
-            return refuse("tokens", message);
-        }
-        if let Some(token) = tokens.iter().find(|t| t.0 as usize >= cfg.vocab) {
-            return refuse("tokens", format!("{} is not one of {}", token.0, cfg.vocab));
-        }
+        cfg.check_tokens(tokens, first, state.tokens)?;
 
         let (rows, h) = (tokens.len(), cfg.embedding_length);
         let mut hidden = Vec::with_capacity(rows * h);
@@ -536,12 +543,7 @@ impl Qwen35Model {
             (Mixer::Attention(w), LayerState::Attention { k, v }) => {
                 self.attention(w, &x, past, k, v, &mut see)?
             }
-            _ => {
-                return Err(OcelotlError::InvalidRequest(InvalidRequestError {
-                    field: "state".to_string(),
-                    message: "of another model".to_string(),
-                }));
-            }
+            _ => return Err(refused("state", "of another model".to_string())),
         };
         add(hidden, &mixed);
         see("attn_residual", hidden);

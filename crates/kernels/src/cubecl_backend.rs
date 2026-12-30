@@ -35,6 +35,8 @@ const CUBECL_BACKEND: &str = "cubecl";
 
 #[cfg(feature = "_gpu")]
 mod decoder_ops;
+#[cfg(feature = "_gpu")]
+mod delta_net_ops;
 mod dispatch;
 #[cfg(feature = "_gpu")]
 mod encoder_ops;
@@ -59,11 +61,13 @@ pub use decoder_ops::{TOP_GROUP, best_of, top_of};
 #[cfg(feature = "_gpu")]
 #[cfg(feature = "_gpu")]
 use decoder_ops::{cell_count, cell_dim};
+#[cfg(feature = "_gpu")]
+pub use delta_net_ops::{DeltaNetTensors, L2Norm};
 use dispatch::grid;
 #[cfg(feature = "_gpu")]
 use dispatch::wrapped;
 #[cfg(feature = "_gpu")]
-pub use encoder_ops::{Precision, RowsWeight, TextSpans};
+pub use encoder_ops::{Precision, RowsWeight, TextSpans, Turn};
 #[cfg(feature = "_gpu")]
 pub use packed_linear::PackedFormat;
 #[cfg(feature = "_gpu")]

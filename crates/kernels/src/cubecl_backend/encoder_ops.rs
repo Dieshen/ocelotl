@@ -201,7 +201,32 @@ pub struct TextSpans {
     past: usize,
 }
 
+/// How [`CubeClKernelBackend::rmsnorm_into_d`] rotates its rows.
+#[derive(Clone, Copy)]
+pub struct Turn<'a> {
+    /// Cosines and sines, `[positions][width / 2]`.
+    pub cos: &'a DeviceTensor,
+    pub sin: &'a DeviceTensor,
+    /// Rows that belong to one position.
+    pub heads: usize,
+    /// Values of a row that turn, the first ones: value `c` with `width / 2 + c`.
+    pub width: usize,
+}
+
 impl TextSpans {
+    pub(super) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub(super) fn past(&self) -> usize {
+        self.past
+    }
+
+    /// The buffer that holds `past`, and where in it.
+    pub(super) fn past_buffer(&self) -> (cubecl::server::Handle, usize) {
+        (self.handle.clone(), self.texts * 2)
+    }
+
     /// Move the one text of `text_spans_after` to start after `past` positions,
     /// in the same memory, where a recording reads it.
     pub fn move_to(&mut self, past: usize) -> Result<()> {
@@ -332,8 +357,7 @@ impl CubeClKernelBackend {
 
     /// `rmsnorm_rows_d` written into `out` after the positions that `after` puts
     /// before these rows, or from its start, leaving the rest of it, as a cache
-    /// wants. With `rope`, the tables of `rope_tables_d` and the heads of a
-    /// position, the rows are rotated too.
+    /// wants. With `rope` the rows are rotated too.
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_into_d(
         &self,
@@ -341,7 +365,7 @@ impl CubeClKernelBackend {
         hidden: usize,
         weight: &DeviceTensor,
         eps: f32,
-        rope: Option<(&DeviceTensor, &DeviceTensor, usize)>,
+        rope: Option<Turn<'_>>,
         out: &DeviceTensor,
         after: Option<&TextSpans>,
     ) -> Result<()> {
@@ -361,25 +385,32 @@ impl CubeClKernelBackend {
                 x.len_f32, out.len_f32
             )));
         }
-        let (cos, sin, heads) = match rope {
-            Some((cos, sin, heads)) => {
+        let (cos, sin, heads, turned) = match rope {
+            Some(Turn {
+                cos,
+                sin,
+                heads,
+                width: turned,
+            }) => {
                 let (cos, sin) = (resident(OP, "cos", cos)?, resident(OP, "sin", sin)?);
-                if heads == 0 || hidden % 2 != 0 {
-                    return Err(cubecl_wgpu_err(format!("{OP}: {heads} heads of {hidden}")));
+                if heads == 0 || turned == 0 || turned % 2 != 0 || turned > hidden {
+                    return Err(cubecl_wgpu_err(format!(
+                        "{OP}: {turned} values of {heads} heads of {hidden} turn"
+                    )));
                 }
-                let needed = rows.div_ceil(heads) * hidden / 2;
+                let needed = rows.div_ceil(heads) * turned / 2;
                 for (name, table) in [("cos", cos), ("sin", sin)] {
                     if table.len_f32 < needed {
                         check_len(OP, name, table, Some(needed))?;
                     }
                 }
-                (cos, sin, heads)
+                (cos, sin, heads, turned)
             }
             // Not read, but every binding needs a buffer.
-            None => (weight, weight, 1),
+            None => (weight, weight, 1, hidden),
         };
         let (spans, past_at) = match after {
-            Some(spans) => (spans.handle.clone(), spans.texts * 2),
+            Some(spans) => spans.past_buffer(),
             None => (weight.clone_handle(), 0),
         };
         // SAFETY: lengths were checked above, `spans` holds `past` at `past_at`
@@ -400,6 +431,7 @@ impl CubeClKernelBackend {
                 past_at,
                 hidden,
                 heads,
+                turned,
                 rope.is_some(),
                 after.is_some(),
                 eps,
@@ -609,15 +641,26 @@ impl CubeClKernelBackend {
 
     /// `gate = gelu(gate) * up`, with the tanh form of GELU.
     pub fn gelu_gate_d(&self, gate: &DeviceTensor, up: &DeviceTensor) -> Result<()> {
-        self.gate_d("gelu_gate_d", gate, up, true)
+        self.gate_d("gelu_gate_d", gate, up, Gate::Gelu)
     }
 
     /// `gate = silu(gate) * up`.
     pub fn silu_gate_d(&self, gate: &DeviceTensor, up: &DeviceTensor) -> Result<()> {
-        self.gate_d("silu_gate_d", gate, up, false)
+        self.gate_d("silu_gate_d", gate, up, Gate::Silu)
     }
 
-    fn gate_d(&self, op: &str, gate: &DeviceTensor, up: &DeviceTensor, gelu: bool) -> Result<()> {
+    /// `gate = sigmoid(gate) * up`.
+    pub fn sigmoid_gate_d(&self, gate: &DeviceTensor, up: &DeviceTensor) -> Result<()> {
+        self.gate_d("sigmoid_gate_d", gate, up, Gate::Sigmoid)
+    }
+
+    fn gate_d(
+        &self,
+        op: &str,
+        gate: &DeviceTensor,
+        up: &DeviceTensor,
+        activation: Gate,
+    ) -> Result<()> {
         let (gate, up) = (resident(op, "gate", gate)?, resident(op, "up", up)?);
         check_len(op, "up", up, Some(gate.len_f32))?;
         if gate.len_f32 % LANES != 0 {
@@ -638,7 +681,7 @@ impl CubeClKernelBackend {
                 BufferArg::from_raw_parts(gate.clone_handle(), gate.len_f32),
                 BufferArg::from_raw_parts(up.clone_handle(), gate.len_f32),
                 BufferArg::from_raw_parts(output.clone(), gate.len_f32),
-                gelu,
+                activation,
             );
         }
         swap(gate, output);
@@ -1497,6 +1540,7 @@ fn rmsnorm_into_kernel(
     past_at: usize,
     #[comptime] hidden: usize,
     #[comptime] heads: usize,
+    #[comptime] turned: usize,
     #[comptime] rotate: bool,
     #[comptime] follows: bool,
     eps: f32,
@@ -1514,7 +1558,7 @@ fn rmsnorm_into_kernel(
     let inv = inverse_rms(x, start, hidden, eps, threads);
     if rotate {
         // As `rope_tables_rows_f32`: value c turns with value half + c.
-        let half = hidden / 2;
+        let half = turned / 2;
         let angles = row / heads * half;
         for c in range_stepped(UNIT_POS as usize, half, CUBE_DIM as usize) {
             let low = x[start + c] * inv * weight[c];
@@ -1522,6 +1566,11 @@ fn rmsnorm_into_kernel(
             let (cos, sin) = (cos[angles + c], sin[angles + c]);
             output[offset + start + c] = low * cos - high * sin;
             output[offset + start + half + c] = low * sin + high * cos;
+        }
+        if comptime!(turned < hidden) {
+            for c in range_stepped(turned + UNIT_POS as usize, hidden, CUBE_DIM as usize) {
+                output[offset + start + c] = x[start + c] * inv * weight[c];
+            }
         }
     } else {
         for c in range_stepped(UNIT_POS as usize, hidden, CUBE_DIM as usize) {
@@ -1898,13 +1947,20 @@ fn linear_dot_kernel<N: Size>(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Gate {
+    Gelu,
+    Silu,
+    Sigmoid,
+}
+
 /// `gate[i] = activation(gate[i]) * up[i]`.
 #[cube(launch_unchecked)]
 fn gate_kernel<N: Size>(
     gate: &[Vector<f32, N>],
     up: &[Vector<f32, N>],
     out: &mut [Vector<f32, N>],
-    #[comptime] gelu: bool,
+    #[comptime] activation: Gate,
 ) {
     let i = ABSOLUTE_POS;
     if i >= out.len() {
@@ -1912,14 +1968,18 @@ fn gate_kernel<N: Size>(
     }
     let v = gate[i];
     let one = Vector::new(1.0);
-    if gelu {
+    if comptime!(activation == Gate::Gelu) {
         out[i] = gelu_tanh(v) * up[i];
     } else {
         // Below -88 silu is 0 to f32 precision and `exp(-v)` overflows.
         let z = <Vector<f32, N> as FloatOps>::max(v, Vector::<f32, N>::new(-88.0));
         // `-z` on a vector does not compile on CubeCL 0.10's HIP backend.
         let minus_z = Vector::new(0.0) - z;
-        out[i] = z / (one + Vector::exp(minus_z)) * up[i];
+        if comptime!(activation == Gate::Silu) {
+            out[i] = z / (one + Vector::exp(minus_z)) * up[i];
+        } else {
+            out[i] = one / (one + Vector::exp(minus_z)) * up[i];
+        }
     }
 }
 

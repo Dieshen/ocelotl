@@ -395,6 +395,37 @@ mod tests {
         );
     }
 
+    /// The same gate, limits included, on the GPU. It lets a 2% error in every DeltaNet
+    /// layer through, so the layer check (`crates/models/tests/qwen35_device.rs`) must
+    /// pass first.
+    #[cfg(any(
+        feature = "cubecl-wgpu",
+        feature = "cubecl-cuda",
+        feature = "cubecl-hip"
+    ))]
+    #[test]
+    #[ignore = "requires a GPU, OCELOTL_QWEN35_GGUF_PATH and its OCELOTL_QWEN35_KLD_BASE_PATH; see docs/artifact-preparation.md"]
+    fn local_qwen35_gpu_kld_against_llama_cpp_cpu_is_within_the_cuda_noise_floor() {
+        use ocelotl_kernels::{CpuKernelBackend, CubeClKernelBackend};
+        use ocelotl_models::qwen::{Qwen35DeviceModel, Qwen35Model};
+
+        let path = GatedFile::Qwen35Q4KM.path("GGUF_PATH");
+        let kernels = std::sync::Arc::new(CpuKernelBackend::scalar());
+        let model = Qwen35Model::load(&path, kernels).expect("the model must load");
+        let model = Qwen35DeviceModel::place(model, CubeClKernelBackend::new_gpu(0))
+            .expect("the weights must place");
+        judge_logits_against_llama_cpp_cpu(
+            &path,
+            serde_json::json!({ "backend": "gpu" }),
+            |tokens, first| {
+                let state = &mut model.new_state(tokens.len()).expect("a state");
+                model
+                    .extend(state, tokens, first)
+                    .expect("the chunk must run")
+            },
+        );
+    }
+
     #[test]
     fn confident_disagreement_fixtures_follow_their_rule() {
         for file in GatedFile::ALL {
