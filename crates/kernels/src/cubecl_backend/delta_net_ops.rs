@@ -19,6 +19,8 @@ const LANES: usize = 4;
 /// Lines of a head's matrix that one workgroup takes, a thread each. With 64 an RX 6600M
 /// takes 3 to 25% longer, on Vulkan and on ROCm.
 const LINES: usize = 32;
+/// Tokens that [`gated_delta_net_chunks_kernel`] takes in one pass over a line.
+const CHUNK: usize = 4;
 
 /// The tensors of [`CubeClKernelBackend::gated_delta_net_d`], a row a token.
 #[derive(Clone, Copy)]
@@ -286,25 +288,68 @@ impl CubeClKernelBackend {
         check_len(OP, "out", out, values_len)?;
 
         let client = &values.client;
-        // SAFETY: the lengths were checked above, each line has one thread, and threads
-        // past the last line end early.
-        unsafe {
-            gated_delta_net_kernel::launch_unchecked(
-                client,
-                grid(client, OP, [width.div_ceil(LINES), value_heads, 1])?,
-                CubeDim::new_1d(LINES as u32),
-                LANES,
-                BufferArg::from_raw_parts(keys.clone_handle(), keys.len_f32),
-                BufferArg::from_raw_parts(values.clone_handle(), values.len_f32),
-                BufferArg::from_raw_parts(rates.clone_handle(), rates.len_f32),
-                BufferArg::from_raw_parts(state.clone_handle(), state.len_f32),
-                BufferArg::from_raw_parts(out.clone_handle(), out.len_f32),
-                rows,
-                1.0 / (width as f32).sqrt(),
-                key_heads,
-                value_heads,
-                width / LANES,
-            );
+        // Whole chunks first, then the tokens that are left, one by one.
+        let chunks = rows / CHUNK;
+        let count = grid(client, OP, [width.div_ceil(LINES), value_heads, 1])?;
+        let scale = 1.0 / (width as f32).sqrt();
+        if chunks > 0 {
+            let cells = chunks * CHUNK * key_heads * 2 * CHUNK;
+            let products = client.empty(cells * size_of::<f32>());
+            // SAFETY: the lengths were checked above, each line has one thread, and
+            // threads past the last line or product end early.
+            unsafe {
+                chunk_products_kernel::launch_unchecked(
+                    client,
+                    cell_count(cells)?,
+                    cell_dim(),
+                    LANES,
+                    BufferArg::from_raw_parts(keys.clone_handle(), keys.len_f32),
+                    BufferArg::from_raw_parts(products.clone(), cells),
+                    key_heads,
+                    width / LANES,
+                    CHUNK,
+                );
+                gated_delta_net_chunks_kernel::launch_unchecked(
+                    client,
+                    count.clone(),
+                    CubeDim::new_1d(LINES as u32),
+                    LANES,
+                    BufferArg::from_raw_parts(keys.clone_handle(), keys.len_f32),
+                    BufferArg::from_raw_parts(values.clone_handle(), values.len_f32),
+                    BufferArg::from_raw_parts(rates.clone_handle(), rates.len_f32),
+                    BufferArg::from_raw_parts(products, cells),
+                    BufferArg::from_raw_parts(state.clone_handle(), state.len_f32),
+                    BufferArg::from_raw_parts(out.clone_handle(), out.len_f32),
+                    chunks,
+                    scale,
+                    key_heads,
+                    value_heads,
+                    width / LANES,
+                    CHUNK,
+                );
+            }
+        }
+        if chunks * CHUNK < rows {
+            // SAFETY: as above.
+            unsafe {
+                gated_delta_net_kernel::launch_unchecked(
+                    client,
+                    count,
+                    CubeDim::new_1d(LINES as u32),
+                    LANES,
+                    BufferArg::from_raw_parts(keys.clone_handle(), keys.len_f32),
+                    BufferArg::from_raw_parts(values.clone_handle(), values.len_f32),
+                    BufferArg::from_raw_parts(rates.clone_handle(), rates.len_f32),
+                    BufferArg::from_raw_parts(state.clone_handle(), state.len_f32),
+                    BufferArg::from_raw_parts(out.clone_handle(), out.len_f32),
+                    chunks * CHUNK,
+                    rows,
+                    scale,
+                    key_heads,
+                    value_heads,
+                    width / LANES,
+                );
+            }
         }
         Ok(())
     }
@@ -432,7 +477,7 @@ fn delta_net_rates_kernel(
     out[2 * i + 1] = 1.0 / (1.0 + f32::exp(-f32::max(beta[i], -88.0)));
 }
 
-/// A thread a line, which it keeps to itself until the last token. In shared memory the
+/// Tokens `first..rows`, one by one. A thread a line, which it keeps to itself until the last token. In shared memory the
 /// lines took twice as long on Vulkan (RX 6600M, 1,024 rows: 3.9 against 2.1 ms) and as
 /// long on ROCm.
 #[cube(launch_unchecked)]
@@ -443,6 +488,7 @@ fn gated_delta_net_kernel<N: Size>(
     rates: &[f32],
     state: &mut [Vector<f32, N>],
     out: &mut [f32],
+    first: usize,
     rows: usize,
     scale: f32,
     #[comptime] key_heads: usize,
@@ -461,7 +507,7 @@ fn gated_delta_net_kernel<N: Size>(
     for c in 0..vectors {
         kept[c] = state[kept_at + c];
     }
-    for row in 0..rows {
+    for row in first..rows {
         let at = row * value_heads + head;
         let query = (row * 2 * key_heads + head % key_heads) * vectors;
         let key = query + key_heads * vectors;
@@ -483,6 +529,134 @@ fn gated_delta_net_kernel<N: Size>(
             answer = fma(corrected, keys[query + c], answer);
         }
         out[at * width + line] = sum_of(answer) * scale;
+    }
+    #[unroll]
+    for c in 0..vectors {
+        state[kept_at + c] = kept[c];
+    }
+}
+
+/// For each token and key head, `2 * chunk` products: of each key of the token's chunk
+/// with the token's own key, then with its query. Only those of keys that come before
+/// the key, and not after the query, are read.
+#[cube(launch_unchecked)]
+fn chunk_products_kernel<N: Size>(
+    keys: &[Vector<f32, N>],
+    out: &mut [f32],
+    #[comptime] key_heads: usize,
+    #[comptime] vectors: usize,
+    #[comptime] chunk: usize,
+) {
+    let cell = ABSOLUTE_POS;
+    if cell >= out.len() {
+        terminate!();
+    }
+    let other = cell % chunk;
+    let with_query = cell / chunk % 2 == 1;
+    let head = cell / (2 * chunk) % key_heads;
+    let row = cell / (2 * chunk * key_heads);
+    // A row has the queries of all heads, then the keys.
+    let key_after = key_heads * vectors;
+    let mut mine = (row * 2 * key_heads + head) * vectors;
+    if !with_query {
+        mine += key_after;
+    }
+    let theirs = ((row / chunk * chunk + other) * 2 * key_heads + head) * vectors + key_after;
+    let mut sum = Vector::<f32, N>::new(0.0);
+    #[unroll]
+    for c in 0..vectors {
+        sum = fma(keys[theirs + c], keys[mine + c], sum);
+    }
+    out[cell] = sum_of(sum);
+}
+
+/// [`gated_delta_net_kernel`] for `chunk` tokens at a time, reading and writing the line
+/// once for all of them.
+///
+/// After some tokens of a chunk the line is `whole * line + sum_j parts[j] * key_j`, with
+/// the line from before the chunk. What it says of a later key is then a sum of numbers:
+/// the old line's product with that key, and those of the keys with each other.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gated_delta_net_chunks_kernel<N: Size>(
+    keys: &[Vector<f32, N>],
+    values: &[f32],
+    rates: &[f32],
+    products: &[f32],
+    state: &mut [Vector<f32, N>],
+    out: &mut [f32],
+    chunks: usize,
+    scale: f32,
+    #[comptime] key_heads: usize,
+    #[comptime] value_heads: usize,
+    #[comptime] vectors: usize,
+    #[comptime] chunk: usize,
+) {
+    let head = CUBE_POS_Y as usize;
+    let line = CUBE_POS_X as usize * LINES + UNIT_POS as usize;
+    let width = vectors * N::value();
+    if line >= width {
+        terminate!();
+    }
+    let kept_at = (head * width + line) * vectors;
+    let key_head = head % key_heads;
+    let mut kept = Array::<Vector<f32, N>>::new(vectors);
+    #[unroll]
+    for c in 0..vectors {
+        kept[c] = state[kept_at + c];
+    }
+    let mut by_key = Array::<Vector<f32, N>>::new(chunk);
+    let mut by_query = Array::<Vector<f32, N>>::new(chunk);
+    let mut parts = Array::<f32>::new(chunk);
+    for index in 0..chunks {
+        let first = index * chunk;
+        #[unroll]
+        for i in 0..chunk {
+            by_key[i] = Vector::new(0.0);
+            by_query[i] = Vector::new(0.0);
+        }
+        #[unroll]
+        for c in 0..vectors {
+            let old = kept[c];
+            #[unroll]
+            for i in 0..chunk {
+                let query = ((first + i) * 2 * key_heads + key_head) * vectors + c;
+                by_query[i] = fma(old, keys[query], by_query[i]);
+                by_key[i] = fma(old, keys[query + key_heads * vectors], by_key[i]);
+            }
+        }
+        let mut whole = f32::new(1.0);
+        #[unroll]
+        for i in 0..chunk {
+            let row = first + i;
+            let at = row * value_heads + head;
+            let product = (row * key_heads + key_head) * 2 * chunk;
+            let keep = rates[2 * at];
+            whole *= keep;
+            let mut said = whole * sum_of(by_key[i]);
+            #[unroll]
+            for j in 0..i {
+                parts[j] *= keep;
+                said += parts[j] * products[product + j];
+            }
+            parts[i] = (values[at * width + line] - said) * rates[2 * at + 1];
+            let mut answer = whole * sum_of(by_query[i]);
+            #[unroll]
+            for j in 0..i + 1 {
+                answer += parts[j] * products[product + chunk + j];
+            }
+            out[at * width + line] = answer * scale;
+        }
+        #[unroll]
+        for c in 0..vectors {
+            let mut new = kept[c] * Vector::new(whole);
+            #[unroll]
+            for i in 0..chunk {
+                let key = ((first + i) * 2 * key_heads + key_heads + key_head) * vectors + c;
+                new = fma(Vector::new(parts[i]), keys[key], new);
+            }
+            kept[c] = new;
+        }
     }
     #[unroll]
     for c in 0..vectors {
