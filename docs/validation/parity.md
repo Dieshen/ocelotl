@@ -1488,5 +1488,24 @@ DeltaNet layers agree to about 1e-13, or 1e-6 at most where a step flips. Attent
 layers differ by up to 9.4e-5, because llama.cpp rounds keys and values to 16 bits and
 ocelotl does not; exact arithmetic with only that rounding added is 1e-12 from llama.cpp.
 
-A text given in pieces, or token by token, gives the same bits as in one call. No gate on
-the logits over a corpus has run for this model yet.
+A text given in pieces, or token by token, gives the same bits as in one call.
+
+**The logit gate** (`src/logit_gate.rs`, the one of the Gemma4 contract) on the same
+corpus, Qwen3.5-2B Q4_K_M, 8,176 positions, commit 3d4ee7b, scalar CPU kernels. The limits
+are llama.cpp CUDA against llama.cpp CPU, committed before ocelotl ran on the corpus:
+
+| | ocelotl | limit |
+|---|---|---|
+| mean KLD | 0.004249 | 0.006165 |
+| p99 KLD | 0.019455 | 0.031608 |
+| max KLD | 0.111249 | 0.210610 |
+| other top-1 than llama.cpp CPU | 339 | 426 (CUDA 387) |
+| of those, CPU's lead over 0.083 / 0.256 / 0.587 nats | 139 / 17 / 1 | 220 / 51 / 8 |
+
+What it can see: with every DeltaNet fading 20% too fast it fails on all seven counts (mean
+0.012817). With 2% too fast it **passes** (mean 0.004543, 377 others). The checks above
+catch that one: the tiny model in CI goes red, and 13 steps of the 2B are over their limit.
+The gate alone does not show that a layer is right.
+
+Its tokenizer gives the ids of `llama-tokenize` for 345 texts, and its chat template the
+text of Python's Jinja2 for 16 conversations (`fixtures/tokenizer`, `fixtures/chat`).

@@ -9,9 +9,12 @@ versions may make breaking changes.
 ### Added
 
 - `qwen::Qwen35Model`: the dense Qwen3.5 text model from a GGUF, on the CPU, as a
-  library type. It takes token ids and gives logits; there is no tokenizer, chat
-  template, server or GPU path for it yet. Qwen3.5-2B Q4_K_M is the only published file
-  it has run. See `docs/validation/parity.md`.
+  library type, with its tokenizer. Qwen3.5-2B Q4_K_M is the only published file it has
+  run, and passes the logit gate against llama.cpp. There is no server or GPU path for it
+  yet, and the CPU path is slow. See `docs/validation/parity.md`.
+- Chat templates can use `raise_exception`, `loop.previtem` and `loop.nextitem`, `tojson`
+  and Python's methods of strings. A template that refuses the messages is an
+  `InvalidRequest` in its own words, and maps keep the order of their keys.
 - **Harrier-OSS-v1 text embeddings**, 270m (`gemma::embedding::Harrier270mModel`)
   and 0.6b (`qwen::pplx_embed::Harrier06bModel`). They are the existing Gemma-3
   and Qwen3 blocks run causally and pooled from the final EOS token; the GGUF
