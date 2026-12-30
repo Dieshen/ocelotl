@@ -195,7 +195,7 @@ fn a_part_of_a_row_can_turn() {
             cpu.rope_apply_inplace(&mut values[..width], width, row / heads, 1e4)
                 .unwrap();
         }
-        let (cos, sin) = rope_tables_ggml(width, positions, 1e4, None).unwrap();
+        let (cos, sin) = rope_tables_ggml(width, 0..positions, 1e4, None).unwrap();
         let (x, w, cos, sin) = (up(&x), up(&w), up(&cos), up(&sin));
         let run = |width| {
             soil(&gpu, want.len());

@@ -18,4 +18,6 @@ pub use qwen2_5::{
     transpose_2d, validate_qwen2_5_tensors,
 };
 pub use qwen3_5::{Qwen3_5Config, parse_qwen3_5_config_json};
+#[cfg(feature = "_gpu")]
+pub use qwen35::device::{Qwen35DeviceModel, Qwen35DeviceState};
 pub use qwen35::{Qwen35Config, Qwen35Model, Qwen35State};

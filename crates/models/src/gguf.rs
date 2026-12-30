@@ -1,6 +1,9 @@
 //! What every model read from a GGUF shares: its settings, and the products whose
 //! weights stay quantized as the file has them.
 
+#[cfg(feature = "_gpu")]
+pub(crate) mod device;
+
 use std::path::Path;
 
 use ocelotl_core::{InvalidModelError, OcelotlError, Result, UnsupportedError};
