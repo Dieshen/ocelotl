@@ -1468,7 +1468,7 @@ basis. The old basis took `cos`/`sin` in f32 of an unreduced phase
 - **Parakeet**: its power-of-two path is untouched; frontend parity is still
   `1.559e-4` / `7.135e-5` / `1.581e-4`.
 
-## Qwen3.5 (GGUF architecture `qwen35`), CPU
+## Qwen3.5 (GGUF architecture `qwen35`)
 
 Compared 2026-12-30 with the official llama.cpp b11606 CPU release, whose tensors
 `tools/llama-trace` writes whole. Squared error over squared size:
@@ -1506,6 +1506,30 @@ What it can see: with every DeltaNet fading 20% too fast it fails on all seven c
 0.012817). With 2% too fast it **passes** (mean 0.004543, 377 others). The checks above
 catch that one: the tiny model in CI goes red, and 13 steps of the 2B are over their limit.
 The gate alone does not show that a layer is right.
+
+**On the GPU** (`Qwen35DeviceModel`, 2026-12-30), against ocelotl's CPU model, with the
+packed weights multiplied in f32 on both sides:
+
+| what | limit | CUDA | Vulkan | ROCm |
+|---|---|---|---|---|
+| the tiny model, every step of each layer | 1e-6 | 4.5e-10 | 8.3e-10 | 4.5e-10 |
+| the tiny model's logits, whole and in pieces, worst token | 1e-6 | 4.6e-9 | 7.8e-9 | 1.1e-8 |
+| Qwen3.5-2B Q4_K_M, 576 tokens, every step of each layer | 5e-4, then 4e-6 | 4.4e-7 | not run | not run |
+| the 2B's logits in pieces against whole | 5e-4 | 5.5e-7 | not run | not run |
+
+CUDA is an RTX 4080 Laptop, Vulkan and ROCm an RX 6600M. The 2B did not see a 2% error in
+the DeltaNet's decay, nor one in the scale of attention, at the first limit; the tiny model
+sees both. The second limit was chosen after that, with the numbers known.
+
+The logit gate on CUDA, commit c807b36, the limits as above:
+
+| | ocelotl | limit |
+|---|---|---|
+| mean KLD | 0.003285 | 0.006165 |
+| p99 KLD | 0.017555 | 0.031608 |
+| max KLD | 0.130585 | 0.210610 |
+| other top-1 than llama.cpp CPU | 295 | 426 (CUDA 387) |
+| of those, CPU's lead over 0.083 / 0.256 / 0.587 nats | 106 / 9 / 0 | 220 / 51 / 8 |
 
 Its tokenizer gives the ids of `llama-tokenize` for 345 texts, and its chat template the
 text of Python's Jinja2 for 16 conversations (`fixtures/tokenizer`, `fixtures/chat`).

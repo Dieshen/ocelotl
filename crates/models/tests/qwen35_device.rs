@@ -27,6 +27,10 @@ use ocelotl_models::qwen::{Qwen35DeviceModel, Qwen35Model};
 /// llama.cpp's limit for a backend against its CPU after a matrix product. For the real
 /// file. Like the next one, chosen before the first run.
 const MAX_NMSE: f64 = 5e-4;
+/// The same steps, held closer: a step that is 0.2% too large. Chosen after the first run,
+/// which was at most 4.4e-7 on CUDA, because the limit above did not see a 2% error in the
+/// DeltaNet's decay (3.4e-5) or in the scale of attention (4.4e-4).
+const MAX_CLOSE_NMSE: f64 = 4e-6;
 /// The tiny model's weights are f32, and nothing rounds: the limit its CPU run has
 /// against llama.cpp.
 const MAX_TINY_NMSE: f64 = 1e-6;
@@ -255,6 +259,7 @@ fn local_qwen35_layers_match_the_cpu() {
     let found = compare_layers(&cpu, &gpu, &mixed_text(576));
     kernels.print_peaks();
     judge(&found, MAX_NMSE);
+    judge(&found, MAX_CLOSE_NMSE);
 }
 
 #[test]
