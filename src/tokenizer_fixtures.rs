@@ -112,18 +112,43 @@ fn local_qwen2_gguf_tokenizer_matches_llama_tokenize() {
     );
 }
 
+const QWEN35: [&str; 3] = [
+    "llama_tokenize_b11606_qwen35_2b_q4_k_m.json",
+    "OCELOTL_QWEN35_GGUF_PATH",
+    "unsloth's Qwen3.5-2B-Q4_K_M.gguf",
+];
+
+#[test]
+#[ignore = "requires OCELOTL_QWEN35_GGUF_PATH, unsloth's Qwen3.5-2B-Q4_K_M.gguf"]
+fn local_qwen35_gguf_tokenizer_matches_llama_tokenize() {
+    let [fixture, var, what] = QWEN35;
+    assert_matches(fixture, var, what);
+}
+
+/// Qwen2's split is so near Qwen3.5's that only texts with combining marks tell.
+#[test]
+#[ignore = "requires OCELOTL_QWEN35_GGUF_PATH, unsloth's Qwen3.5-2B-Q4_K_M.gguf"]
+fn local_qwen35_vocabulary_through_the_qwen2_scheme_fails() {
+    let [fixture, var, what] = QWEN35;
+    assert_wrong_scheme_fails(fixture, var, what, "marks", "gpt2", "qwen2");
+}
+
 /// The dispatch itself: a vocabulary pushed through the other family's scheme
 /// must get the strings where the schemes differ wrong (or refuse to build).
-fn assert_wrong_scheme_fails(fixture: &str, var: &str, what: &str, model: &str, pre: &str) {
+fn assert_wrong_scheme_fails(
+    fixture: &str,
+    var: &str,
+    what: &str,
+    category: &str,
+    model: &str,
+    pre: &str,
+) {
     let (_, cases) = load_fixture(fixture);
     let differing: Vec<Case> = cases
         .into_iter()
-        .filter(|c| c.category == "scheme-differs")
+        .filter(|c| c.category == category)
         .collect();
-    assert!(
-        differing.len() >= 10,
-        "fixture keeps its scheme-differs cases"
-    );
+    assert!(differing.len() >= 10, "fixture keeps its {category} cases");
     let metadata = inspect_gguf_tokenizer(&env_path(var, what)).expect("metadata");
     let mut spec = gguf_tokenizer_spec_from_metadata(&metadata).expect("spec");
     spec.model = Some(model.to_string());
@@ -133,13 +158,13 @@ fn assert_wrong_scheme_fails(fixture: &str, var: &str, what: &str, model: &str, 
         Ok(tokenizer) => {
             let bad = mismatches(&tokenizer, &differing);
             eprintln!(
-                "{model}/{pre} on this vocabulary: {} of {} scheme-differs cases wrong",
+                "{model}/{pre} on this vocabulary: {} of {} {category} cases wrong",
                 bad.len(),
                 differing.len()
             );
             assert!(
                 !bad.is_empty(),
-                "the wrong scheme reproduced llama.cpp on every scheme-differs case: \
+                "the wrong scheme reproduced llama.cpp on every {category} case: \
                  the fixture cannot tell the schemes apart"
             );
         }
@@ -153,6 +178,7 @@ fn local_qwen2_vocabulary_through_the_sentencepiece_scheme_fails() {
         "llama_tokenize_b11606_qwen2_ggml_vocab.json",
         "OCELOTL_QWEN2_VOCAB_GGUF_PATH",
         "llama.cpp b11606 models/ggml-vocab-qwen2.gguf",
+        "scheme-differs",
         "gemma4",
         "gemma4",
     );
@@ -165,6 +191,7 @@ fn local_gemma4_vocabulary_through_the_qwen2_scheme_fails() {
         "llama_tokenize_b11606_gemma4_unsloth_q4_k_m.json",
         "OCELOTL_GEMMA4_GGUF_PATH",
         "the pinned gemma-4-E4B-it-Q4_K_M.gguf",
+        "scheme-differs",
         "gpt2",
         "qwen2",
     );

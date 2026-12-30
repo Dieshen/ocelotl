@@ -431,7 +431,8 @@ for the layer and final-logit harnesses, build `examples/debug` from the
 `-GreedyOnly` skips the perplexity runs and regenerates only the greedy
 reference (`fixtures/gemma4/greedy_cpu_q4_k_m.json` holds its CPU token ids).
 
-**Scoring ocelotl against it.** The opt-in tests in `src/gemma4.rs` read the
+**Scoring ocelotl against it.** The opt-in tests in `src/gemma4.rs` and
+`src/logit_gate.rs` read the
 CPU base file the script saves (`<WorkDir>/<model>.cpu-base.kld`):
 
 ```powershell
@@ -469,6 +470,18 @@ cargo test --release -p ocelotl --lib -- --ignored --nocapture local_confident_d
 It reads only the two llama.cpp base files, and checks that the CUDA top-1
 agreement it reads from the stored records matches the one llama.cpp printed.
 The greedy tests are a report and a smoke test, not gates.
+
+**Qwen3.5-2B** (`unsloth/Qwen3.5-2B-GGUF`, `Qwen3.5-2B-Q4_K_M.gguf`, SHA-256
+`aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223`) has the same gate and
+the same corpus. The variables are named `OCELOTL_QWEN35_*`, and its base file comes from
+the script's own `llama-perplexity` arguments on the CPU assets. It takes about 15 minutes
+on an i9-14900KF:
+
+```powershell
+$env:OCELOTL_QWEN35_GGUF_PATH="D:\path\to\Qwen3.5-2B-Q4_K_M.gguf"
+$env:OCELOTL_QWEN35_KLD_BASE_PATH="D:\scratch\qwen35-kld\cpu-base.kld"
+cargo test --release -p ocelotl --lib -- --ignored --nocapture local_qwen35_kld_against
+```
 
 **On the GPU.** The same gate, model and base files with the forward pass on the
 GPU, then the layer-by-layer comparison with the CPU. Each takes about a minute
