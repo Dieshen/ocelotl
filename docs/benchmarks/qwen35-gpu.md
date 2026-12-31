@@ -42,6 +42,14 @@ An RX 6600M at 00b237b, two runs each; on Vulkan in turns with llama.cpp:
 
 llama.cpp's prompts had about 44 s of steady work. Its ROCm build crashed at the start.
 
+372bbe8 takes the Q5_K layers into the signed bytes too. Prompts of 1,024, tokens a second:
+
+| | 00b237b | 372bbe8 | llama.cpp b13368 |
+|---|---|---|---|
+| Vulkan, in turns with 00b237b | 2,359 | 3,054 | |
+| Vulkan, in turns with llama.cpp | | 3,056 | 3,011 |
+| ROCm | 1,979 | 2,190 | |
+
 ## Where the time went at b28590e
 
 | a prompt of 1,024 | ms |

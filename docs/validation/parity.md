@@ -1549,6 +1549,10 @@ On an RX 6600M, commit 00b237b, in signed bytes:
 | other top-1 than llama.cpp CPU | 320 | 333 | 426 |
 | of those, over 0.083 / 0.256 / 0.587 nats | 125 / 10 / 0 | 128 / 9 / 0 | 220 / 51 / 8 |
 
+The same at 372bbe8, with the Q5_K layers in signed bytes too: Vulkan 0.004278 / 0.021977 /
+0.200033, 312 others, 126 / 12 / 0; ROCm 0.004251 / 0.021838 / 0.193173, 323 others,
+131 / 12 / 0. The max, one position of 8,176, is at 95% of its limit on Vulkan.
+
 Each rounded layer against the CPU doing the same rounding, written separately: worst 2.1e-4
 (`ffn_out-11`), limit 5e-4, chosen before the run. Weights 2% too small go over it.
 
