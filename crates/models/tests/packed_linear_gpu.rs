@@ -178,7 +178,14 @@ fn packed_weights_unpack_as_the_loader_dequantizes_them() {
 fn one_row_gives_the_products_of_the_weights() {
     let gpu = CubeClKernelBackend::new_gpu(0);
     // Outputs that fill cubes, and some that do not.
-    for (n, k) in [(80, 512), (80, 1024), (80, 2048), (24, 6144), (82, 2048)] {
+    for (n, k) in [
+        (80, 512),
+        (80, 1024),
+        (80, 2048),
+        (24, 6144),
+        (82, 2048),
+        (40, 2560),
+    ] {
         for (format, tensor_type, block, halves) in [
             (PackedFormat::Q4K, GgmlTensorType::Q4K, 144, &[0, 2][..]),
             (PackedFormat::Q5K, GgmlTensorType::Q5K, 176, &[0, 2]),

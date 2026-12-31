@@ -60,10 +60,11 @@ pub(super) fn run_packed_rows(
     } else {
         1
     };
-    // No more than leaves every thread of an output some of its weights.
+    // Only where the threads of an output get the same number of its weights: with some
+    // idle in the last round, 2560 -> 512 in Q6_K took 16% longer on ROCm.
     let units = in_features / weight.format.unit();
     let mut together = if rows == 1 { TOGETHER.min(outputs) } else { 1 };
-    while together > 1 && THREADS * together / outputs > units {
+    while together > 1 && units % (THREADS * together / outputs) != 0 {
         together /= 2;
     }
     let cubes = u32::try_from(out_features / outputs)
