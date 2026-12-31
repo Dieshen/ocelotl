@@ -69,8 +69,17 @@ fn experts_are_chosen_as_on_the_host() {
         (9, 70, 1),
     ] {
         let mut logits: Vec<f32> = data(rows * count, 3).iter().map(|x| x * 20.0).collect();
-        // Equals, and one row far below zero: what counts is the distance.
-        logits[1] = logits[count - 1];
+        // In every row the last one taken and the first one not taken are equal, so that
+        // only their places decide which of them is in.
+        if used < count {
+            for row in logits.chunks_exact_mut(count) {
+                let (order, _) = choose(row, count, count);
+                row[order[used]] = row[order[used - 1]];
+            }
+        } else {
+            logits[1] = logits[count - 1];
+        }
+        // And one row far below zero: what counts is the distance.
         logits[(rows - 1) * count..]
             .iter_mut()
             .for_each(|x| *x -= 500.0);
