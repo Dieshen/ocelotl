@@ -10,19 +10,16 @@
 //! by layer on the real weights, by `tests/gemma4_device_layers.rs`, and as a
 //! whole by the llama.cpp gate (docs/validation/parity.md).
 
-use ocelotl_kernels::cubecl_backend::{
-    DeviceQueue, Precision, Recording, TOP_GROUP, TextSpans, Turn, best_of, top_of,
-};
+use ocelotl_kernels::cubecl_backend::{DeviceQueue, Precision, Recording, TextSpans, Turn};
 use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::{CubeClKernelBackend, DeviceTensor};
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::gguf::device::{
-    HOST_CHUNK, HostRope, Projection, RopeTables, gather_logits, limit_queue, not_finite,
-    output_logits, packed_format, place_output, project, project_each, row_format, scaled_rows,
-    scaled_values, unsupported,
+    HOST_CHUNK, HostRope, Projection, RopeTables, Step, check_keep, gather_logits, limit_queue,
+    new_model_id, output_logits, packed_format, place_output, project, project_each, queue_logits,
+    read_best, read_top, row_format, scaled_rows, scaled_values, tops, unsupported,
 };
 
 /// Longest prompt one pass accepts. Attention holds `heads x rows x rows`
@@ -81,23 +78,8 @@ pub struct Gemma4DeviceCache {
     window_rope: HostRope,
     /// Everything that touches the cache runs here, whichever thread asks.
     queue: DeviceQueue,
-    step: Step,
+    step: Step<RecordedStep>,
 }
-
-/// How a cache takes a single token.
-enum Step {
-    /// Launch by launch.
-    Launched,
-    /// The same, to be recorded after this many more.
-    RecordAfter(usize),
-    Recorded(Box<RecordedStep>),
-    /// Launch by launch, because recording or replaying it failed.
-    Refused(String),
-}
-
-/// Single tokens a cache takes before the step is recorded, which costs about
-/// two more: a caller that asks for one token does not pay that.
-const LAUNCHED_STEPS: usize = 1;
 
 /// The launches from a token's inputs to its logits.
 struct RecordedStep {
@@ -142,17 +124,13 @@ impl Gemma4DeviceCache {
     /// for each cache, work of another thread fails if its queue shares a device
     /// stream with this one's ([`CubeClKernelBackend::record`]).
     pub fn record_steps(mut self) -> Self {
-        self.step = Step::RecordAfter(LAUNCHED_STEPS);
+        self.step = Step::to_be_recorded();
         self
     }
 
     /// Whether single tokens are replayed by now, or why they cannot be.
     pub fn replays_steps(&self) -> std::result::Result<bool, &str> {
-        match &self.step {
-            Step::Launched | Step::RecordAfter(_) => Ok(false),
-            Step::Recorded(_) => Ok(true),
-            Step::Refused(error) => Err(error),
-        }
+        self.step.replays()
     }
 
     /// Forget everything after the first `len` tokens.
@@ -206,8 +184,6 @@ pub struct Gemma4DeviceModel {
     output_norm: DeviceTensor,
     lm_head: Vec<Projection>,
 }
-
-static MODELS_PLACED: AtomicU64 = AtomicU64::new(0);
 
 impl std::fmt::Debug for Gemma4DeviceModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -347,7 +323,7 @@ impl Gemma4DeviceModel {
         row_format(&per_layer_token_embd_rows)?;
         let last_owner = layers.iter().rposition(|layer| layer.kv_source.is_none());
         Ok(Self {
-            id: MODELS_PLACED.fetch_add(1, Ordering::Relaxed),
+            id: new_model_id(),
             first_borrower: last_owner.map_or(0, |index| index + 1),
             token_embd_rows,
             per_layer_token_embd_rows,
@@ -486,7 +462,7 @@ impl Gemma4DeviceModel {
             tokens,
             |step| self.read_top(&step.tops),
             |hidden| {
-                let tops = self.tops(&self.queue_logits(hidden)?)?;
+                let tops = tops(&self.backend, &self.queue_logits(hidden)?)?;
                 self.read_top(&tops)
             },
         )
@@ -494,7 +470,7 @@ impl Gemma4DeviceModel {
 
     /// [`Self::extend`], but only the `keep` tokens with the largest logits, and those
     /// logits: the largest first, and of equals the first. The device finds them, for
-    /// a sampler that looks at no others. `keep` is 1 to [`TOP_GROUP`].
+    /// a sampler that looks at no others. `keep` is 1 to 1,024.
     pub fn extend_best(
         &self,
         cache: &mut Gemma4DeviceCache,
@@ -502,12 +478,7 @@ impl Gemma4DeviceModel {
         keep: usize,
     ) -> Result<Vec<(TokenId, f32)>> {
         // Before the cache takes the tokens.
-        if keep == 0 || keep > TOP_GROUP {
-            return Err(OcelotlError::InvalidRequest(InvalidRequestError {
-                field: "keep".to_string(),
-                message: format!("{keep} tokens, of 1 to {TOP_GROUP}"),
-            }));
-        }
+        check_keep(keep)?;
         self.extend_with(
             cache,
             tokens,
@@ -601,7 +572,7 @@ impl Gemma4DeviceModel {
                 self.layer(index, &hidden, &prompt, kv, &mut |_, _| Ok(()))?;
             }
             let logits = self.queue_logits(&hidden)?;
-            let tops = self.tops(&logits)?;
+            let tops = tops(b, &logits)?;
             Ok((logits, tops))
         })?;
         Ok(RecordedStep {
@@ -970,45 +941,22 @@ impl Gemma4DeviceModel {
     /// Every part of the logits of one row, on the device and before the cap.
     fn queue_logits(&self, hidden: &DeviceTensor) -> Result<Vec<DeviceTensor>> {
         let normed = self.output_normed(hidden, 1)?;
-        self.lm_head
-            .iter()
-            .map(|part| project(&self.backend, &normed, 1, part))
-            .collect()
-    }
-
-    /// The largest of each group of those logits.
-    fn tops(&self, logits: &[DeviceTensor]) -> Result<Vec<DeviceTensor>> {
-        logits
-            .iter()
-            .map(|part| self.backend.group_tops_d(part))
-            .collect()
+        queue_logits(&self.backend, &self.lm_head, &normed)
     }
 
     /// The largest logit of a row, from its `tops`. The cap comes after: it keeps
     /// the order, and rounding only ever makes equals of two.
     fn read_top(&self, tops: &[DeviceTensor]) -> Result<(TokenId, f32)> {
-        let mut groups = Vec::new();
-        self.backend
-            .read_each_d(tops, |_, part| groups.extend_from_slice(part))?;
-        let (at, logit) = top_of(&groups).ok_or_else(not_finite)?;
-        Ok((TokenId(at as u32), self.capped(logit)))
+        let (token, logit) = read_top(&self.backend, tops)?;
+        Ok((token, self.capped(logit)))
     }
 
     /// The `keep` largest logits of a row, from all of them on the device. Capped
     /// after, as in [`Self::read_top`].
     fn read_best(&self, logits: &[DeviceTensor], keep: usize) -> Result<Vec<(TokenId, f32)>> {
-        let bests = logits
-            .iter()
-            .map(|part| self.backend.group_bests_d(part, keep))
-            .collect::<Result<Vec<_>>>()?;
-        let mut groups = Vec::new();
-        self.backend
-            .read_each_d(&bests, |_, part| groups.extend_from_slice(part))?;
-        let best = best_of(&groups, keep).ok_or_else(not_finite)?;
-        Ok(best
-            .into_iter()
-            .map(|(at, logit)| (TokenId(at as u32), self.capped(logit)))
-            .collect())
+        let best = read_best(&self.backend, logits, keep)?;
+        let capped = |(token, logit)| (token, self.capped(logit));
+        Ok(best.into_iter().map(capped).collect())
     }
 
     fn capped(&self, logit: f32) -> f32 {
