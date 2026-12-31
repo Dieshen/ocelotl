@@ -279,6 +279,11 @@ fn rounded_weights_are_within_half_a_step() {
             blocks(count, 144, &[0, 2], 5),
         ),
         (
+            PackedFormat::Q5K,
+            GgmlTensorType::Q5K,
+            blocks(count, 176, &[0, 2], 7),
+        ),
+        (
             PackedFormat::Q6K,
             GgmlTensorType::Q6K,
             blocks(count, 210, &[208], 6),

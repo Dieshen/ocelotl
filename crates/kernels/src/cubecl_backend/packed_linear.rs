@@ -55,6 +55,16 @@ impl PackedFormat {
         }
     }
 
+    /// Bits of a weight, for the formats whose products can run in signed bytes.
+    fn rounded_bits(self) -> Option<usize> {
+        match self {
+            Self::Q4K => Some(4),
+            Self::Q5K => Some(5),
+            Self::Q6K => Some(6),
+            Self::Q8_0 => None,
+        }
+    }
+
     /// `DeviceLinear::kind` of a weight placed in this format.
     pub fn kind(self) -> &'static str {
         match self {
@@ -127,8 +137,7 @@ impl CubeClKernelBackend {
     /// rows may round it and its inputs to signed bytes. That is faster on CUDA,
     /// and with the integer dot instruction on Vulkan and ROCm devices without
     /// tensor cores. [`Self::rounds_inputs`] tells whether this one's do.
-    /// Elsewhere, for other formats than Q4_K and Q6_K, and on a backend
-    /// `without_cmma`, it is placed as ever.
+    /// Elsewhere, for Q8_0, and on a backend `without_cmma`, it is placed as ever.
     pub fn place_rounded_linear(
         &self,
         format: PackedFormat,
@@ -137,10 +146,8 @@ impl CubeClKernelBackend {
         in_features: usize,
     ) -> Result<DeviceLinear> {
         let placed = self.place_packed_linear(format, data, out_features, in_features)?;
-        let six = match format {
-            PackedFormat::Q4K => false,
-            PackedFormat::Q6K => true,
-            PackedFormat::Q5K | PackedFormat::Q8_0 => return Ok(placed),
+        let Some(bits) = format.rounded_bits() else {
+            return Ok(placed);
         };
         let weight: &PackedWeight = placed.backend_data().expect("just placed");
         let tensor_cores = int8_linear::fits(&weight.client, out_features, in_features);
@@ -159,7 +166,7 @@ impl CubeClKernelBackend {
                 &weight.client,
                 data,
                 blocks,
-                six,
+                bits,
             )?),
             ..*weight
         };
@@ -449,6 +456,7 @@ fn run_rounded(
     out: &WgpuDeviceBuffer,
 ) -> Result<()> {
     let scales = weight.block_scales.clone().expect("a rounded weight");
+    let bits = weight.format.rounded_bits().expect("a rounded weight");
     let client = &weight.client;
     let tensor_cores = int8_linear::fits(client, width, k);
     let group = if tensor_cores {
@@ -465,7 +473,7 @@ fn run_rounded(
         (weight.handle.clone(), weight.words),
         scales,
         width * k / WEIGHT_BLOCK,
-        weight.format == PackedFormat::Q6K,
+        bits,
     )?;
     let shape = (rows, k, width);
     out.set_handle(if tensor_cores {

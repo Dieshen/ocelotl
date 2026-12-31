@@ -26,7 +26,7 @@ const INNER: usize = 32;
 /// 32 (mean KL divergence 0.1305 and 0.1302, llama.cpp 0.1328), for half of the
 /// conversions; 128 is not (0.1345).
 pub(super) const GROUP: usize = 2 * INNER;
-/// Weights that share a scale: those of a Q4_K or Q6_K block.
+/// Weights that share a scale: those of a Q4_K, Q5_K or Q6_K block.
 pub(super) const WEIGHT_BLOCK: usize = 256;
 /// Bytes per vector load.
 const BYTES: usize = 16;
@@ -72,17 +72,17 @@ pub(super) fn fits(client: &Client, out_features: usize, in_features: usize) -> 
         })
 }
 
-/// Weights `4 * word..` and the next three of block `block`: a Q6_K one with
-/// `six`, else a Q4_K one. The formats are `packed_linear`'s.
+/// Weights `4 * word..` and the next three of block `block`, of Q4_K, Q5_K or Q6_K by
+/// its `bits`. The formats are `packed_linear`'s.
 #[cube]
 fn four_weights<N: Size>(
     data: &[u32],
     block: usize,
     word: usize,
-    #[comptime] six: bool,
+    #[comptime] bits: usize,
 ) -> Vector<f32, N> {
     let mut values = Vector::<f32, N>::new(0.0);
-    if six {
+    if comptime!(bits == 6) {
         let base = block * 210;
         let byte = word % 8 * 4;
         let half = word / 32;
@@ -99,13 +99,22 @@ fn four_weights<N: Size>(
             values.insert(lane, scale * (f32::cast_from(quant) - 32.0));
         }
     } else {
-        let base = block * 36;
+        let fifth = comptime!(bits == 5);
+        let (words, nibbles) = comptime!(if fifth { (44usize, 12usize) } else { (36, 4) });
+        let base = block * words;
         let group = (word / 8) as u32;
         let (scale, min) = group_scale_and_min(data, base, group);
-        let packed = data[base + 4 + word / 16 * 8 + word % 8] >> (group % 2 * 4);
+        let packed = data[base + nibbles + word / 16 * 8 + word % 8] >> (group % 2 * 4);
+        let mut fifths = 0u32;
+        if fifth {
+            fifths = data[base + 4 + word % 8] >> group;
+        }
         #[unroll]
         for lane in 0..4usize {
-            let quant = byte_of(packed, lane as u32) & 0x0f;
+            let mut quant = byte_of(packed, lane as u32) & 0x0f;
+            if fifth {
+                quant |= (byte_of(fifths, lane as u32) & 1) << 4;
+            }
             values.insert(lane, scale * f32::cast_from(quant) - min);
         }
     }
@@ -114,12 +123,12 @@ fn four_weights<N: Size>(
 
 /// The scale of each block. Never zero: [`carry`] divides by it.
 #[cube(launch_unchecked)]
-fn weight_scales_kernel<N: Size>(data: &[u32], scales: &mut [f32], #[comptime] six: bool) {
+fn weight_scales_kernel<N: Size>(data: &[u32], scales: &mut [f32], #[comptime] bits: usize) {
     let block = ABSOLUTE_POS;
     if block < scales.len() {
         let mut most = Vector::<f32, N>::new(1e-30);
         for word in 0..WEIGHT_BLOCK / 4 {
-            most = most.max(four_weights::<N>(data, block, word, six).abs());
+            most = most.max(four_weights::<N>(data, block, word, bits).abs());
         }
         let low = most.extract(0usize).max(most.extract(1usize));
         let high = most.extract(2usize).max(most.extract(3usize));
@@ -133,7 +142,7 @@ fn weight_bytes_kernel<N: Size>(
     scales: &[f32],
     bytes: &mut [Vector<u32, N>],
     vectors: usize,
-    #[comptime] six: bool,
+    #[comptime] bits: usize,
 ) {
     let at = ABSOLUTE_POS;
     if at < vectors {
@@ -143,7 +152,7 @@ fn weight_bytes_kernel<N: Size>(
         #[unroll]
         for word in 0..4usize {
             let first = at % (WEIGHT_BLOCK / BYTES) * 4 + word;
-            let four = four_weights::<N>(data, block, first, six) * inverse;
+            let four = four_weights::<N>(data, block, first, bits) * inverse;
             let mut bits = 0u32;
             #[unroll]
             for lane in 0..4usize {
@@ -357,12 +366,12 @@ fn carry<P: Size>(w_scales: &[f32], at: usize, blocks: usize) -> Vector<f32, P> 
     ratio
 }
 
-/// One scale for each of `blocks` packed blocks, Q6_K with `six`, else Q4_K.
+/// One scale for each of `blocks` packed blocks of Q4_K, Q5_K or Q6_K, by its `bits`.
 pub(super) fn weight_scales(
     client: &Client,
     (data, words): (Handle, usize),
     blocks: usize,
-    six: bool,
+    bits: usize,
 ) -> Result<Handle> {
     let scales = client.empty(blocks * size_of::<f32>());
     // SAFETY: the caller checked that `data` holds `blocks` blocks.
@@ -374,7 +383,7 @@ pub(super) fn weight_scales(
             4,
             BufferArg::from_raw_parts(data, words),
             BufferArg::from_raw_parts(scales.clone(), blocks),
-            six,
+            bits,
         );
     }
     Ok(scales)
@@ -386,7 +395,7 @@ pub(super) fn weight_bytes(
     (data, words): (Handle, usize),
     scales: Handle,
     blocks: usize,
-    six: bool,
+    bits: usize,
 ) -> Result<Rounded> {
     let vectors = blocks * (WEIGHT_BLOCK / BYTES);
     let bytes = client.empty(blocks * WEIGHT_BLOCK);
@@ -401,7 +410,7 @@ pub(super) fn weight_bytes(
             BufferArg::from_raw_parts(scales.clone(), blocks),
             BufferArg::from_raw_parts(bytes.clone(), vectors * 4),
             vectors,
-            six,
+            bits,
         );
     }
     Ok(Rounded {

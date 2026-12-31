@@ -22,7 +22,7 @@ use rayon::prelude::*;
 pub struct ExactLinears {
     cpu: CpuKernelBackend,
     peaks: Mutex<BTreeMap<(usize, usize), f32>>,
-    /// Round Q4_K and Q6_K layers as the GPU does for a prompt.
+    /// Round the layers in K-quants as the GPU does for a prompt.
     rounds: bool,
 }
 
@@ -93,9 +93,7 @@ impl ExactLinears {
             data: data.to_vec(),
         })?;
         // The output matrix, wider than any layer's, is not rounded.
-        let rounds = self.rounds
-            && outputs < 100_000
-            && matches!(tensor_type, GgmlTensorType::Q4K | GgmlTensorType::Q6K);
+        let rounds = self.rounds && outputs < 100_000 && tensor_type != GgmlTensorType::Q8_0;
         let mut x = x.to_vec();
         if rounds {
             round_to_bytes(&mut x, INPUT_GROUP);
