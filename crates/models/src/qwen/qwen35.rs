@@ -1,6 +1,7 @@
 //! The text model of a `qwen35` GGUF: Qwen3.5's dense sizes, Qwen3.6-27B and
-//! Qwen3.8-27B. (`qwen3_5` is another thing: the Hugging Face settings of the variant
-//! with experts, which it recognizes and refuses.)
+//! Qwen3.8-27B; and of a `qwen35moe`, their 35B-A3B, whose layers have experts.
+//! (`qwen3_5` is another thing: the Hugging Face settings of the variant with experts,
+//! which it recognizes and refuses.)
 //!
 //! Most layers mix tokens with a gated DeltaNet ([`ocelotl_kernels::delta_net`]), which
 //! keeps a matrix a head whatever the length of the text; every fourth has ordinary
@@ -30,16 +31,36 @@ use crate::gguf::{
 #[cfg(feature = "_gpu")]
 pub mod device;
 
-const ARCHITECTURE: &str = "qwen35";
+const DENSE: &str = "qwen35";
+const EXPERTS: &str = "qwen35moe";
 
-/// What the `qwen35.*` settings of a GGUF say.
+/// What a layer does to each token alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedForward {
+    /// One SwiGLU of this width.
+    Dense(usize),
+    Experts(ExpertsShape),
+}
+
+/// Many SwiGLUs of which a token takes a few, and one more that every token takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpertsShape {
+    pub count: usize,
+    /// How many of them a token takes.
+    pub used: usize,
+    /// Of each of them.
+    pub width: usize,
+    pub shared_width: usize,
+}
+
+/// What the `qwen35.*` or `qwen35moe.*` settings of a GGUF say.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen35Config {
     pub context_length: usize,
     /// Layers of the text model, without those that guess tokens ahead.
     pub layers: usize,
     pub embedding_length: usize,
-    pub feed_forward_length: usize,
+    pub feed_forward: FeedForward,
     pub heads: usize,
     pub kv_heads: usize,
     pub head_width: usize,
@@ -62,27 +83,27 @@ impl TryFrom<&GgufManifest> for Qwen35Config {
 
     fn try_from(m: &GgufManifest) -> Result<Self> {
         let architecture = metadata_string(m, "general.architecture")?;
-        if architecture != ARCHITECTURE {
-            let message = format!("must be {ARCHITECTURE}, got {architecture}");
+        let arch = architecture.as_str();
+        if ![DENSE, EXPERTS].contains(&arch) {
+            let message = format!("must be {DENSE} or {EXPERTS}, got {architecture}");
             return Err(invalid("general.architecture", &message));
         }
         let size = |key: &str| {
-            let key = format!("{ARCHITECTURE}.{key}");
+            let key = format!("{arch}.{key}");
             let value = required_usize(m, &key)?;
             validate_positive(&key, value)?;
             Ok::<_, OcelotlError>(value)
         };
         let real = |key: &str| {
-            let key = format!("{ARCHITECTURE}.{key}");
+            let key = format!("{arch}.{key}");
             let value = required_f32(m, &key)?;
             validate_finite_positive(&key, value)?;
             Ok::<_, OcelotlError>(value)
         };
-        let refuse =
-            |key: &str, message: String| Err(invalid(&format!("{ARCHITECTURE}.{key}"), &message));
+        let refuse = |key: &str, message: String| Err(invalid(&format!("{arch}.{key}"), &message));
 
         let blocks = size("block_count")?;
-        let ahead = optional_usize(m, "qwen35.nextn_predict_layers")?.unwrap_or(0);
+        let ahead = optional_usize(m, &format!("{arch}.nextn_predict_layers"))?.unwrap_or(0);
         if ahead >= blocks {
             return refuse(
                 "nextn_predict_layers",
@@ -90,15 +111,17 @@ impl TryFrom<&GgufManifest> for Qwen35Config {
             );
         }
         let layers = blocks - ahead;
-        let recurrent = match optional_bool_array(m, "qwen35.attention.recurrent_layers")? {
+        let recurrent = match optional_bool_array(m, &format!("{arch}.attention.recurrent_layers"))?
+        {
             Some(all) if all.len() >= layers => all[..layers].to_vec(),
             Some(all) => {
                 let message = format!("{} entries for {layers} layers", all.len());
                 return refuse("attention.recurrent_layers", message);
             }
             None => {
-                let every = optional_usize(m, "qwen35.full_attention_interval")?.unwrap_or(4);
-                validate_positive("qwen35.full_attention_interval", every)?;
+                let key = format!("{arch}.full_attention_interval");
+                let every = optional_usize(m, &key)?.unwrap_or(4);
+                validate_positive(&key, every)?;
                 (1..=layers).map(|n| n % every != 0).collect()
             }
         };
@@ -120,12 +143,12 @@ impl TryFrom<&GgufManifest> for Qwen35Config {
             let message = format!("{rope_width} of the {head_width} values of a head");
             return refuse("rope.dimension_count", message);
         }
-        if let Some(scaling) = optional_string(m, "qwen35.rope.scaling.type") {
+        if let Some(scaling) = optional_string(m, &format!("{arch}.rope.scaling.type")) {
             if scaling != "none" {
                 return refuse("rope.scaling.type", format!("{scaling} is not supported"));
             }
         }
-        if !text_turns_as_one(rope_sections(m)?, rope_width / 2) {
+        if !text_turns_as_one(rope_sections(m, arch)?, rope_width / 2) {
             let message = "a text's position would not reach every value".to_string();
             return refuse("rope.dimension_sections", message);
         }
@@ -142,6 +165,27 @@ impl TryFrom<&GgufManifest> for Qwen35Config {
             return refuse("ssm.inner_size", format!("does not fit {delta:?}"));
         }
 
+        let feed_forward = if arch == DENSE {
+            FeedForward::Dense(size("feed_forward_length")?)
+        } else {
+            let shape = ExpertsShape {
+                count: size("expert_count")?,
+                used: size("expert_used_count")?,
+                width: size("expert_feed_forward_length")?,
+                shared_width: size("expert_shared_feed_forward_length")?,
+            };
+            if shape.used > shape.count {
+                return refuse("expert_used_count", format!("{shape:?} is not a shape"));
+            }
+            // Read by llama.cpp, and in none of these models.
+            for key in ["expert_weights_scale", "expert_group_count"] {
+                if m.metadata_value(&format!("{arch}.{key}")).is_some() {
+                    return refuse(key, "is not supported".to_string());
+                }
+            }
+            FeedForward::Experts(shape)
+        };
+
         let embedding_length = size("embedding_length")?;
         let table = m.tensors.iter().find(|t| t.name == "token_embd.weight");
         let vocab = match table.map(|t| t.shape.as_slice()) {
@@ -155,7 +199,7 @@ impl TryFrom<&GgufManifest> for Qwen35Config {
             context_length: size("context_length")?,
             layers,
             embedding_length,
-            feed_forward_length: size("feed_forward_length")?,
+            feed_forward,
             heads,
             kv_heads,
             head_width,
@@ -207,8 +251,8 @@ fn refused(field: &str, message: String) -> OcelotlError {
     })
 }
 
-fn rope_sections(m: &GgufManifest) -> Result<[usize; 4]> {
-    let key = "qwen35.rope.dimension_sections";
+fn rope_sections(m: &GgufManifest, arch: &str) -> Result<[usize; 4]> {
+    let key = &format!("{arch}.rope.dimension_sections");
     let refuse = |got: String| invalid(key, &format!("must be four counts, got {got}"));
     match m.metadata_value(key) {
         Some(GgufMetadataValue::I32Array(values)) => {
@@ -234,27 +278,42 @@ fn text_turns_as_one(sections: [usize; 4], pairs: usize) -> bool {
 
 /// Every tensor of the text model, by what it is used for. The loader, and the check
 /// that the file has no others, both go by these names.
-fn matrix(name: String, inputs: usize, outputs: usize) -> (String, [usize; 2]) {
-    (name + ".weight", [inputs, outputs])
+fn matrix(name: String, inputs: usize, outputs: usize) -> (String, Vec<usize>) {
+    (name + ".weight", vec![inputs, outputs])
 }
 
 struct LayerNames {
-    matrices: Vec<(String, [usize; 2])>,
+    matrices: Vec<(String, Vec<usize>)>,
     vectors: Vec<(String, Vec<usize>)>,
 }
 
 fn layer_names(cfg: &Qwen35Config, layer: usize) -> LayerNames {
     let name = |suffix: &str| format!("blk.{layer}.{suffix}");
-    let (h, f) = (cfg.embedding_length, cfg.feed_forward_length);
-    let mut matrices = vec![
-        matrix(name("ffn_gate"), h, f),
-        matrix(name("ffn_up"), h, f),
-        matrix(name("ffn_down"), f, h),
-    ];
+    let h = cfg.embedding_length;
     let mut vectors = vec![
         (name("attn_norm.weight"), vec![h]),
         (name("post_attention_norm.weight"), vec![h]),
     ];
+    let swiglu = |kind: &str, f| {
+        [
+            matrix(name(&format!("ffn_gate{kind}")), h, f),
+            matrix(name(&format!("ffn_up{kind}")), h, f),
+            matrix(name(&format!("ffn_down{kind}")), f, h),
+        ]
+    };
+    let mut matrices = Vec::new();
+    match cfg.feed_forward {
+        FeedForward::Dense(width) => matrices.extend(swiglu("", width)),
+        FeedForward::Experts(e) => {
+            matrices.push(matrix(name("ffn_gate_inp"), h, e.count));
+            matrices.extend(swiglu("_exps", e.width).map(|(name, mut shape)| {
+                shape.push(e.count);
+                (name, shape)
+            }));
+            matrices.extend(swiglu("_shexp", e.shared_width));
+            vectors.push((name("ffn_gate_inp_shexp.weight"), vec![h]));
+        }
+    }
     if cfg.recurrent[layer] {
         let (channels, heads) = (cfg.delta_channels(), cfg.delta.value_heads);
         matrices.extend([
@@ -318,14 +377,37 @@ enum Mixer {
     Attention(AttentionWeights),
 }
 
+/// `down(silu(gate x) * up x)`, or several of them in one, their outputs one after the
+/// other.
+#[derive(Debug)]
+struct SwiGlu {
+    gate: GgufMatrix,
+    up: GgufMatrix,
+    down: GgufMatrix,
+}
+
+#[derive(Debug)]
+struct ExpertWeights {
+    /// How much each expert has to say of a token, before a softmax.
+    choice: GgufMatrix,
+    experts: SwiGlu,
+    shared: SwiGlu,
+    /// Its product with a token, through a sigmoid, scales the shared one.
+    shared_gate: Vec<f32>,
+}
+
+#[derive(Debug)]
+enum FeedForwardWeights {
+    Dense(Box<SwiGlu>),
+    Experts(Box<ExpertWeights>),
+}
+
 #[derive(Debug)]
 struct Layer {
     norm: Vec<f32>,
     mixer: Mixer,
     ffn_norm: Vec<f32>,
-    ffn_gate: GgufMatrix,
-    ffn_up: GgufMatrix,
-    ffn_down: GgufMatrix,
+    feed_forward: FeedForwardWeights,
 }
 
 /// What the layers keep of the text so far. A DeltaNet's part can't be cut back to an
@@ -401,8 +483,23 @@ impl Qwen35Model {
         let output_norm = v();
         let layers = (cfg.recurrent.iter())
             .map(|&recurrent| {
-                let (ffn_gate, ffn_up, ffn_down) = (m(), m(), m());
                 let (norm, ffn_norm) = (v(), v());
+                let swiglu = |m: &mut dyn FnMut() -> GgufMatrix| SwiGlu {
+                    gate: m(),
+                    up: m(),
+                    down: m(),
+                };
+                let feed_forward = match cfg.feed_forward {
+                    FeedForward::Dense(_) => FeedForwardWeights::Dense(Box::new(swiglu(&mut m))),
+                    FeedForward::Experts(_) => {
+                        FeedForwardWeights::Experts(Box::new(ExpertWeights {
+                            choice: m(),
+                            experts: swiglu(&mut m),
+                            shared: swiglu(&mut m),
+                            shared_gate: v(),
+                        }))
+                    }
+                };
                 let mixer = if recurrent {
                     Mixer::Delta(DeltaWeights {
                         qkv: m(),
@@ -429,9 +526,7 @@ impl Qwen35Model {
                     norm,
                     mixer,
                     ffn_norm,
-                    ffn_gate,
-                    ffn_up,
-                    ffn_down,
+                    feed_forward,
                 }
             })
             .collect();
@@ -549,7 +644,10 @@ impl Qwen35Model {
         see("attn_residual", hidden);
         let x = self.norm(hidden, &layer.ffn_norm)?;
         see("attn_post_norm", &x);
-        let out = self.feed_forward(layer, &x, rows)?;
+        let out = match &layer.feed_forward {
+            FeedForwardWeights::Dense(w) => self.swiglu(w, &x, rows, None)?,
+            FeedForwardWeights::Experts(w) => self.experts(w, &x, rows, &mut see)?,
+        };
         see("ffn_out", &out);
         add(hidden, &out);
         see("l_out", hidden);
@@ -577,12 +675,88 @@ impl Qwen35Model {
         Ok(out)
     }
 
-    fn feed_forward(&self, layer: &Layer, x: &[f32], rows: usize) -> Result<Vec<f32>> {
+    /// `w` on `rows` rows of `x`; with several SwiGLUs in it, the `at`th of `count`.
+    fn swiglu(
+        &self,
+        w: &SwiGlu,
+        x: &[f32],
+        rows: usize,
+        one_of: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
         let kernels = self.kernels.as_ref();
-        let mut gate = layer.ffn_gate.project(kernels, x, rows)?;
+        let (at, count) = one_of.unwrap_or((0, 1));
+        let part = |matrix: &GgufMatrix| {
+            let outputs = matrix.output_features() / count;
+            at * outputs..(at + 1) * outputs
+        };
+        let mut gate = w.gate.project_to(kernels, x, rows, part(&w.gate))?;
         silu_inplace(&mut gate);
-        multiply(&mut gate, &layer.ffn_up.project(kernels, x, rows)?);
-        layer.ffn_down.project(kernels, &gate, rows)
+        multiply(&mut gate, &w.up.project_to(kernels, x, rows, part(&w.up))?);
+        w.down.project_to(kernels, &gate, rows, part(&w.down))
+    }
+
+    /// Each token through the few experts that have most to say of it, weighed by how
+    /// much, and through the shared one.
+    fn experts(
+        &self,
+        w: &ExpertWeights,
+        x: &[f32],
+        rows: usize,
+        see: Observer<'_>,
+    ) -> Result<Vec<f32>> {
+        let FeedForward::Experts(shape) = self.config.feed_forward else {
+            unreachable!("the weights are those of the settings");
+        };
+        let h = self.config.embedding_length;
+        let mut shares = w.choice.project(self.kernels.as_ref(), x, rows)?;
+        see("ffn_moe_logits", &shares);
+        shares.chunks_exact_mut(shape.count).for_each(softmax);
+        see("ffn_moe_probs", &shares);
+        // For each token its experts, the one with most to say first, and their shares.
+        let chosen: Vec<(usize, f32)> = shares
+            .chunks_exact(shape.count)
+            .flat_map(|shares| choose(shares, shape.used))
+            .collect();
+        let kept: Vec<f32> = chosen.iter().map(|(_, share)| *share).collect();
+        see("ffn_moe_weights_norm", &kept);
+
+        // An expert takes all its tokens at once. What it makes of them is put aside, and
+        // added up in the order of each token's choice, as ggml does.
+        let mut made = vec![0.0; chosen.len() * h];
+        for expert in 0..shape.count {
+            let places = chosen.iter().enumerate();
+            let places = places.filter(|(_, (chosen, _))| *chosen == expert);
+            let places: Vec<usize> = places.map(|(place, _)| place).collect();
+            if places.is_empty() {
+                continue;
+            }
+            let tokens = places.iter().map(|place| place / shape.used);
+            let x: Vec<f32> = tokens.flat_map(|t| &x[t * h..][..h]).copied().collect();
+            let one = Some((expert, shape.count));
+            let out = self.swiglu(&w.experts, &x, places.len(), one)?;
+            for (place, out) in places.iter().zip(out.chunks_exact(h)) {
+                made[place * h..][..h].copy_from_slice(out);
+            }
+        }
+        let mut out = vec![0.0; rows * h];
+        for (place, (made, (_, share))) in made.chunks_exact(h).zip(&chosen).enumerate() {
+            let out = &mut out[place / shape.used * h..][..h];
+            for (out, made) in out.iter_mut().zip(made) {
+                *out += made * share;
+            }
+        }
+        see("ffn_moe_out", &out);
+
+        let mut shared = self.swiglu(&w.shared, x, rows, None)?;
+        see("ffn_shexp", &shared);
+        for (shared, x) in shared.chunks_exact_mut(h).zip(x.chunks_exact(h)) {
+            let gate: f32 = x.iter().zip(&w.shared_gate).map(|(x, w)| x * w).sum();
+            let gate = sigmoid(gate);
+            shared.iter_mut().for_each(|x| *x *= gate);
+        }
+        see("ffn_shexp_gated", &shared);
+        add(&mut out, &shared);
+        Ok(out)
     }
 
     fn delta(
@@ -763,6 +937,24 @@ fn softplus(x: f32) -> f32 {
     if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
 }
 
+fn softmax(x: &mut [f32]) {
+    let most = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    x.iter_mut().for_each(|x| *x = (*x - most).exp());
+    let sum: f64 = x.iter().map(|x| f64::from(*x)).sum();
+    x.iter_mut().for_each(|x| *x = (f64::from(*x) / sum) as f32);
+}
+
+/// The `used` largest of `shares`, the first of equals first, scaled so that they add up
+/// to one. ggml's least sum, below which it divides by that instead, is a half's smallest.
+fn choose(shares: &[f32], used: usize) -> Vec<(usize, f32)> {
+    let mut order: Vec<usize> = (0..shares.len()).collect();
+    order.sort_by(|&a, &b| shares[b].total_cmp(&shares[a]));
+    order.truncate(used);
+    let sum: f32 = order.iter().map(|&at| shares[at]).sum();
+    let sum = sum.max(6.103_515_6e-5);
+    order.into_iter().map(|at| (at, shares[at] / sum)).collect()
+}
+
 fn add(x: &mut [f32], y: &[f32]) {
     x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
 }
@@ -777,12 +969,19 @@ mod tests {
     use ocelotl_loader::{GgufMetadataEntry, GgufTensorEntry};
 
     fn manifest() -> GgufManifest {
-        let file = "../../fixtures/qwen35/tiny/model.gguf";
+        manifest_of("tiny")
+    }
+
+    fn manifest_of(folder: &str) -> GgufManifest {
+        let file = format!("../../fixtures/qwen35/{folder}/model.gguf");
         inspect_gguf(&Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap()
     }
 
     fn with(key: &str, value: GgufMetadataValue) -> Result<Qwen35Config> {
-        let mut m = manifest();
+        changed(manifest(), key, value)
+    }
+
+    fn changed(mut m: GgufManifest, key: &str, value: GgufMetadataValue) -> Result<Qwen35Config> {
         m.metadata.retain(|entry| entry.key != key);
         let key = key.to_string();
         m.metadata.push(GgufMetadataEntry { key, value });
@@ -796,7 +995,7 @@ mod tests {
             context_length: 256,
             layers: 5,
             embedding_length: 16,
-            feed_forward_length: 24,
+            feed_forward: FeedForward::Dense(24),
             heads: 4,
             kv_heads: 2,
             head_width: 12,
@@ -845,6 +1044,7 @@ mod tests {
         use GgufMetadataValue::{I32Array, String, U32};
         for (key, value) in [
             ("general.architecture", String("qwen35moe".into())),
+            ("general.architecture", String("qwen4exp".into())),
             ("qwen35.attention.head_count", U32(3)),
             ("qwen35.attention.value_length", U32(8)),
             ("qwen35.rope.dimension_count", U32(14)),
@@ -863,6 +1063,51 @@ mod tests {
         ] {
             assert!(with(key, value.clone()).is_err(), "{key} = {value:?}");
         }
+    }
+
+    #[test]
+    fn expert_settings_that_do_not_fit_are_refused() {
+        use GgufMetadataValue::{F32, U32};
+        let with = |key: &str, value| {
+            let key = format!("qwen35moe.{key}");
+            changed(manifest_of("tiny_experts"), &key, value)
+        };
+        // As it is, and with as many experts used as there are.
+        with("expert_used_count", U32(2)).unwrap();
+        with("expert_used_count", U32(6)).unwrap();
+        for (key, value) in [
+            ("expert_used_count", U32(7)),
+            ("expert_used_count", U32(0)),
+            ("expert_count", U32(1)),
+            ("expert_feed_forward_length", U32(0)),
+            ("expert_shared_feed_forward_length", U32(0)),
+            ("expert_weights_scale", F32(1.5)),
+            ("expert_group_count", U32(2)),
+        ] {
+            assert!(with(key, value.clone()).is_err(), "{key} = {value:?}");
+        }
+        // The dense model has none of them, and does not ask.
+        let dense = with("feed_forward_length", U32(9)).unwrap().feed_forward;
+        assert!(matches!(dense, FeedForward::Experts(_)));
+    }
+
+    #[test]
+    fn a_token_takes_the_experts_with_most_to_say() {
+        let mut shares = [1.0_f32, 3.0, 2.0, 3.0].map(f32::ln);
+        softmax(&mut shares);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        assert!(close(shares[0], 1.0 / 9.0) && close(shares[1], 3.0 / 9.0));
+        let chosen = choose(&shares, 3);
+        let order: Vec<usize> = chosen.iter().map(|(at, _)| *at).collect();
+        assert_eq!(order, [1, 3, 2]);
+        assert!(close(chosen[0].1, 3.0 / 8.0) && close(chosen[2].1, 2.0 / 8.0));
+        // Shares too small to divide by.
+        let (_, share) = choose(&[1e-9, 0.0], 1)[0];
+        assert!(close(share, 1e-9 / 6.103_515_6e-5));
+        // Large ones do not overflow.
+        let mut far = [900.0, 0.0];
+        softmax(&mut far);
+        assert_eq!(far, [1.0, 0.0]);
     }
 
     /// Qwen3.5's own sections reach every one of its 32 pairs, and no fourth position.

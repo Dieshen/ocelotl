@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use ocelotl_core::TokenId;
 use ocelotl_kernels::{CpuKernelBackend, CpuKernelMode, SharedKernelBackend};
-use ocelotl_models::qwen::Qwen35Model;
+use ocelotl_models::qwen::{ExpertsShape, FeedForward, Qwen35Model};
 
 /// The most a step may differ, as squared error over squared size. Chosen for Gemma4's
 /// layers and kept for this model before its first run.
@@ -95,7 +95,12 @@ fn compare_pass(model: &Qwen35Model, dir: &Path) -> Vec<(String, f64)> {
 const MAX_TINY_NMSE: f64 = 1e-6;
 
 fn tiny() -> (PathBuf, Qwen35Model) {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/qwen35/tiny");
+    tiny_in("tiny")
+}
+
+fn tiny_in(folder: &str) -> (PathBuf, Qwen35Model) {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/qwen35");
+    let dir = fixtures.join(folder);
     let model = Qwen35Model::load(&dir.join("model.gguf"), kernels()).expect("the tiny model");
     (dir, model)
 }
@@ -114,6 +119,50 @@ fn the_tiny_model_matches_llama_cpp() {
     for (name, nmse) in &found {
         assert!(*nmse <= MAX_TINY_NMSE, "{name}: {nmse:e} of {found:?}");
     }
+}
+
+/// A `qwen35moe`: six experts of which a token takes two, and a shared one. Held to the
+/// same limit as the other, before its first run.
+#[test]
+fn the_tiny_model_with_experts_matches_llama_cpp() {
+    let (dir, model) = tiny_in("tiny_experts");
+    let shape = ExpertsShape {
+        count: 6,
+        used: 2,
+        width: 20,
+        shared_width: 28,
+    };
+    assert_eq!(model.config().feed_forward, FeedForward::Experts(shape));
+    let mut found = compare_pass(&model, &dir);
+    assert_eq!(found.len(), 3 + 5, "{found:?}");
+    let layers = compare_layers(&model, &dir);
+    assert_eq!(layers.len(), 9 * 5, "{layers:?}");
+    found.extend(layers);
+    for (name, nmse) in &found {
+        assert!(*nmse <= MAX_TINY_NMSE, "{name}: {nmse:e} of {found:?}");
+    }
+    assert_pieces_change_nothing(&model, &tokens(&dir));
+}
+
+/// Every expert has to have been chosen by some token, first and second, for the test
+/// above to say anything of it.
+#[test]
+fn the_tiny_models_tokens_take_every_expert() {
+    let (dir, model) = tiny_in("tiny_experts");
+    let mut taken = [[0; 6]; 2];
+    model
+        .extend_observed(&mut model.new_state(), &tokens(&dir), 0, &mut |name, x| {
+            if name.starts_with("ffn_moe_probs") {
+                for shares in x.chunks_exact(6) {
+                    let mut order: Vec<usize> = (0..6).collect();
+                    order.sort_by(|&a, &b| shares[b].total_cmp(&shares[a]));
+                    taken[0][order[0]] += 1;
+                    taken[1][order[1]] += 1;
+                }
+            }
+        })
+        .unwrap();
+    assert!(taken.iter().flatten().all(|n| *n > 0), "{taken:?}");
 }
 
 /// The logits of every token, the text given in pieces of these sizes.
