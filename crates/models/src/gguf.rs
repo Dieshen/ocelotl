@@ -669,6 +669,29 @@ mod tests {
         }
     }
 
+    /// One of several matrices in one tensor, as an expert's: in every format, and not
+    /// only the first.
+    #[test]
+    fn a_part_of_the_outputs_is_that_part_of_the_product() {
+        use GgmlTensorType::{Q4K, Q8_0};
+        let kernels = CpuKernelBackend::scalar();
+        for (matrix, inputs) in [
+            (dense(6, 2.0), 32),
+            (quantized(Q8_0, 6, 1), 32),
+            (quantized(Q4K, 6, 3), 256),
+        ] {
+            let x: Vec<f32> = (0..2 * inputs).map(|i| (i as f32 * 0.7).cos()).collect();
+            let all = matrix.project(&kernels, &x, 2).unwrap();
+            assert!(all[0] != all[2] && all[2] != all[4], "the parts are alike");
+            for part in [0..2, 2..4, 4..6, 1..6] {
+                let got = matrix.project_to(&kernels, &x, 2, part.clone()).unwrap();
+                let rows = all.chunks_exact(6);
+                let want: Vec<f32> = rows.flat_map(|row| row[part.clone()].to_vec()).collect();
+                assert_eq!(got, want, "{part:?} of {inputs} -> 6");
+            }
+        }
+    }
+
     #[test]
     fn joined_matrices_give_their_products_side_by_side() {
         use GgmlTensorType::{Q4K, Q8_0};

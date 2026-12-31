@@ -1478,6 +1478,11 @@ Compared 2026-12-30 with the official llama.cpp b11606 CPU release, whose tensor
 | a random 5-layer f32 model, whole pass and each layer (`fixtures/qwen35`, runs in CI) | 1e-6 | passes |
 | Qwen3.5-2B Q4_K_M, 295 tokens, every step of each layer from llama.cpp's own input | 5e-4 | 3.5e-4 (`ffn_out-7`) |
 | the same, one whole pass, difference carried along | none | 8.0e-3 after layer 23, 5.1e-3 for the logits |
+| Qwen3.6-27B Q4_K_M (2026-12-31), 64 tokens, every step of each of its 64 layers | 5e-4 | 2.1e-4 (`ffn_out-31`) |
+| a random 5-layer `qwen35moe` with 6 experts, 2 a token, whole pass and each layer (in CI) | 1e-6 | passes |
+
+The 27B needed no code of its own. It has 48 value heads to 16 key heads, where the 2B has
+as many of one as of the other. No real model with experts has run yet.
 
 The third row went past 5e-4, the limit it was first held to, from the third of 24 layers on.
 llama.cpp cannot hold that either: its own SSE4.2 and AVX2 builds are 8.0e-3 and 5.0e-3
