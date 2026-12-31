@@ -19,7 +19,7 @@ use ocelotl_kernels::delta_net::{
     DeltaNetRows, DeltaNetShape, causal_depthwise, gated_delta_net, l2_normalize_rows,
 };
 use ocelotl_kernels::mlp::silu_inplace;
-use ocelotl_kernels::{RopeArithmetic, SharedKernelBackend};
+use ocelotl_kernels::{KernelBackend, RopeArithmetic, SharedKernelBackend};
 use ocelotl_loader::{GgufManifest, GgufMetadataValue, inspect_gguf};
 use rayon::prelude::*;
 
@@ -387,13 +387,103 @@ struct SwiGlu {
 }
 
 #[derive(Debug)]
-struct ExpertWeights {
+struct RoutedExperts {
     /// How much each expert has to say of a token, before a softmax.
     choice: GgufMatrix,
     experts: SwiGlu,
+}
+
+#[derive(Debug)]
+struct ExpertWeights {
+    routed: RoutedExperts,
     shared: SwiGlu,
     /// Its product with a token, through a sigmoid, scales the shared one.
     shared_gate: Vec<f32>,
+}
+
+impl SwiGlu {
+    /// On `rows` rows of `x`; with several SwiGLUs in it, the first number of `one_of`
+    /// says which, and the second how many there are.
+    fn apply(
+        &self,
+        kernels: &dyn KernelBackend,
+        x: &[f32],
+        rows: usize,
+        one_of: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let (at, count) = one_of.unwrap_or((0, 1));
+        let part = |matrix: &GgufMatrix| {
+            let outputs = matrix.output_features() / count;
+            at * outputs..(at + 1) * outputs
+        };
+        let mut gate = self.gate.project_to(kernels, x, rows, part(&self.gate))?;
+        silu_inplace(&mut gate);
+        multiply(
+            &mut gate,
+            &self.up.project_to(kernels, x, rows, part(&self.up))?,
+        );
+        self.down.project_to(kernels, &gate, rows, part(&self.down))
+    }
+}
+
+impl RoutedExperts {
+    /// Each token through the few experts that have most to say of it, weighed by how
+    /// much. With `others`, another program's shares, it takes those largest there.
+    fn apply(
+        &self,
+        kernels: &dyn KernelBackend,
+        shape: ExpertsShape,
+        x: &[f32],
+        rows: usize,
+        others: Option<&[f32]>,
+        see: Observer<'_>,
+    ) -> Result<Vec<f32>> {
+        let h = x.len() / rows;
+        let mut shares = self.choice.project(kernels, x, rows)?;
+        see("ffn_moe_logits", &shares);
+        shares.chunks_exact_mut(shape.count).for_each(softmax);
+        see("ffn_moe_probs", &shares);
+        // For each token its experts, the one with most to say first, and their shares.
+        let choice = |by: &[f32]| -> Vec<(usize, f32)> {
+            by.chunks_exact(shape.count)
+                .zip(shares.chunks_exact(shape.count))
+                .flat_map(|(by, shares)| choose(by, shares, shape.used))
+                .collect()
+        };
+        let own = choice(&shares);
+        let ids: Vec<f32> = own.iter().map(|(expert, _)| *expert as f32).collect();
+        see("ffn_moe_topk", &ids);
+        let chosen = others.map_or(own, choice);
+        let kept: Vec<f32> = chosen.iter().map(|(_, share)| *share).collect();
+        see("ffn_moe_weights_norm", &kept);
+
+        // An expert takes all its tokens at once. What it makes of them is put aside, and
+        // added up in the order of each token's choice, as ggml does.
+        let mut made = vec![0.0; chosen.len() * h];
+        for expert in 0..shape.count {
+            let places = chosen.iter().enumerate();
+            let places = places.filter(|(_, (chosen, _))| *chosen == expert);
+            let places: Vec<usize> = places.map(|(place, _)| place).collect();
+            if places.is_empty() {
+                continue;
+            }
+            let tokens = places.iter().map(|place| place / shape.used);
+            let x: Vec<f32> = tokens.flat_map(|t| &x[t * h..][..h]).copied().collect();
+            let one = Some((expert, shape.count));
+            let out = self.experts.apply(kernels, &x, places.len(), one)?;
+            for (place, out) in places.iter().zip(out.chunks_exact(h)) {
+                made[place * h..][..h].copy_from_slice(out);
+            }
+        }
+        let mut out = vec![0.0; rows * h];
+        for (place, (made, (_, share))) in made.chunks_exact(h).zip(&chosen).enumerate() {
+            let out = &mut out[place / shape.used * h..][..h];
+            for (out, made) in out.iter_mut().zip(made) {
+                *out += made * share;
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug)]
@@ -493,8 +583,10 @@ impl Qwen35Model {
                     FeedForward::Dense(_) => FeedForwardWeights::Dense(Box::new(swiglu(&mut m))),
                     FeedForward::Experts(_) => {
                         FeedForwardWeights::Experts(Box::new(ExpertWeights {
-                            choice: m(),
-                            experts: swiglu(&mut m),
+                            routed: RoutedExperts {
+                                choice: m(),
+                                experts: swiglu(&mut m),
+                            },
                             shared: swiglu(&mut m),
                             shared_gate: v(),
                         }))
@@ -649,7 +741,7 @@ impl Qwen35Model {
         let x = self.norm(hidden, &layer.ffn_norm)?;
         see("attn_post_norm", &x);
         let out = match &layer.feed_forward {
-            FeedForwardWeights::Dense(w) => self.swiglu(w, &x, rows, None)?,
+            FeedForwardWeights::Dense(w) => self.swiglu(w, &x, rows)?,
             FeedForwardWeights::Experts(w) => self.experts(w, &x, rows, others, &mut see)?,
         };
         see("ffn_out", &out);
@@ -683,28 +775,12 @@ impl Qwen35Model {
         Ok(out)
     }
 
-    /// `w` on `rows` rows of `x`; with several SwiGLUs in it, the `at`th of `count`.
-    fn swiglu(
-        &self,
-        w: &SwiGlu,
-        x: &[f32],
-        rows: usize,
-        one_of: Option<(usize, usize)>,
-    ) -> Result<Vec<f32>> {
-        let kernels = self.kernels.as_ref();
-        let (at, count) = one_of.unwrap_or((0, 1));
-        let part = |matrix: &GgufMatrix| {
-            let outputs = matrix.output_features() / count;
-            at * outputs..(at + 1) * outputs
-        };
-        let mut gate = w.gate.project_to(kernels, x, rows, part(&w.gate))?;
-        silu_inplace(&mut gate);
-        multiply(&mut gate, &w.up.project_to(kernels, x, rows, part(&w.up))?);
-        w.down.project_to(kernels, &gate, rows, part(&w.down))
+    fn swiglu(&self, w: &SwiGlu, x: &[f32], rows: usize) -> Result<Vec<f32>> {
+        w.apply(self.kernels.as_ref(), x, rows, None)
     }
 
-    /// Each token through the few experts that have most to say of it, weighed by how
-    /// much, and through the shared one.
+    /// Each token through the few experts that have most to say of it, and through the
+    /// shared one.
     fn experts(
         &self,
         w: &ExpertWeights,
@@ -717,52 +793,12 @@ impl Qwen35Model {
             unreachable!("the weights are those of the settings");
         };
         let h = self.config.embedding_length;
-        let mut shares = w.choice.project(self.kernels.as_ref(), x, rows)?;
-        see("ffn_moe_logits", &shares);
-        shares.chunks_exact_mut(shape.count).for_each(softmax);
-        see("ffn_moe_probs", &shares);
-        // For each token its experts, the one with most to say first, and their shares.
-        let choice = |by: &[f32]| -> Vec<(usize, f32)> {
-            by.chunks_exact(shape.count)
-                .zip(shares.chunks_exact(shape.count))
-                .flat_map(|(by, shares)| choose(by, shares, shape.used))
-                .collect()
-        };
-        let own = choice(&shares);
-        let ids: Vec<f32> = own.iter().map(|(expert, _)| *expert as f32).collect();
-        see("ffn_moe_topk", &ids);
-        let chosen = others.map_or(own, choice);
-        let kept: Vec<f32> = chosen.iter().map(|(_, share)| *share).collect();
-        see("ffn_moe_weights_norm", &kept);
-
-        // An expert takes all its tokens at once. What it makes of them is put aside, and
-        // added up in the order of each token's choice, as ggml does.
-        let mut made = vec![0.0; chosen.len() * h];
-        for expert in 0..shape.count {
-            let places = chosen.iter().enumerate();
-            let places = places.filter(|(_, (chosen, _))| *chosen == expert);
-            let places: Vec<usize> = places.map(|(place, _)| place).collect();
-            if places.is_empty() {
-                continue;
-            }
-            let tokens = places.iter().map(|place| place / shape.used);
-            let x: Vec<f32> = tokens.flat_map(|t| &x[t * h..][..h]).copied().collect();
-            let one = Some((expert, shape.count));
-            let out = self.swiglu(&w.experts, &x, places.len(), one)?;
-            for (place, out) in places.iter().zip(out.chunks_exact(h)) {
-                made[place * h..][..h].copy_from_slice(out);
-            }
-        }
-        let mut out = vec![0.0; rows * h];
-        for (place, (made, (_, share))) in made.chunks_exact(h).zip(&chosen).enumerate() {
-            let out = &mut out[place / shape.used * h..][..h];
-            for (out, made) in out.iter_mut().zip(made) {
-                *out += made * share;
-            }
-        }
+        let mut out = w
+            .routed
+            .apply(self.kernels.as_ref(), shape, x, rows, others, see)?;
         see("ffn_moe_out", &out);
 
-        let mut shared = self.swiglu(&w.shared, x, rows, None)?;
+        let mut shared = self.swiglu(&w.shared, x, rows)?;
         see("ffn_shexp", &shared);
         for (shared, x) in shared.chunks_exact_mut(h).zip(x.chunks_exact(h)) {
             let gate: f32 = x.iter().zip(&w.shared_gate).map(|(x, w)| x * w).sum();

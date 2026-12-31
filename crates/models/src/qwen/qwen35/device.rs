@@ -72,6 +72,14 @@ struct DeviceExperts {
 enum DeviceFeedForward {
     Dense(Box<DeviceSwiGlu>),
     Experts(Box<DeviceExperts>),
+    HostExperts(Box<HostExperts>),
+}
+
+/// A layer whose many experts stay in the host's memory, and are worked out there.
+struct HostExperts {
+    routed: RoutedExperts,
+    shared: DeviceSwiGlu,
+    shared_gate: Projection,
 }
 
 /// What the layers of a [`Qwen35DeviceModel`] keep of the text so far, with room for
@@ -168,6 +176,8 @@ pub struct Qwen35DeviceModel {
     layers: Vec<DeviceLayer>,
     output_norm: DeviceTensor,
     output: Vec<Projection>,
+    /// For the experts that stay on the host.
+    host: SharedKernelBackend,
 }
 
 impl std::fmt::Debug for Qwen35DeviceModel {
@@ -186,24 +196,55 @@ impl Qwen35DeviceModel {
     /// once multiply the layers in signed bytes; the output matrix, written tokens, Q8_0,
     /// and Q5_K on CUDA are not rounded.
     pub fn place(model: Qwen35Model, backend: CubeClKernelBackend) -> Result<Self> {
-        let b = backend.clone();
-        b.place_for_good(|| Self::place_weights(model, backend, true))
+        Self::place_part(model, backend, 0)
     }
 
-    /// [`Self::place`] without the signed bytes, so that a prompt and written tokens go
-    /// through the same arithmetic. For tests.
+    /// [`Self::place`], but the experts of the last `host_layers` layers stay in the
+    /// host's memory, for a model that the device has no room for, and the kernels that
+    /// `model` was loaded with work them out. The host waits for the device in each of
+    /// those layers, and a step cannot be recorded.
+    pub fn place_part(
+        model: Qwen35Model,
+        backend: CubeClKernelBackend,
+        host_layers: usize,
+    ) -> Result<Self> {
+        Self::place_checked(model, backend, true, host_layers)
+    }
+
+    /// [`Self::place_part`] without the signed bytes, so that a prompt and written tokens
+    /// go through the same arithmetic. For tests.
     #[doc(hidden)]
-    pub fn place_unrounded(model: Qwen35Model, backend: CubeClKernelBackend) -> Result<Self> {
+    pub fn place_part_unrounded(
+        model: Qwen35Model,
+        backend: CubeClKernelBackend,
+        host_layers: usize,
+    ) -> Result<Self> {
+        Self::place_checked(model, backend, false, host_layers)
+    }
+
+    fn place_checked(
+        model: Qwen35Model,
+        backend: CubeClKernelBackend,
+        round: bool,
+        host_layers: usize,
+    ) -> Result<Self> {
+        let experts = matches!(model.config.feed_forward, FeedForward::Experts(_));
+        if host_layers > if experts { model.config.layers } else { 0 } {
+            let message = format!("{host_layers}, of a model without so many layers of experts");
+            return Err(refused("host_layers", message));
+        }
         let b = backend.clone();
-        b.place_for_good(|| Self::place_weights(model, backend, false))
+        b.place_for_good(|| Self::place_weights(model, backend, round, host_layers))
     }
 
     fn place_weights(
         model: Qwen35Model,
         backend: CubeClKernelBackend,
         round: bool,
+        host_layers: usize,
     ) -> Result<Self> {
         let Qwen35Model {
+            kernels: host,
             config,
             embedding,
             layers,
@@ -213,9 +254,11 @@ impl Qwen35DeviceModel {
         } = model;
         let b = &backend;
         let place = |matrix: &GgufMatrix| Projection::place(b, matrix, round);
+        let first_on_host = config.layers - host_layers;
         let layers = layers
             .into_iter()
-            .map(|layer| {
+            .enumerate()
+            .map(|(index, layer)| {
                 let mixer = match &layer.mixer {
                     Mixer::Delta(w) => DeviceMixer::Delta(Box::new(DeviceDelta {
                         qkv: place(&w.qkv)?,
@@ -242,24 +285,33 @@ impl Qwen35DeviceModel {
                         down: place(&w.down)?,
                     })
                 };
-                let feed_forward = match &layer.feed_forward {
-                    FeedForwardWeights::Dense(w) => DeviceFeedForward::Dense(Box::new(swiglu(w)?)),
+                let feed_forward = match layer.feed_forward {
+                    FeedForwardWeights::Dense(w) => DeviceFeedForward::Dense(Box::new(swiglu(&w)?)),
                     FeedForwardWeights::Experts(w) => {
                         let shared_gate = GgufMatrix::Dense {
                             input_features: config.embedding_length,
                             output_features: 1,
                             values: w.shared_gate.clone(),
                         };
+                        let (shared, shared_gate) = (swiglu(&w.shared)?, place(&shared_gate)?);
                         // Their products are never rounded.
                         let place_all = |matrix| Projection::place(b, matrix, false);
-                        DeviceFeedForward::Experts(Box::new(DeviceExperts {
-                            choice: place(&w.choice)?,
-                            gate: place_all(&w.experts.gate)?,
-                            up: place_all(&w.experts.up)?,
-                            down: place_all(&w.experts.down)?,
-                            shared: swiglu(&w.shared)?,
-                            shared_gate: place(&shared_gate)?,
-                        }))
+                        if index >= first_on_host {
+                            DeviceFeedForward::HostExperts(Box::new(HostExperts {
+                                routed: w.routed,
+                                shared,
+                                shared_gate,
+                            }))
+                        } else {
+                            DeviceFeedForward::Experts(Box::new(DeviceExperts {
+                                choice: place(&w.routed.choice)?,
+                                gate: place_all(&w.routed.experts.gate)?,
+                                up: place_all(&w.routed.experts.up)?,
+                                down: place_all(&w.routed.experts.down)?,
+                                shared,
+                                shared_gate,
+                            }))
+                        }
                     }
                 };
                 Ok(DeviceLayer {
@@ -285,6 +337,7 @@ impl Qwen35DeviceModel {
             embedding,
             config,
             backend,
+            host,
         })
     }
 
@@ -505,6 +558,9 @@ impl Qwen35DeviceModel {
         token: TokenId,
     ) -> Result<bool> {
         match step {
+            Step::RecordAfter(_) if self.host_layers() > 0 => {
+                *step = Step::Refused("some of the experts are on the host".to_string());
+            }
             Step::RecordAfter(0) => {
                 *step = match self.record_step(kept, past, token)? {
                     Ok(step) => Step::Recorded(Box::new(step)),
@@ -709,6 +765,7 @@ impl Qwen35DeviceModel {
         let out = match &layer.feed_forward {
             DeviceFeedForward::Dense(w) => self.swiglu(w, &x, pass.rows)?,
             DeviceFeedForward::Experts(w) => self.experts(w, &x, pass.rows, see)?,
+            DeviceFeedForward::HostExperts(w) => self.host_experts(w, &x, pass.rows, see)?,
         };
         see("ffn_out", &out)?;
         let next = self.layers.get(index + 1);
@@ -750,6 +807,42 @@ impl Qwen35DeviceModel {
         see("ffn_shexp", &shared)?;
         let gate = project(b, x, rows, &w.shared_gate)?;
         b.add_experts_d(&made, &chosen, &shared, &gate)
+    }
+
+    fn host_experts(
+        &self,
+        w: &HostExperts,
+        x: &DeviceTensor,
+        rows: usize,
+        see: DeviceObserver<'_>,
+    ) -> Result<DeviceTensor> {
+        let FeedForward::Experts(shape) = self.config.feed_forward else {
+            unreachable!("the weights are those of the settings");
+        };
+        let b = &self.backend;
+        let on_host = x.to_host_owned()?;
+        // The device does these while the host works.
+        let shared = self.swiglu(&w.shared, x, rows)?;
+        let gate = project(b, x, rows, &w.shared_gate)?;
+        let mut seen = Ok(());
+        let mut shown = |name: &str, x: &[f32]| {
+            if seen.is_ok() && ["ffn_moe_logits", "ffn_moe_weights_norm"].contains(&name) {
+                seen = b.upload(x).and_then(|x| see(name, &x));
+            }
+        };
+        let kernels = self.host.as_ref();
+        let made = (w.routed).apply(kernels, shape, &on_host, rows, None, &mut shown)?;
+        seen?;
+        see("ffn_shexp", &shared)?;
+        b.add_gated_rows_d(&b.upload(&made)?, &shared, &gate)
+    }
+
+    /// Layers whose experts are on the host.
+    pub fn host_layers(&self) -> usize {
+        let layers = self.layers.iter();
+        let on_host =
+            layers.filter(|layer| matches!(layer.feed_forward, DeviceFeedForward::HostExperts(_)));
+        on_host.count()
     }
 
     /// One layer alone, from the start of a text, on `hidden` as another program has it.
