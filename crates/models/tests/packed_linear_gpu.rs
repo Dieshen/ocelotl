@@ -252,7 +252,9 @@ fn place_rounded(
 ) -> Option<DeviceLinear> {
     let placed = gpu.place_rounded_linear(format, data, n, k).unwrap();
     let rounds = gpu.rounds_inputs(&placed);
-    assert_eq!(rounds, should_round(gpu), "{format:?}");
+    // Q5_K fails the logit gate on CUDA.
+    let refused = cfg!(feature = "cubecl-cuda") && format == PackedFormat::Q5K;
+    assert_eq!(rounds, should_round(gpu) && !refused, "{format:?}");
     if !rounds {
         println!("{format:?}: this device does not round");
     }
@@ -290,7 +292,7 @@ fn rounded_weights_are_within_half_a_step() {
         ),
     ] {
         let Some(placed) = place_rounded(&gpu, format, &data, n, k) else {
-            return;
+            continue;
         };
         let w = dequantized(tensor_type, data, n, k);
         let got = &gpu.linear_placed_each_d(&identity, k, &[&placed]).unwrap()[0];

@@ -36,6 +36,15 @@ pub fn should_round() -> bool {
         || cfg!(any(feature = "cubecl-vulkan", feature = "cubecl-hip")) && kind == GPU_F32_KIND
 }
 
+/// Which formats those are: not Q5_K on CUDA, where it fails the logit gate.
+fn rounded_here(tensor_type: GgmlTensorType) -> bool {
+    match tensor_type {
+        GgmlTensorType::Q4K | GgmlTensorType::Q6K => true,
+        GgmlTensorType::Q5K => !cfg!(feature = "cubecl-cuda"),
+        _ => false,
+    }
+}
+
 /// Inputs that share a scale.
 const INPUT_GROUP: usize = if cfg!(feature = "cubecl-cuda") {
     64
@@ -93,7 +102,7 @@ impl ExactLinears {
             data: data.to_vec(),
         })?;
         // The output matrix, wider than any layer's, is not rounded.
-        let rounds = self.rounds && outputs < 100_000 && tensor_type != GgmlTensorType::Q8_0;
+        let rounds = self.rounds && outputs < 100_000 && rounded_here(tensor_type);
         let mut x = x.to_vec();
         if rounds {
             round_to_bytes(&mut x, INPUT_GROUP);

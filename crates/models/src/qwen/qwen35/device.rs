@@ -128,8 +128,8 @@ impl Qwen35DeviceModel {
     /// placed.
     ///
     /// On CUDA, and on Vulkan and ROCm cards without tensor cores, more than 8 tokens at
-    /// once multiply the layers in signed bytes; the output matrix, written tokens and Q8_0
-    /// are not rounded.
+    /// once multiply the layers in signed bytes; the output matrix, written tokens, Q8_0,
+    /// and Q5_K on CUDA are not rounded.
     pub fn place(model: Qwen35Model, backend: CubeClKernelBackend) -> Result<Self> {
         let b = backend.clone();
         b.place_for_good(|| Self::place_weights(model, backend, true))

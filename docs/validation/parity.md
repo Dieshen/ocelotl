@@ -1553,6 +1553,12 @@ The same at 372bbe8, with the Q5_K layers in signed bytes too: Vulkan 0.004278 /
 0.200033, 312 others, 126 / 12 / 0; ROCm 0.004251 / 0.021838 / 0.193173, 323 others,
 131 / 12 / 0. The max, one position of 8,176, is at 95% of its limit on Vulkan.
 
+**On CUDA the same commit fails the gate:** max KLD 0.330404 against 0.210610, at one
+position (chunk 14, 782; 0.088 without it), with the rest inside: 0.004532 / 0.022091, 341
+others, 143 / 16 / 1. The rounded layers match the CPU's rounding there, so this is what the
+rounding costs with a scale for 64 inputs in place of 32. CUDA therefore keeps Q5_K out of
+the signed bytes, and its logits are those of bda2474.
+
 Each rounded layer against the CPU doing the same rounding, written separately: worst 2.1e-4
 (`ffn_out-11`), limit 5e-4, chosen before the run. Weights 2% too small go over it.
 

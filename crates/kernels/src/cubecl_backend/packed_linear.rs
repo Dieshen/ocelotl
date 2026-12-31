@@ -137,7 +137,8 @@ impl CubeClKernelBackend {
     /// rows may round it and its inputs to signed bytes. That is faster on CUDA,
     /// and with the integer dot instruction on Vulkan and ROCm devices without
     /// tensor cores. [`Self::rounds_inputs`] tells whether this one's do.
-    /// Elsewhere, for Q8_0, and on a backend `without_cmma`, it is placed as ever.
+    /// Elsewhere, for Q8_0, for Q5_K on
+    /// CUDA, and on a backend `without_cmma`, it is placed as ever.
     pub fn place_rounded_linear(
         &self,
         format: PackedFormat,
@@ -154,6 +155,9 @@ impl CubeClKernelBackend {
         // CUDA has tensor cores for everything the models here place.
         let dot =
             has_byte_dot(&weight.client) && weight.client.name() != "cuda" && !weight.tensor_core;
+        // Q5_K in signed bytes fails the logit gate on CUDA, where 64 inputs share a
+        // scale (docs/validation/parity.md, Qwen3.5), and passes it with 32.
+        let tensor_cores = tensor_cores && format != PackedFormat::Q5K;
         if !self.allow_cmma || !(tensor_cores || dot) {
             return Ok(placed);
         }
