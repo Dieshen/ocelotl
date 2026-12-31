@@ -226,6 +226,166 @@ fn a_copied_state_goes_its_own_way() {
     );
 }
 
+/// A replayed step has to do what launching it does, to the bit: to the logits, and to the
+/// state, which it changes in place.
+fn assert_replays_as_launched(model: &Qwen35DeviceModel, tokens: &[TokenId]) {
+    let new_state = || model.new_state(tokens.len()).unwrap();
+    let (mut launched, mut replayed) = (new_state(), new_state().record_steps());
+    let same = |what: &str, launched: &mut _, replayed: &mut _, tokens: &[TokenId]| {
+        let want = model.extend(launched, tokens, 0).unwrap();
+        let got = model.extend(replayed, tokens, 0).unwrap();
+        assert!(got == want, "{what}: other logits than launched");
+    };
+    // From the first token on, whose state is all zeros.
+    for (i, token) in tokens[..8].chunks(1).enumerate() {
+        same(&format!("token {i}"), &mut launched, &mut replayed, token);
+    }
+    assert_eq!(replayed.replays_steps(), Ok(true));
+    assert_eq!(launched.replays_steps(), Ok(false));
+    // A piece in between takes memory of its own and gives it back.
+    same("more rows", &mut launched, &mut replayed, &tokens[8..20]);
+    same(
+        "after more rows",
+        &mut launched,
+        &mut replayed,
+        &tokens[20..21],
+    );
+
+    // A copy has a recording of its own; the two take turns, with other tokens.
+    let mut other = model.copy_state(&launched).unwrap();
+    let mut copy = model.copy_state(&replayed).unwrap();
+    for i in 0..6 {
+        let (a, b) = (21 + i, 1 + i);
+        same("the first", &mut launched, &mut replayed, &tokens[a..=a]);
+        same("the copy", &mut other, &mut copy, &tokens[b..=b]);
+    }
+    assert_eq!(copy.replays_steps(), Ok(true));
+    drop(copy);
+
+    // From another thread, and here again.
+    std::thread::scope(|threads| {
+        let other = threads.spawn(|| {
+            for token in tokens[27..31].chunks(1) {
+                same("another thread", &mut launched, &mut replayed, token);
+            }
+        });
+        other.join().unwrap();
+    });
+    // To the last place there is.
+    for token in tokens[31..].chunks(1) {
+        same("back here", &mut launched, &mut replayed, token);
+    }
+    assert!(model.extend(&mut replayed, &tokens[..1], 0).is_err());
+    assert_eq!(replayed.len(), tokens.len());
+    assert_eq!(replayed.replays_steps(), Ok(true));
+}
+
+/// What the device picks is what the host picks from all the logits, launched and replayed.
+fn assert_picks_as_the_host(model: &Qwen35DeviceModel, tokens: &[TokenId], keep: usize) {
+    let new_state = || model.new_state(tokens.len()).unwrap();
+    let mut all = new_state();
+    let mut top = [new_state(), new_state().record_steps()];
+    let mut best = [new_state(), new_state().record_steps()];
+    let mut check = |tokens: &[TokenId]| {
+        let logits = model.extend(&mut all, tokens, tokens.len() - 1).unwrap();
+        let mut want = logits.clone();
+        want.sort_by(|a, b| b.total_cmp(a));
+        want.truncate(keep);
+        // Of equals the two may take different ones, so the logits are compared.
+        for state in &mut top {
+            let (token, logit) = model.extend_top(state, tokens).unwrap();
+            assert_eq!((logits[token.0 as usize], logit), (want[0], want[0]));
+        }
+        for state in &mut best {
+            let best = model.extend_best(state, tokens, keep).unwrap();
+            let kept: Vec<f32> = best.iter().map(|(_, logit)| *logit).collect();
+            assert_eq!(kept, want);
+            let own = best.iter().all(|(t, logit)| logits[t.0 as usize] == *logit);
+            assert!(own, "a logit of another token");
+        }
+    };
+    check(&tokens[..12]);
+    tokens[12..24].chunks(1).for_each(&mut check);
+    check(&tokens[24..]);
+    assert_eq!(top[1].replays_steps(), Ok(true));
+    assert_eq!(best[1].replays_steps(), Ok(true));
+}
+
+#[test]
+#[ignore = "needs a GPU that records"]
+fn the_tiny_model_replays_as_launched() {
+    let (_, gpu, tokens) = tiny();
+    assert_replays_as_launched(&gpu, &tokens);
+    assert_picks_as_the_host(&gpu, &tokens, 10);
+    // A refused request leaves the state as it was.
+    let mut empty = gpu.new_state(8).unwrap();
+    for keep in [0, 1025] {
+        assert!(gpu.extend_best(&mut empty, &tokens[..2], keep).is_err());
+    }
+    assert!(gpu.extend_top(&mut empty, &[]).is_err());
+    assert!(empty.is_empty());
+    gpu.extend_top(&mut empty, &tokens[..2]).unwrap();
+}
+
+/// Another model's recording must not be replayed for this one. The two have different
+/// weights: with the same ones, nobody could tell whose were read.
+#[test]
+#[ignore = "needs a GPU that records"]
+fn a_recording_is_of_one_model() {
+    let (_, one, tokens) = tiny();
+    let two = other_tiny();
+    let new_state = || one.new_state(tokens.len()).unwrap();
+    let first = &tokens[..1];
+    let logits = one.extend(&mut new_state(), first, 0).unwrap();
+    let others = two.extend(&mut new_state(), first, 0).unwrap();
+    assert!(nmse(&others, &logits) > 1e-3, "the two models are alike");
+
+    let (mut state, mut plain) = (new_state().record_steps(), new_state());
+    for token in tokens[..6].chunks(1) {
+        one.extend(&mut state, token, 0).unwrap();
+        one.extend(&mut plain, token, 0).unwrap();
+    }
+    assert_eq!(state.replays_steps(), Ok(true));
+    let mut go_on = |model: &Qwen35DeviceModel, tokens: &[TokenId]| {
+        for token in tokens.chunks(1) {
+            let want = model.extend(&mut plain, token, 0).unwrap();
+            assert!(model.extend(&mut state, token, 0).unwrap() == want);
+        }
+    };
+    go_on(&two, &tokens[6..10]);
+    // Its own model may go on with it, and it may outlive that model.
+    go_on(&one, &tokens[10..14]);
+    drop(one);
+    go_on(&two, &tokens[14..18]);
+}
+
+/// The tiny model with other values in the last tensor of the file.
+fn other_tiny() -> Qwen35DeviceModel {
+    let file = "../../fixtures/qwen35/tiny/model.gguf";
+    let mut bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+    let last = bytes.len() - 256 * size_of::<f32>();
+    for value in bytes[last..].chunks_exact_mut(4) {
+        let other = f32::from_le_bytes((&*value).try_into().unwrap()) * 1.5;
+        value.copy_from_slice(&other.to_le_bytes());
+    }
+    let name = format!("ocelotl-other-tiny-{}.gguf", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    let model = Qwen35Model::load(&path, Arc::new(scalar()));
+    std::fs::remove_file(&path).unwrap();
+    Qwen35DeviceModel::place(model.unwrap(), CubeClKernelBackend::new_gpu(0)).unwrap()
+}
+
+#[test]
+#[ignore = "needs a GPU that records and OCELOTL_QWEN35_GGUF_PATH"]
+fn local_qwen35_replays_as_launched() {
+    let model = Qwen35Model::load(&local_path(), Arc::new(scalar())).unwrap();
+    let model = Qwen35DeviceModel::place(model, CubeClKernelBackend::new_gpu(0)).unwrap();
+    let tokens = mixed_text(64);
+    assert_replays_as_launched(&model, &tokens);
+    assert_picks_as_the_host(&model, &tokens, 40);
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn what_the_device_model_cannot_read_is_refused() {
@@ -296,7 +456,8 @@ fn local_qwen35_pieces_give_the_logits_of_the_whole() {
 
 /// Tokens a second, for `llama-bench -p 1024 -n 128`: prompts of 1,024, then written
 /// tokens after one of 128. At least 60 s of steady work each: a card's first seconds
-/// are its fastest. A report, not a gate.
+/// are its fastest. `OCELOTL_TIMING_REPLAY=1` replays the written tokens' steps, and
+/// `OCELOTL_TIMING_TOP=1` has the device pick them. A report, not a gate.
 #[test]
 #[ignore = "needs an idle GPU and OCELOTL_QWEN35_GGUF_PATH"]
 fn local_qwen35_speed() {
@@ -335,7 +496,12 @@ fn local_qwen35_speed() {
     println!("the first prompt: {:.2} s", started.elapsed().as_secs_f64());
     report("prompts of 1,024", PROMPT, &mut read);
 
+    let replay = std::env::var_os("OCELOTL_TIMING_REPLAY").is_some();
+    let on_device = std::env::var_os("OCELOTL_TIMING_TOP").is_some();
     let mut start = model.new_state(CONTEXT + ROOM).unwrap();
+    if replay {
+        start = start.record_steps();
+    }
     let logits = model.extend(&mut start, &prompt[..CONTEXT], CONTEXT - 1);
     let largest = |logits: Vec<f32>| {
         let best = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b]));
@@ -347,6 +513,12 @@ fn local_qwen35_speed() {
         if state.len() == state.capacity() {
             (state, next) = (model.copy_state(&start).unwrap(), first);
         }
-        next = largest(model.extend(&mut state, &[next], 0).unwrap());
+        next = if on_device {
+            model.extend_top(&mut state, &[next]).unwrap().0
+        } else {
+            largest(model.extend(&mut state, &[next], 0).unwrap())
+        };
     });
+    // The state may just have started over.
+    println!("replayed: {replay}, now {:?}", state.replays_steps());
 }

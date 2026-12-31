@@ -1,8 +1,12 @@
 //! What every model from a GGUF shares on the GPU: its weights, as the file packs them,
 //! the rows of its embedding table and the logits its output matrix makes.
 
-use ocelotl_core::{OcelotlError, Result, RuntimeError, TokenId};
-use ocelotl_kernels::cubecl_backend::{PackedFormat, Precision, RowsWeight, TOP_GROUP};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ocelotl_core::{InvalidRequestError, OcelotlError, Result, RuntimeError, TokenId};
+use ocelotl_kernels::cubecl_backend::{
+    PackedFormat, Precision, RowsWeight, TOP_GROUP, best_of, top_of,
+};
 use ocelotl_kernels::rope::rope_tables_ggml;
 use ocelotl_kernels::{CubeClKernelBackend, DeviceLinear, DeviceTensor, KernelBackend};
 use ocelotl_loader::{GgmlTensorType, GgufQuantizedRows};
@@ -237,6 +241,97 @@ pub(crate) fn gather_logits(
         return Err(not_finite());
     }
     Ok(logits)
+}
+
+/// Every part of the logits of one row, on the device.
+pub(crate) fn queue_logits(
+    b: &CubeClKernelBackend,
+    head: &[Projection],
+    normed: &DeviceTensor,
+) -> Result<Vec<DeviceTensor>> {
+    head.iter()
+        .map(|part| project(b, normed, 1, part))
+        .collect()
+}
+
+/// The largest of each group of those logits.
+pub(crate) fn tops(b: &CubeClKernelBackend, logits: &[DeviceTensor]) -> Result<Vec<DeviceTensor>> {
+    logits.iter().map(|part| b.group_tops_d(part)).collect()
+}
+
+/// The largest logit of a row and its token, the first of equals, from its `tops`.
+pub(crate) fn read_top(b: &CubeClKernelBackend, tops: &[DeviceTensor]) -> Result<(TokenId, f32)> {
+    let mut groups = Vec::new();
+    b.read_each_d(tops, |_, part| groups.extend_from_slice(part))?;
+    let (at, logit) = top_of(&groups).ok_or_else(not_finite)?;
+    Ok((TokenId(at as u32), logit))
+}
+
+/// The `keep` largest logits of a row and their tokens, from all of them on the device.
+pub(crate) fn read_best(
+    b: &CubeClKernelBackend,
+    logits: &[DeviceTensor],
+    keep: usize,
+) -> Result<Vec<(TokenId, f32)>> {
+    let bests = logits
+        .iter()
+        .map(|part| b.group_bests_d(part, keep))
+        .collect::<Result<Vec<_>>>()?;
+    let mut groups = Vec::new();
+    b.read_each_d(&bests, |_, part| groups.extend_from_slice(part))?;
+    let best = best_of(&groups, keep).ok_or_else(not_finite)?;
+    let tokens = best.into_iter();
+    Ok(tokens
+        .map(|(at, logit)| (TokenId(at as u32), logit))
+        .collect())
+}
+
+/// Whether [`read_best`] can keep so many. Ask before a cache takes the tokens.
+pub(crate) fn check_keep(keep: usize) -> Result<()> {
+    if (1..=TOP_GROUP).contains(&keep) {
+        return Ok(());
+    }
+    Err(OcelotlError::InvalidRequest(InvalidRequestError {
+        field: "keep".to_string(),
+        message: format!("{keep} tokens, of 1 to {TOP_GROUP}"),
+    }))
+}
+
+/// How a cache takes a single token.
+pub(crate) enum Step<R> {
+    /// Launch by launch.
+    Launched,
+    /// The same, to be recorded after this many more.
+    RecordAfter(usize),
+    Recorded(Box<R>),
+    /// Launch by launch, because recording or replaying it failed.
+    Refused(String),
+}
+
+/// Single tokens a cache takes before the step is recorded, which costs about
+/// two more: a caller that asks for one token does not pay that.
+const LAUNCHED_STEPS: usize = 1;
+
+impl<R> Step<R> {
+    pub(crate) fn to_be_recorded() -> Self {
+        Self::RecordAfter(LAUNCHED_STEPS)
+    }
+
+    /// Whether single tokens are replayed by now, or why they cannot be.
+    pub(crate) fn replays(&self) -> std::result::Result<bool, &str> {
+        match self {
+            Self::Launched | Self::RecordAfter(_) => Ok(false),
+            Self::Recorded(_) => Ok(true),
+            Self::Refused(error) => Err(error),
+        }
+    }
+}
+
+/// A number that no other model of this process has: a recording reads the weights of
+/// the one it was made with.
+pub(crate) fn new_model_id() -> u64 {
+    static MODELS_PLACED: AtomicU64 = AtomicU64::new(0);
+    MODELS_PLACED.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Keep the GPU's queue short after layer `index` of a pass over `rows`.

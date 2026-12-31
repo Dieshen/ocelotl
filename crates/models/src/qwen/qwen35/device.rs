@@ -6,14 +6,15 @@
 //!
 //! There is one way through a layer here too, for a prompt and for a written token.
 
-use ocelotl_kernels::cubecl_backend::{DeltaNetTensors, DeviceQueue, TextSpans, Turn};
+use ocelotl_kernels::cubecl_backend::{DeltaNetTensors, DeviceQueue, Recording, TextSpans, Turn};
 use ocelotl_kernels::encoder::FullAttentionShape;
 use ocelotl_kernels::{CubeClKernelBackend, DeviceTensor, KernelBackend};
 
 use super::*;
 use crate::gguf::device::{
-    HostRope, Joined, Projection, RopeTables, limit_queue, output_logits, place_output, project,
-    project_each, scaled_rows,
+    HostRope, Joined, Projection, RopeTables, Step, check_keep, gather_logits, limit_queue,
+    new_model_id, output_logits, place_output, project, project_each, queue_logits, read_best,
+    read_top, scaled_rows, tops,
 };
 
 /// Tokens that one pass takes. Attention holds `heads x rows x (past + rows)` scores;
@@ -65,6 +66,22 @@ pub struct Qwen35DeviceState {
     /// Everything that touches the state runs here, whichever thread asks: a step
     /// changes it in place, so the steps have to stay in order.
     queue: DeviceQueue,
+    step: Step<RecordedStep>,
+}
+
+/// The launches from a token's inputs to its logits. They change the state they were
+/// recorded with, in its own memory, as launching them does.
+struct RecordedStep {
+    /// The model whose weights it reads.
+    model: u64,
+    recording: Recording,
+    /// Rewritten for every token.
+    embedding: DeviceTensor,
+    pass: Pass,
+    /// What the device leaves: a part of the logits in each,
+    logits: Vec<DeviceTensor>,
+    /// and the largest of each group of them.
+    tops: Vec<DeviceTensor>,
 }
 
 enum DeviceLayerState {
@@ -89,6 +106,23 @@ impl Qwen35DeviceState {
     pub fn capacity(&self) -> usize {
         self.capacity
     }
+
+    /// Record what the device does for a single token and replay it for the next ones,
+    /// in place of asking for each launch again. The logits are the same.
+    ///
+    /// Off by default. While the step is being recorded, some milliseconds once for each
+    /// state, work of another thread fails if its queue shares a device stream with this
+    /// one's ([`CubeClKernelBackend::record`]). A state that records holds on to about
+    /// 50 MB more device memory (Qwen3.5-2B on CUDA), which matters if many are kept.
+    pub fn record_steps(mut self) -> Self {
+        self.step = Step::to_be_recorded();
+        self
+    }
+
+    /// Whether single tokens are replayed by now, or why they cannot be.
+    pub fn replays_steps(&self) -> std::result::Result<bool, &str> {
+        self.step.replays()
+    }
 }
 
 /// What the layers of one pass share.
@@ -107,6 +141,8 @@ pub type DeviceObserver<'a> = &'a mut dyn FnMut(&str, &DeviceTensor) -> Result<(
 
 /// A [`Qwen35Model`] with its weights on the GPU, except the embedding table.
 pub struct Qwen35DeviceModel {
+    /// Not that of any other model of this process.
+    id: u64,
     config: Qwen35Config,
     backend: CubeClKernelBackend,
     embedding: GgufMatrix,
@@ -198,6 +234,7 @@ impl Qwen35DeviceModel {
             GgufMatrix::Dense { .. } => vec![place(head)?],
         };
         Ok(Self {
+            id: new_model_id(),
             output_norm: b.upload(&output_norm)?,
             output,
             layers,
@@ -233,6 +270,7 @@ impl Qwen35DeviceModel {
                 .map(|&recurrent| self.new_layer_state(recurrent, capacity))
                 .collect::<Result<_>>()?,
             queue: DeviceQueue::current(),
+            step: Step::Launched,
         })
     }
 
@@ -253,7 +291,8 @@ impl Qwen35DeviceModel {
         })
     }
 
-    /// A state of its own that goes on from where `state` is now.
+    /// A state of its own that goes on from where `state` is now. It replays its steps if
+    /// that one was asked to, from a recording of its own.
     pub fn copy_state(&self, state: &Qwen35DeviceState) -> Result<Qwen35DeviceState> {
         let (cfg, b) = (&self.config, &self.backend);
         self.check_state(state)?;
@@ -280,6 +319,10 @@ impl Qwen35DeviceModel {
             tokens: state.tokens,
             capacity: state.capacity,
             queue: state.queue,
+            step: match state.step {
+                Step::Launched => Step::Launched,
+                _ => Step::to_be_recorded(),
+            },
         })
     }
 
@@ -300,6 +343,88 @@ impl Qwen35DeviceModel {
         tokens: &[TokenId],
         first: usize,
     ) -> Result<Vec<f32>> {
+        let (b, vocab) = (&self.backend, self.config.vocab);
+        let mut logits = Vec::new();
+        let replayed = self.extend_with(
+            state,
+            tokens,
+            first,
+            |step| gather_logits(1, vocab, |take| b.read_each_d(&step.logits, take)),
+            &mut |normed, rows| {
+                logits.extend(output_logits(b, &self.output, normed, rows, vocab)?);
+                Ok(())
+            },
+        )?;
+        Ok(replayed.unwrap_or(logits))
+    }
+
+    /// [`Self::extend`], but only the token with the largest logit after the last of
+    /// `tokens`, the first of equals, and that logit. The device finds it, which spares it
+    /// a wait while the host reads all of them.
+    pub fn extend_top(
+        &self,
+        state: &mut Qwen35DeviceState,
+        tokens: &[TokenId],
+    ) -> Result<(TokenId, f32)> {
+        let b = &self.backend;
+        self.extend_last(
+            state,
+            tokens,
+            |step| read_top(b, &step.tops),
+            |logits| read_top(b, &tops(b, logits)?),
+        )
+    }
+
+    /// [`Self::extend`], but only the `keep` tokens with the largest logits after the last
+    /// of `tokens`, and those logits: the largest first, and of equals the first. For a
+    /// sampler that looks at no others. `keep` is 1 to 1,024.
+    pub fn extend_best(
+        &self,
+        state: &mut Qwen35DeviceState,
+        tokens: &[TokenId],
+        keep: usize,
+    ) -> Result<Vec<(TokenId, f32)>> {
+        // Before the state takes the tokens.
+        check_keep(keep)?;
+        let b = &self.backend;
+        self.extend_last(
+            state,
+            tokens,
+            |step| read_best(b, &step.logits, keep),
+            |logits| read_best(b, logits, keep),
+        )
+    }
+
+    /// Read `tokens`, then what `replayed` takes from a replayed step, or `launched` from
+    /// the logits of the last row.
+    fn extend_last<T>(
+        &self,
+        state: &mut Qwen35DeviceState,
+        tokens: &[TokenId],
+        replayed: impl FnOnce(&RecordedStep) -> Result<T>,
+        launched: impl Fn(&[DeviceTensor]) -> Result<T>,
+    ) -> Result<T> {
+        let mut found = None;
+        let last = tokens.len().saturating_sub(1);
+        let made = self.extend_with(state, tokens, last, replayed, &mut |normed, _| {
+            let logits = queue_logits(&self.backend, &self.output, normed)?;
+            found = Some(launched(&logits)?);
+            Ok(())
+        })?;
+        Ok(made.or(found).expect("the last row is one of them"))
+    }
+
+    /// Read `tokens`: by the recording if there is one for this, and then return what
+    /// `replayed` takes from it, else launch by launch, with `launched` called for the
+    /// normed rows from the `first` on, some at a time, and their number.
+    fn extend_with<T>(
+        &self,
+        state: &mut Qwen35DeviceState,
+        tokens: &[TokenId],
+        first: usize,
+        replayed: impl FnOnce(&RecordedStep) -> Result<T>,
+        launched: &mut dyn FnMut(&DeviceTensor, usize) -> Result<()>,
+    ) -> Result<Option<T>> {
         self.check_state(state)?;
         self.config.check_tokens(tokens, first, state.tokens)?;
         if tokens.len() > state.capacity - state.tokens {
@@ -311,64 +436,196 @@ impl Qwen35DeviceModel {
             );
             return Err(refused("tokens", message));
         }
+        // Not put back after an error: the state is half changed.
         let layers = std::mem::take(&mut state.layers);
-        let logits = state
-            .queue
-            .run(|| self.read(&layers, state.tokens, tokens, first))?;
+        let (past, step) = (state.tokens, &mut state.step);
+        let made = state.queue.run(|| match tokens {
+            [token] if self.replays(step, &layers, past, *token)? => {
+                self.replay(step, past, *token, replayed).map(Some)
+            }
+            _ => self
+                .launch(&layers, past, tokens, first, launched)
+                .map(|()| None),
+        })?;
         state.layers = layers;
         state.tokens += tokens.len();
-        Ok(logits)
+        Ok(made)
     }
 
-    fn read(
+    /// Whether there is a recording of this model, once it is time for one.
+    fn replays(
+        &self,
+        step: &mut Step<RecordedStep>,
+        kept: &[DeviceLayerState],
+        past: usize,
+        token: TokenId,
+    ) -> Result<bool> {
+        match step {
+            Step::RecordAfter(0) => {
+                *step = match self.record_step(kept, past, token)? {
+                    Ok(step) => Step::Recorded(Box::new(step)),
+                    Err(error) => Step::Refused(error.to_string()),
+                };
+            }
+            Step::RecordAfter(more) => *more -= 1,
+            _ => {}
+        }
+        Ok(matches!(step, Step::Recorded(step) if step.model == self.id))
+    }
+
+    /// One token, by the recording that [`Self::replays`] saw.
+    fn replay<T>(
+        &self,
+        step: &mut Step<RecordedStep>,
+        past: usize,
+        token: TokenId,
+        read: impl FnOnce(&RecordedStep) -> Result<T>,
+    ) -> Result<T> {
+        let Step::Recorded(step) = step else {
+            unreachable!("only called for a recorded step");
+        };
+        let b = &self.backend;
+        b.overwrite_d(&step.embedding, &self.embedding_values(&[token])?)?;
+        step.pass.spans.move_to(past)?;
+        step.pass.past = past;
+        let rope = self.host_rope(past, 1)?;
+        b.overwrite_d(&step.pass.rope.cos, &rope.cos)?;
+        b.overwrite_d(&step.pass.rope.sin, &rope.sin)?;
+        step.recording.replay()?;
+        read(step)
+    }
+
+    /// Record the step that takes `token`, and leave the state before it: recording does
+    /// the step once, and a replay will do it again. The outer error means that the state
+    /// is lost, the inner one that there is no recording.
+    fn record_step(
+        &self,
+        kept: &[DeviceLayerState],
+        past: usize,
+        token: TokenId,
+    ) -> Result<Result<RecordedStep>> {
+        let b = &self.backend;
+        // The keys and values are written again to the same place, and need no copy.
+        let before = kept
+            .iter()
+            .map(|layer| match layer {
+                DeviceLayerState::Delta { recent, matrices } => {
+                    let recent = b.rows_from_d(recent, self.config.delta_channels(), 0)?;
+                    let matrices = b.rows_from_d(matrices, self.config.delta.width, 0)?;
+                    Ok(Some([recent, matrices]))
+                }
+                DeviceLayerState::Attention { .. } => Ok(None),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let made = self.record_launches(kept, past, token);
+        for (layer, before) in kept.iter().zip(&before) {
+            let (DeviceLayerState::Delta { recent, matrices }, Some(before)) = (layer, before)
+            else {
+                continue;
+            };
+            // Into the memory they have: the recording holds on to it.
+            for (now, before) in [recent, matrices].into_iter().zip(before) {
+                b.columns_d(before, before.len(), 0, before.len(), now, None)?;
+            }
+        }
+        Ok(made)
+    }
+
+    fn record_launches(
+        &self,
+        kept: &[DeviceLayerState],
+        past: usize,
+        token: TokenId,
+    ) -> Result<RecordedStep> {
+        let b = &self.backend;
+        let (embedding, pass) = (self.embed(&[token])?, self.pass(past, 1)?);
+        let (recording, (logits, tops)) = b.record(|| {
+            // The layers give this tensor new memory; the input has to keep its own.
+            let hidden = b.share_d(&embedding)?;
+            let normed = self.run_layers(&hidden, &pass, kept)?;
+            let logits = queue_logits(b, &self.output, &normed)?;
+            let tops = tops(b, &logits)?;
+            Ok((logits, tops))
+        })?;
+        Ok(RecordedStep {
+            model: self.id,
+            recording,
+            embedding,
+            pass,
+            logits,
+            tops,
+        })
+    }
+
+    fn launch(
         &self,
         kept: &[DeviceLayerState],
         mut past: usize,
         tokens: &[TokenId],
         first: usize,
-    ) -> Result<Vec<f32>> {
-        let b = &self.backend;
-        let mut logits = Vec::new();
+        take: &mut dyn FnMut(&DeviceTensor, usize) -> Result<()>,
+    ) -> Result<()> {
         let mut before = 0;
         for part in tokens.chunks(MAX_ROWS) {
-            let hidden = self.embed(part)?;
-            let pass = self.pass(past, part.len())?;
-            let mut normed = self.norm(&hidden, &self.layers[0].norm, self.config.rms_norm_eps)?;
-            for (index, kept) in kept.iter().enumerate() {
-                normed = self.layer(index, &hidden, normed, &pass, kept, &mut |_, _| Ok(()))?;
-                limit_queue(b, index, part.len())?;
-            }
-            past += part.len();
+            let rows = part.len();
+            let normed = self.run_layers(&self.embed(part)?, &self.pass(past, rows)?, kept)?;
+            past += rows;
             let skipped = first.saturating_sub(before);
-            before += part.len();
-            if skipped < part.len() {
-                logits.extend(self.logits(&normed, part.len(), skipped)?);
+            before += rows;
+            if skipped == 0 {
+                take(&normed, rows)?;
+            } else if skipped < rows {
+                let width = self.config.embedding_length;
+                let wanted = self.backend.rows_from_d(&normed, width, skipped)?;
+                take(&wanted, rows - skipped)?;
             }
         }
-        Ok(logits)
+        Ok(())
+    }
+
+    /// `hidden` through all layers, and the norm for the output matrix.
+    fn run_layers(
+        &self,
+        hidden: &DeviceTensor,
+        pass: &Pass,
+        kept: &[DeviceLayerState],
+    ) -> Result<DeviceTensor> {
+        let mut normed = self.norm(hidden, &self.layers[0].norm, self.config.rms_norm_eps)?;
+        for (index, kept) in kept.iter().enumerate() {
+            normed = self.layer(index, hidden, normed, pass, kept, &mut |_, _| Ok(()))?;
+            limit_queue(&self.backend, index, pass.rows)?;
+        }
+        Ok(normed)
+    }
+
+    fn embedding_values(&self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+        let mut rows = Vec::with_capacity(tokens.len() * self.config.embedding_length);
+        for token in tokens {
+            self.embedding.row_into(token.0 as usize, &mut rows)?;
+        }
+        Ok(rows)
     }
 
     fn embed(&self, tokens: &[TokenId]) -> Result<DeviceTensor> {
         match &self.embedding {
             GgufMatrix::Quantized(_, table) => scaled_rows(&self.backend, table, tokens, 1.0),
-            dense => {
-                let mut rows = Vec::with_capacity(tokens.len() * self.config.embedding_length);
-                for token in tokens {
-                    dense.row_into(token.0 as usize, &mut rows)?;
-                }
-                self.backend.upload(&rows)
-            }
+            GgufMatrix::Dense { .. } => self.backend.upload(&self.embedding_values(tokens)?),
         }
     }
 
+    /// The tables of `rows` positions after `past`.
+    fn host_rope(&self, past: usize, rows: usize) -> Result<HostRope> {
+        let cfg = &self.config;
+        HostRope::new(cfg.rope_width, past..past + rows, cfg.rope_freq_base, None)
+    }
+
     fn pass(&self, past: usize, rows: usize) -> Result<Pass> {
-        let (cfg, b) = (&self.config, &self.backend);
-        let rope = HostRope::new(cfg.rope_width, past..past + rows, cfg.rope_freq_base, None)?;
+        let b = &self.backend;
         Ok(Pass {
             rows,
             past,
             spans: b.text_spans_after(rows, past)?,
-            rope: rope.upload(b, 0, rows)?,
+            rope: self.host_rope(past, rows)?.upload(b, 0, rows)?,
         })
     }
 
@@ -377,16 +634,6 @@ impl Qwen35DeviceModel {
         self.backend
             .rmsnorm_rows_d(x, weight.len(), weight, eps, &out)?;
         Ok(out)
-    }
-
-    /// The logits of rows `first..rows` of what the last layer returned.
-    fn logits(&self, normed: &DeviceTensor, rows: usize, first: usize) -> Result<Vec<f32>> {
-        let (cfg, b) = (&self.config, &self.backend);
-        if first == 0 {
-            return output_logits(b, &self.output, normed, rows, cfg.vocab);
-        }
-        let wanted = b.rows_from_d(normed, cfg.embedding_length, first)?;
-        output_logits(b, &self.output, &wanted, rows - first, cfg.vocab)
     }
 
     /// One layer: `hidden` holds a row a token and is changed, and `x` is its norm for

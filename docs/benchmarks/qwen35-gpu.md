@@ -63,11 +63,40 @@ llama.cpp's prompts had about 44 s of steady work. Its ROCm build crashed at the
 
 Each stage was waited for alone, which adds 5 to 7% to the whole of 163 ms.
 
-A written token takes 7.1 ms, of which the device needs 6.3 to 6.5. So replaying its
-launches, or finding the largest logit on the device, cannot make it much shorter: the
-device has to do less, or the same in fewer launches. bda2474 did the second: 14 launches
+A written token takes 7.1 ms, of which the device needs 6.3 to 6.5. From that I concluded that
+replaying its launches could not make it much shorter. That was wrong, as cfb6986 shows: the
+device waits between launches, and replayed, the same kernels take it 0.9 ms less. Fewer
+launches helped as well. bda2474 did the second: 14 launches
 in place of 22 for a DeltaNet layer, and 6.3 ms. The first token written in a process
 takes 0.1 s more.
+
+## Written tokens at cfb6986: replayed, and picked on the device
+
+`record_steps` with `extend_top`, 2026-12-31. Tokens a second after 128, 60 s a run, two runs
+each, in turns with llama.cpp b13368:
+
+| Qwen3.5-2B | launched, host picks | replayed, device picks | llama.cpp |
+|---|---|---|---|
+| RTX 4080 Laptop, CUDA | 167.0 | 225.5 (0.93x) | 242 |
+| RX 6600M, Vulkan | 104.3 | 122.0 (0.97x) | 126.0 |
+| RX 6600M, ROCm | 108.2 | 115.8 | |
+
+What each does alone, as the median time of a token in ms; on CUDA from a probe of the same
+design, on AMD one run each:
+
+| | neither | replayed | device picks | both |
+|---|---|---|---|---|
+| CUDA (mean) | 5.84 | 5.13 | 5.60 | 4.37 |
+| Vulkan | 9.56 | 9.10 | 8.56 | 8.10 |
+| ROCm | 9.14 | 8.97 | 8.76 | 8.57 |
+
+- On AMD the two add up. On CUDA they are worth more together: the card is then busy 97% of
+  the time, and this laptop gives it 104 W in place of 80. A card with a fixed limit should
+  gain less.
+- Recording takes 7 ms once for each state, which about ten tokens earn back. A state that
+  records holds about 50 MB more device memory. 400 recordings one after another grew nothing.
+
+Commands: `local_qwen35_speed`, with `OCELOTL_TIMING_REPLAY=1` and `OCELOTL_TIMING_TOP=1`.
 
 ## Written tokens at 5eb8860: inputs loaded once for four outputs
 
