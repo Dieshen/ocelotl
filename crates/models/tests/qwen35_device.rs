@@ -414,9 +414,10 @@ fn the_tiny_model_replays_as_launched() {
 #[test]
 #[ignore = "needs a GPU"]
 fn experts_may_stay_on_the_host() {
-    for host_layers in [2, 5] {
+    for host_layers in [1, 2, 5] {
         println!("{host_layers} layers on the host:");
         let (cpu, gpu, tokens) = tiny_with("tiny_experts", host_layers);
+        assert_eq!(gpu.host_layers(), host_layers);
         for rows in [tokens.len(), 1] {
             judge(&compare_layers(&cpu, &gpu, &tokens[..rows]), MAX_TINY_NMSE);
         }

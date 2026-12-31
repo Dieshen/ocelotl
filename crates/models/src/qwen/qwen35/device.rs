@@ -558,7 +558,7 @@ impl Qwen35DeviceModel {
         token: TokenId,
     ) -> Result<bool> {
         match step {
-            Step::RecordAfter(_) if self.waits_for_the_host() => {
+            Step::RecordAfter(_) if self.host_layers() > 0 => {
                 *step = Step::Refused("some of the experts are on the host".to_string());
             }
             Step::RecordAfter(0) => {
@@ -837,9 +837,12 @@ impl Qwen35DeviceModel {
         b.add_gated_rows_d(&b.upload(&made)?, &shared, &gate)
     }
 
-    fn waits_for_the_host(&self) -> bool {
-        let mut layers = self.layers.iter();
-        layers.any(|layer| matches!(layer.feed_forward, DeviceFeedForward::HostExperts(_)))
+    /// Layers whose experts are on the host.
+    pub fn host_layers(&self) -> usize {
+        let layers = self.layers.iter();
+        let on_host =
+            layers.filter(|layer| matches!(layer.feed_forward, DeviceFeedForward::HostExperts(_)));
+        on_host.count()
     }
 
     /// One layer alone, from the start of a text, on `hidden` as another program has it.
