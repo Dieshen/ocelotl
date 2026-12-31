@@ -22,7 +22,7 @@ use std::time::Instant;
 use exact::{ExactLinears, should_round};
 use ocelotl_core::TokenId;
 use ocelotl_kernels::{CpuKernelBackend, CpuKernelMode, CubeClKernelBackend};
-use ocelotl_models::qwen::{Qwen35DeviceModel, Qwen35Model};
+use ocelotl_models::qwen::{FeedForward, Qwen35DeviceModel, Qwen35Model};
 
 /// llama.cpp's limit for a backend against its CPU after a matrix product. For the real
 /// file. Like the next one, chosen before the first run.
@@ -48,8 +48,16 @@ fn scalar() -> CpuKernelBackend {
     CpuKernelBackend::with_mode_and_threads(CpuKernelMode::Scalar, threads).expect("a CPU backend")
 }
 
+/// The dense one, and the one with experts.
+const TINY: [&str; 2] = ["tiny", "tiny_experts"];
+
 fn tiny() -> (Qwen35Model, Qwen35DeviceModel, Vec<TokenId>) {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/qwen35/tiny");
+    tiny_in(TINY[0])
+}
+
+fn tiny_in(folder: &str) -> (Qwen35Model, Qwen35DeviceModel, Vec<TokenId>) {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/qwen35");
+    let dir = fixtures.join(folder);
     let load = || Qwen35Model::load(&dir.join("model.gguf"), Arc::new(scalar())).unwrap();
     let tokens = std::fs::read(dir.join("tokens.u32")).unwrap();
     let tokens = tokens.chunks_exact(4);
@@ -127,7 +135,9 @@ fn compare_layers(
             Ok(())
         })
         .unwrap();
-        assert_eq!(steps, if cfg.recurrent[layer] { 12 } else { 11 });
+        let experts = matches!(cfg.feed_forward, FeedForward::Experts(_));
+        let mixer = if cfg.recurrent[layer] { 12 } else { 11 };
+        assert_eq!(steps, mixer + if experts { 3 } else { 0 });
     }
     found
 }
@@ -172,18 +182,28 @@ fn in_pieces(model: &Qwen35DeviceModel, tokens: &[TokenId], sizes: &[usize]) -> 
 #[test]
 #[ignore = "needs a GPU"]
 fn the_tiny_models_layers_match_the_cpu() {
-    let (cpu, gpu, tokens) = tiny();
-    // Up to 8 rows take kernels of their own.
-    for rows in [tokens.len(), 5, 1] {
-        println!("{rows} rows:");
-        judge(&compare_layers(&cpu, &gpu, &tokens[..rows]), MAX_TINY_NMSE);
+    for folder in TINY {
+        let (cpu, gpu, tokens) = tiny_in(folder);
+        // Up to 8 rows take kernels of their own.
+        for rows in [tokens.len(), 5, 1] {
+            println!("{folder}, {rows} rows:");
+            judge(&compare_layers(&cpu, &gpu, &tokens[..rows]), MAX_TINY_NMSE);
+        }
     }
 }
 
 #[test]
 #[ignore = "needs a GPU"]
 fn the_tiny_models_logits_match_the_cpu_in_any_pieces() {
-    let (cpu, gpu, tokens) = tiny();
+    for folder in TINY {
+        println!("{folder}:");
+        logits_match_the_cpu_in_any_pieces(tiny_in(folder));
+    }
+}
+
+fn logits_match_the_cpu_in_any_pieces(
+    (cpu, gpu, tokens): (Qwen35Model, Qwen35DeviceModel, Vec<TokenId>),
+) {
     let want = cpu.extend(&mut cpu.new_state(), &tokens, 0).unwrap();
     for sizes in [
         &[tokens.len()][..],
@@ -314,9 +334,12 @@ fn assert_picks_as_the_host(model: &Qwen35DeviceModel, tokens: &[TokenId], keep:
 #[test]
 #[ignore = "needs a GPU that records"]
 fn the_tiny_model_replays_as_launched() {
+    for folder in TINY {
+        let (_, gpu, tokens) = tiny_in(folder);
+        assert_replays_as_launched(&gpu, &tokens);
+        assert_picks_as_the_host(&gpu, &tokens, 10);
+    }
     let (_, gpu, tokens) = tiny();
-    assert_replays_as_launched(&gpu, &tokens);
-    assert_picks_as_the_host(&gpu, &tokens, 10);
     // A refused request leaves the state as it was.
     let mut empty = gpu.new_state(8).unwrap();
     for keep in [0, 1025] {

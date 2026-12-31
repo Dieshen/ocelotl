@@ -14,7 +14,7 @@ use super::*;
 use crate::gguf::device::{
     HostRope, Joined, Projection, RopeTables, Step, check_keep, gather_logits, limit_queue,
     new_model_id, output_logits, place_output, project, project_each, queue_logits, read_best,
-    read_top, scaled_rows, tops, unsupported,
+    read_top, scaled_rows, tops,
 };
 
 /// Tokens that one pass takes. Attention holds `heads x rows x (past + rows)` scores;
@@ -51,8 +51,27 @@ struct DeviceLayer {
     norm: DeviceTensor,
     mixer: DeviceMixer,
     ffn_norm: DeviceTensor,
-    ffn_gate_up: Joined,
-    ffn_down: Projection,
+    feed_forward: DeviceFeedForward,
+}
+
+struct DeviceSwiGlu {
+    gate_up: Joined,
+    down: Projection,
+}
+
+struct DeviceExperts {
+    choice: Projection,
+    /// One after the other, those of all experts.
+    gate: Projection,
+    up: Projection,
+    down: Projection,
+    shared: DeviceSwiGlu,
+    shared_gate: Projection,
+}
+
+enum DeviceFeedForward {
+    Dense(Box<DeviceSwiGlu>),
+    Experts(Box<DeviceExperts>),
 }
 
 /// What the layers of a [`Qwen35DeviceModel`] keep of the text so far, with room for
@@ -217,15 +236,37 @@ impl Qwen35DeviceModel {
                         k_norm: b.upload(&w.k_norm)?,
                     })),
                 };
-                let FeedForwardWeights::Dense(w) = &layer.feed_forward else {
-                    return Err(unsupported("a layer with experts"));
+                let swiglu = |w: &SwiGlu| -> Result<_> {
+                    Ok(DeviceSwiGlu {
+                        gate_up: Joined::place(b, &[&w.gate, &w.up], round)?,
+                        down: place(&w.down)?,
+                    })
+                };
+                let feed_forward = match &layer.feed_forward {
+                    FeedForwardWeights::Dense(w) => DeviceFeedForward::Dense(Box::new(swiglu(w)?)),
+                    FeedForwardWeights::Experts(w) => {
+                        let shared_gate = GgufMatrix::Dense {
+                            input_features: config.embedding_length,
+                            output_features: 1,
+                            values: w.shared_gate.clone(),
+                        };
+                        // Their products are never rounded.
+                        let place_all = |matrix| Projection::place(b, matrix, false);
+                        DeviceFeedForward::Experts(Box::new(DeviceExperts {
+                            choice: place(&w.choice)?,
+                            gate: place_all(&w.experts.gate)?,
+                            up: place_all(&w.experts.up)?,
+                            down: place_all(&w.experts.down)?,
+                            shared: swiglu(&w.shared)?,
+                            shared_gate: place(&shared_gate)?,
+                        }))
+                    }
                 };
                 Ok(DeviceLayer {
                     norm: b.upload(&layer.norm)?,
                     mixer,
                     ffn_norm: b.upload(&layer.ffn_norm)?,
-                    ffn_gate_up: Joined::place(b, &[&w.gate, &w.up], round)?,
-                    ffn_down: place(&w.down)?,
+                    feed_forward,
                 })
             })
             .collect::<Result<_>>()?;
@@ -665,15 +706,50 @@ impl Qwen35DeviceModel {
         let x = b.add_rmsnorm_d(hidden, &mixed, &layer.ffn_norm, eps)?;
         see("attn_residual", hidden)?;
         see("attn_post_norm", &x)?;
-        let wide = layer.ffn_gate_up.project(b, &x, pass.rows)?;
-        let gated = b.silu_gate_halves_d(&wide, wide.len() / pass.rows / 2)?;
-        let out = project(b, &gated, pass.rows, &layer.ffn_down)?;
+        let out = match &layer.feed_forward {
+            DeviceFeedForward::Dense(w) => self.swiglu(w, &x, pass.rows)?,
+            DeviceFeedForward::Experts(w) => self.experts(w, &x, pass.rows, see)?,
+        };
         see("ffn_out", &out)?;
         let next = self.layers.get(index + 1);
         let next = next.map_or(&self.output_norm, |layer| &layer.norm);
         let normed = b.add_rmsnorm_d(hidden, &out, next, eps)?;
         see("l_out", hidden)?;
         Ok(normed)
+    }
+
+    fn swiglu(&self, w: &DeviceSwiGlu, x: &DeviceTensor, rows: usize) -> Result<DeviceTensor> {
+        let b = &self.backend;
+        let wide = w.gate_up.project(b, x, rows)?;
+        let gated = b.silu_gate_halves_d(&wide, wide.len() / rows / 2)?;
+        project(b, &gated, rows, &w.down)
+    }
+
+    /// Each token through its own experts, whatever others take: for a prompt the weights
+    /// of an expert are read again for every token that takes it.
+    fn experts(
+        &self,
+        w: &DeviceExperts,
+        x: &DeviceTensor,
+        rows: usize,
+        see: DeviceObserver<'_>,
+    ) -> Result<DeviceTensor> {
+        let FeedForward::Experts(shape) = self.config.feed_forward else {
+            unreachable!("the weights are those of the settings");
+        };
+        let b = &self.backend;
+        let logits = project(b, x, rows, &w.choice)?;
+        see("ffn_moe_logits", &logits)?;
+        let chosen = b.choose_experts_d(&logits, shape.count, shape.used)?;
+        see("ffn_moe_weights_norm", chosen.shares())?;
+        let gate = b.experts_product_d(x, &chosen, false, (&w.gate).into())?;
+        let up = b.experts_product_d(x, &chosen, false, (&w.up).into())?;
+        b.silu_gate_d(&gate, &up)?;
+        let made = b.experts_product_d(&gate, &chosen, true, (&w.down).into())?;
+        let shared = self.swiglu(&w.shared, x, rows)?;
+        see("ffn_shexp", &shared)?;
+        let gate = project(b, x, rows, &w.shared_gate)?;
+        b.add_experts_d(&made, &chosen, &shared, &gate)
     }
 
     /// One layer alone, from the start of a text, on `hidden` as another program has it.

@@ -507,7 +507,15 @@ pub(super) fn run_packed_linear(
     out_buf: &WgpuDeviceBuffer,
 ) -> Result<()> {
     if rows <= FEW_ROWS && bias_buf.is_none() && out_features <= 65_535 {
-        return run_packed_rows(x_buf, rows, weight, in_features, out_features, out_buf);
+        return run_packed_rows(
+            x_buf,
+            rows,
+            weight,
+            in_features,
+            out_features,
+            None,
+            out_buf,
+        );
     }
     if weight.block_scales.is_some() && bias_buf.is_none() {
         let shape = (rows, in_features, out_features);

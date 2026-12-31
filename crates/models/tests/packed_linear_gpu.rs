@@ -6,7 +6,7 @@
 
 #![cfg(feature = "_gpu")]
 
-use ocelotl_kernels::cubecl_backend::{GPU_F32_KIND, PackedFormat};
+use ocelotl_kernels::cubecl_backend::{ExpertsWeight, GPU_F32_KIND, PackedFormat};
 use ocelotl_kernels::{CubeClKernelBackend, DeviceLinear, KernelBackend, LinearWeight};
 use ocelotl_loader::{GgmlTensorType, GgufQuantizedRows, LoadedGgufKQuantTensorBytes};
 
@@ -209,6 +209,79 @@ fn one_row_gives_the_products_of_the_weights() {
             let share = (error / size).sqrt();
             println!("{format:?} {k} -> {n}: {share:.1e} of the size of the products");
             assert!(share <= 1e-6, "{format:?} {k} -> {n}: {share:e}");
+        }
+    }
+}
+
+/// Several matrices in one weight, as the experts of a layer are, and for each row the
+/// product with the few it chose. Held to the same limit as one row alone.
+#[test]
+#[ignore = "needs a GPU"]
+fn chosen_matrices_give_their_own_products() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    let (count, used) = (7, 3);
+    // The shapes of Qwen3.6-35B-A3B's experts, there and back, and one that shares no
+    // inputs among the outputs of a thread.
+    for (rows, n, k) in [
+        (1, 512, 2048),
+        (13, 512, 2048),
+        (13, 2048, 512),
+        (5, 40, 2560),
+    ] {
+        for (format, tensor_type, block, elements, halves) in [
+            (
+                PackedFormat::Q4K,
+                GgmlTensorType::Q4K,
+                144,
+                256,
+                &[0, 2][..],
+            ),
+            (PackedFormat::Q5K, GgmlTensorType::Q5K, 176, 256, &[0, 2]),
+            (PackedFormat::Q6K, GgmlTensorType::Q6K, 210, 256, &[208]),
+            (PackedFormat::Q8_0, GgmlTensorType::Q8_0, 34, 32, &[0]),
+        ] {
+            let all = n * count;
+            let data = blocks(all * k / elements, block, halves, 11);
+            let placed = gpu.place_packed_linear(format, &data, all, k).unwrap();
+            let w = dequantized(tensor_type, data, all, k);
+            // Row `r` takes matrices r, r + 2 and r + 5, in turns first.
+            let takes = |r: usize| [r % count, (r + 2) % count, (r + 5) % count];
+            let mut logits = vec![0.0_f32; rows * count];
+            for r in 0..rows {
+                for (place, matrix) in takes(r).into_iter().enumerate() {
+                    logits[r * count + matrix] = 9.0 - place as f32;
+                }
+            }
+            let logits = gpu.upload(&logits).unwrap();
+            let chosen = gpu.choose_experts_d(&logits, count, used).unwrap();
+            // One row for all products of a token, then one for each.
+            for own_rows in [false, true] {
+                let x = uneven(if own_rows { rows * used } else { rows }, k);
+                let xd = gpu.upload(&x).unwrap();
+                let weight = ExpertsWeight::Packed(&placed);
+                let got = gpu.experts_product_d(&xd, &chosen, own_rows, weight);
+                let got = got.unwrap().to_host_owned().unwrap();
+                let (mut error, mut size) = (0.0, 0.0);
+                for (place, got) in got.chunks_exact(n).enumerate() {
+                    let matrix = takes(place / used)[place % used];
+                    let row = if own_rows { place } else { place / used };
+                    let x = &x[row * k..][..k];
+                    let own = w[matrix * n * k..][..n * k].chunks_exact(k);
+                    for (got, w) in got.iter().zip(own) {
+                        let products = w.iter().zip(x);
+                        let products = products.map(|(w, x)| f64::from(*w) * f64::from(*x));
+                        let want: f64 = products.clone().sum();
+                        error += (f64::from(*got) - want).powi(2);
+                        size += products.map(|p| p * p).sum::<f64>();
+                    }
+                }
+                let share = (error / size).sqrt();
+                println!("{format:?} {rows} rows, {k} -> {n}, {own_rows}: {share:.1e}");
+                assert!(
+                    share <= 1e-6,
+                    "{format:?} {rows} rows, {k} -> {n}: {share:e}"
+                );
+            }
         }
     }
 }
