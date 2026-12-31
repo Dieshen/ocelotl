@@ -55,6 +55,15 @@ impl PackedFormat {
         }
     }
 
+    /// Weights of a row that a thread of `packed_rows` takes at a time.
+    pub(super) fn unit(self) -> usize {
+        match self {
+            Self::Q4K | Self::Q5K => 32,
+            Self::Q6K => 64,
+            Self::Q8_0 => 8,
+        }
+    }
+
     /// Bits of a weight, for the formats whose products can run in signed bytes.
     fn rounded_bits(self) -> Option<usize> {
         match self {

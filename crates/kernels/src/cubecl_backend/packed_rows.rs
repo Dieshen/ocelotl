@@ -28,6 +28,10 @@ const OUTPUTS: usize = 4;
 /// 171 with sixteen. On ROCm it took 124, 118 and 113. The smallest product,
 /// 2560 -> 512, is fastest with four, by one or two microseconds.
 const SIX_BIT_OUTPUTS: usize = 8;
+/// Outputs of a K format that one thread computes side by side, for one row. They need
+/// the same inputs, which it then loads once: the inputs of a 2048 -> 12288 product, read
+/// again for every output, are seven times its Q4_K weights.
+const TOGETHER: usize = 4;
 /// Values per vector load.
 const LANES: usize = 4;
 
@@ -56,6 +60,12 @@ pub(super) fn run_packed_rows(
     } else {
         1
     };
+    // No more than leaves every thread of an output some of its weights.
+    let units = in_features / weight.format.unit();
+    let mut together = if rows == 1 { TOGETHER.min(outputs) } else { 1 };
+    while together > 1 && THREADS * together / outputs > units {
+        together /= 2;
+    }
     let cubes = u32::try_from(out_features / outputs)
         .ok()
         .filter(|n| *n <= 65_535)
@@ -87,6 +97,7 @@ pub(super) fn run_packed_rows(
                 out_features,
                 rows,
                 outputs,
+                together,
                 weight.format == PackedFormat::Q5K,
             );
         },
@@ -103,6 +114,7 @@ pub(super) fn run_packed_rows(
                 out_features,
                 rows,
                 outputs,
+                together,
             );
         },
         PackedFormat::Q8_0 => unsafe {
@@ -140,68 +152,98 @@ fn packed_nibbles_kernel<N: Size>(
     width: usize,
     #[comptime] rows: usize,
     #[comptime] outputs: usize,
+    #[comptime] together: usize,
     #[comptime] fifth: bool,
 ) {
-    let share = comptime!(THREADS / outputs);
+    let share = comptime!(THREADS * together / outputs);
     let tid = UNIT_POS as usize;
-    let output = CUBE_POS_X as usize * outputs + tid / share;
+    let first = CUBE_POS_X as usize * outputs + tid / share * together;
     // In vectors.
     let (block, nibbles) = comptime!(if fifth { (11usize, 3usize) } else { (9, 1) });
-    let mut sums = zeros(rows);
+    let mut sums = zeros(comptime!(rows * together));
+    // Several outputs share one row's inputs. For more rows they would not fit registers.
+    let held = comptime!(together > 1);
+    let mut inputs = Array::<Vector<f32, N>>::new(comptime!(2 * LANES));
     for unit in range_stepped(tid % share, k / 32, share) {
-        let base = (output * (k / 256) + unit / 8) * block;
         let (pair, half) = (unit % 8 / 2, unit % 2);
-        let header = data[base];
-        let packed = data[base + nibbles + unit % 8];
-        let mut fifths = Vector::<u32, N>::new(0);
-        if fifth {
-            fifths = data[base + 1 + half];
-        }
-        let (scale, min) = (
-            half_from_bits(header.extract(0usize) & 0xffff),
-            half_from_bits(header.extract(0usize) >> 16),
-        );
         let at = unit / 8 * 64 + pair * 16 + half * 4;
-        #[unroll]
-        for high in 0..2u32 {
-            let group = pair as u32 * 2 + high;
-            // ggml's packing, as `group_scale_and_min` reads it.
-            let first = byte_of(header.extract(1usize), group % 4);
-            let second = byte_of(header.extract(2usize), group % 4);
-            let mut s = first & 0x3f;
-            let mut m = second & 0x3f;
-            if group >= 4 {
-                let low = byte_of(header.extract(3usize), group % 4);
-                s = (low & 0x0f) | ((first >> 6) << 4);
-                m = (low >> 4) | ((second >> 6) << 4);
-            }
-            let (s, m) = (scale * f32::cast_from(s), min * f32::cast_from(m));
-            let mut dots = zeros(rows);
-            let mut totals = zeros(rows);
+        let mut sum_of_held = zeros(2usize);
+        if held {
             #[unroll]
-            for w in 0..LANES {
-                let mut word = (packed.extract(w) >> (high * 4)) & 0x0f0f_0f0f;
-                if fifth {
-                    word |= ((fifths.extract(w) >> group) & 0x0101_0101) << 4;
-                }
+            for high in 0..2usize {
                 #[unroll]
-                for r in 0..rows {
-                    let xs = x[r * (k / LANES) + at + high as usize * 8 + w];
+                for w in 0..LANES {
+                    let xs = x[at + high * 8 + w];
+                    inputs[high * LANES + w] = xs;
                     #[unroll]
                     for i in 0..LANES {
-                        let q = f32::cast_from(byte_of(word, i as u32));
-                        dots[r] = fma(q, xs.extract(i), dots[r]);
-                        totals[r] += xs.extract(i);
+                        sum_of_held[high] += xs.extract(i);
                     }
                 }
             }
+        }
+        #[unroll]
+        for t in 0..together {
+            let base = ((first + t) * (k / 256) + unit / 8) * block;
+            let header = data[base];
+            let packed = data[base + nibbles + unit % 8];
+            let mut fifths = Vector::<u32, N>::new(0);
+            if fifth {
+                fifths = data[base + 1 + half];
+            }
+            let (scale, min) = (
+                half_from_bits(header.extract(0usize) & 0xffff),
+                half_from_bits(header.extract(0usize) >> 16),
+            );
             #[unroll]
-            for r in 0..rows {
-                sums[r] += s * dots[r] - m * totals[r];
+            for high in 0..2usize {
+                let group = (pair * 2 + high) as u32;
+                // ggml's packing, as `group_scale_and_min` reads it.
+                let first = byte_of(header.extract(1usize), group % 4);
+                let second = byte_of(header.extract(2usize), group % 4);
+                let mut s = first & 0x3f;
+                let mut m = second & 0x3f;
+                if group >= 4 {
+                    let low = byte_of(header.extract(3usize), group % 4);
+                    s = (low & 0x0f) | ((first >> 6) << 4);
+                    m = (low >> 4) | ((second >> 6) << 4);
+                }
+                let (s, m) = (scale * f32::cast_from(s), min * f32::cast_from(m));
+                let mut dots = zeros(rows);
+                let mut totals = zeros(rows);
+                if held {
+                    totals[0] = sum_of_held[high];
+                }
+                #[unroll]
+                for w in 0..LANES {
+                    let mut word = (packed.extract(w) >> (high as u32 * 4)) & 0x0f0f_0f0f;
+                    if fifth {
+                        word |= ((fifths.extract(w) >> group) & 0x0101_0101) << 4;
+                    }
+                    #[unroll]
+                    for r in 0..rows {
+                        let mut xs = inputs[high * LANES + w];
+                        if !held {
+                            xs = x[r * (k / LANES) + at + high * 8 + w];
+                        }
+                        #[unroll]
+                        for i in 0..LANES {
+                            let q = f32::cast_from(byte_of(word, i as u32));
+                            dots[r] = fma(q, xs.extract(i), dots[r]);
+                            if !held {
+                                totals[r] += xs.extract(i);
+                            }
+                        }
+                    }
+                }
+                #[unroll]
+                for r in 0..rows {
+                    sums[t * rows + r] += s * dots[r] - m * totals[r];
+                }
             }
         }
     }
-    add_up(&sums, out, output, width, rows, share);
+    add_up(&sums, out, first, width, rows, together, share);
 }
 
 /// Q6_K. A thread takes 16 lanes of the four runs of half a block at a time, 64
@@ -217,51 +259,70 @@ fn packed_six_kernel<N: Size>(
     width: usize,
     #[comptime] rows: usize,
     #[comptime] outputs: usize,
+    #[comptime] together: usize,
 ) {
-    let share = comptime!(THREADS / outputs);
+    let share = comptime!(THREADS * together / outputs);
     let tid = UNIT_POS as usize;
-    let output = CUBE_POS_X as usize * outputs + tid / share;
-    let mut sums = zeros(rows);
+    let first = CUBE_POS_X as usize * outputs + tid / share * together;
+    let mut sums = zeros(comptime!(rows * together));
+    // As in `packed_nibbles_kernel`.
+    let held = comptime!(together > 1);
+    let mut inputs = Array::<Vector<f32, N>>::new(comptime!(4 * LANES));
     for unit in range_stepped(tid % share, k / 64, share) {
-        let base = (output * (k / 256) + unit / 4) * 210;
         let (half, part) = (unit % 4 / 2, unit % 2);
-        let lows = base + half * 64 + part * 16;
-        let even = sixteen_bytes(data, lows);
-        let odd = sixteen_bytes(data, lows + 32);
-        let highs = sixteen_bytes(data, base + 128 + half * 32 + part * 16);
-        let scale = half_from_bits(word_at(data, base + 208) & 0xffff);
-        let scales = base + 192 + half * 8;
-        let (first, second) = (word_at(data, scales), word_at(data, scales + 4));
         // In vectors.
         let at = unit / 4 * 64 + half * 32 + part * 4;
-        #[unroll]
-        for run in 0..4usize {
-            let bits = run as u32;
-            let pair = if run < 2 { first } else { second };
-            let s = scale * signed_byte(byte_of(pair, bits % 2 * 2 + part as u32));
-            let mut dots = zeros(rows);
+        if held {
             #[unroll]
-            for w in 0..LANES {
-                let low = if run % 2 == 0 { even[w] } else { odd[w] };
-                let word = ((low >> (bits / 2 * 4)) & 0x0f0f_0f0f)
-                    | (((highs[w] >> (bits * 2)) & 0x0303_0303) << 4);
+            for run in 0..4usize {
                 #[unroll]
-                for r in 0..rows {
-                    let xs = x[r * (k / LANES) + at + run * 8 + w];
-                    #[unroll]
-                    for i in 0..LANES {
-                        let q = f32::cast_from(byte_of(word, i as u32)) - 32.0;
-                        dots[r] = fma(q, xs.extract(i), dots[r]);
-                    }
+                for w in 0..LANES {
+                    inputs[run * LANES + w] = x[at + run * 8 + w];
                 }
             }
+        }
+        #[unroll]
+        for t in 0..together {
+            let base = ((first + t) * (k / 256) + unit / 4) * 210;
+            let lows = base + half * 64 + part * 16;
+            let even = sixteen_bytes(data, lows);
+            let odd = sixteen_bytes(data, lows + 32);
+            let highs = sixteen_bytes(data, base + 128 + half * 32 + part * 16);
+            let scale = half_from_bits(word_at(data, base + 208) & 0xffff);
+            let scales = base + 192 + half * 8;
+            let (one, two) = (word_at(data, scales), word_at(data, scales + 4));
             #[unroll]
-            for r in 0..rows {
-                sums[r] += s * dots[r];
+            for run in 0..4usize {
+                let bits = run as u32;
+                let pair = if run < 2 { one } else { two };
+                let s = scale * signed_byte(byte_of(pair, bits % 2 * 2 + part as u32));
+                let mut dots = zeros(rows);
+                #[unroll]
+                for w in 0..LANES {
+                    let low = if run % 2 == 0 { even[w] } else { odd[w] };
+                    let word = ((low >> (bits / 2 * 4)) & 0x0f0f_0f0f)
+                        | (((highs[w] >> (bits * 2)) & 0x0303_0303) << 4);
+                    #[unroll]
+                    for r in 0..rows {
+                        let mut xs = inputs[run * LANES + w];
+                        if !held {
+                            xs = x[r * (k / LANES) + at + run * 8 + w];
+                        }
+                        #[unroll]
+                        for i in 0..LANES {
+                            let q = f32::cast_from(byte_of(word, i as u32)) - 32.0;
+                            dots[r] = fma(q, xs.extract(i), dots[r]);
+                        }
+                    }
+                }
+                #[unroll]
+                for r in 0..rows {
+                    sums[t * rows + r] += s * dots[r];
+                }
             }
         }
     }
-    add_up(&sums, out, output, width, rows, share);
+    add_up(&sums, out, first, width, rows, together, share);
 }
 
 /// Q8_0, one output per cube. Threads side by side must read words side by side:
@@ -304,7 +365,7 @@ fn packed_bytes_kernel(
             }
         }
     }
-    add_up(&sums, out, output, width, rows, THREADS);
+    add_up(&sums, out, output, width, rows, 1usize, THREADS);
 }
 
 #[cube]
@@ -331,8 +392,8 @@ fn sixteen_bytes(data: &[u32], at: usize) -> Array<u32> {
     words
 }
 
-/// Add up `sums` over each `share` threads of the cube, and write column `output`
-/// of `rows` rows of `width`.
+/// Add up `sums` over each `share` threads of the cube, and write the columns from
+/// `output` on, `together` of them, of `rows` rows of `width`.
 #[cube]
 fn add_up(
     sums: &Array<f32>,
@@ -340,13 +401,15 @@ fn add_up(
     output: usize,
     width: usize,
     #[comptime] rows: usize,
+    #[comptime] together: usize,
     #[comptime] share: usize,
 ) {
     let tid = UNIT_POS as usize;
-    let mut shared = Shared::<[f32]>::new_slice(comptime!(THREADS * rows));
+    let cells = comptime!(rows * together);
+    let mut shared = Shared::<[f32]>::new_slice(comptime!(THREADS * rows * together));
     #[unroll]
-    for r in 0..rows {
-        shared[r * THREADS + tid] = sums[r];
+    for n in 0..cells {
+        shared[n * THREADS + tid] = sums[n];
     }
     sync_cube();
     // From the built-in: a counter that starts as a constant cannot change.
@@ -354,8 +417,8 @@ fn add_up(
     while half > 0 {
         if tid % share < half {
             #[unroll]
-            for r in 0..rows {
-                shared[r * THREADS + tid] += shared[r * THREADS + tid + half];
+            for n in 0..cells {
+                shared[n * THREADS + tid] += shared[n * THREADS + tid + half];
             }
         }
         sync_cube();
@@ -363,8 +426,11 @@ fn add_up(
     }
     if tid % share == 0 {
         #[unroll]
-        for r in 0..rows {
-            out[r * width + output] = shared[r * THREADS + tid];
+        for t in 0..together {
+            #[unroll]
+            for r in 0..rows {
+                out[r * width + output + t] = shared[(t * rows + r) * THREADS + tid];
+            }
         }
     }
 }
