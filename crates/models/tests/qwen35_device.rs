@@ -327,24 +327,53 @@ fn the_tiny_model_replays_as_launched() {
     gpu.extend_top(&mut empty, &tokens[..2]).unwrap();
 }
 
-/// Another model's recording must not be replayed for this one.
+/// Another model's recording must not be replayed for this one. The two have different
+/// weights: with the same ones, nobody could tell whose were read.
 #[test]
 #[ignore = "needs a GPU that records"]
 fn a_recording_is_of_one_model() {
     let (_, one, tokens) = tiny();
-    let (_, two, _) = tiny();
-    let mut state = one.new_state(tokens.len()).unwrap().record_steps();
-    let mut plain = one.new_state(tokens.len()).unwrap();
+    let two = other_tiny();
+    let new_state = || one.new_state(tokens.len()).unwrap();
+    let first = &tokens[..1];
+    let logits = one.extend(&mut new_state(), first, 0).unwrap();
+    let others = two.extend(&mut new_state(), first, 0).unwrap();
+    assert!(nmse(&others, &logits) > 1e-3, "the two models are alike");
+
+    let (mut state, mut plain) = (new_state().record_steps(), new_state());
     for token in tokens[..6].chunks(1) {
         one.extend(&mut state, token, 0).unwrap();
         one.extend(&mut plain, token, 0).unwrap();
     }
+    assert_eq!(state.replays_steps(), Ok(true));
+    let mut go_on = |model: &Qwen35DeviceModel, tokens: &[TokenId]| {
+        for token in tokens.chunks(1) {
+            let want = model.extend(&mut plain, token, 0).unwrap();
+            assert!(model.extend(&mut state, token, 0).unwrap() == want);
+        }
+    };
+    go_on(&two, &tokens[6..10]);
+    // Its own model may go on with it, and it may outlive that model.
+    go_on(&one, &tokens[10..14]);
     drop(one);
-    // The same weights in other memory: the same logits, launched.
-    for token in tokens[6..10].chunks(1) {
-        let want = two.extend(&mut plain, token, 0).unwrap();
-        assert!(two.extend(&mut state, token, 0).unwrap() == want);
+    go_on(&two, &tokens[14..18]);
+}
+
+/// The tiny model with other values in the last tensor of the file.
+fn other_tiny() -> Qwen35DeviceModel {
+    let file = "../../fixtures/qwen35/tiny/model.gguf";
+    let mut bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+    let last = bytes.len() - 256 * size_of::<f32>();
+    for value in bytes[last..].chunks_exact_mut(4) {
+        let other = f32::from_le_bytes((&*value).try_into().unwrap()) * 1.5;
+        value.copy_from_slice(&other.to_le_bytes());
     }
+    let name = format!("ocelotl-other-tiny-{}.gguf", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    let model = Qwen35Model::load(&path, Arc::new(scalar()));
+    std::fs::remove_file(&path).unwrap();
+    Qwen35DeviceModel::place(model.unwrap(), CubeClKernelBackend::new_gpu(0)).unwrap()
 }
 
 #[test]

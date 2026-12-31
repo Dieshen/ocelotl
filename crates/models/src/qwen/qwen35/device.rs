@@ -112,7 +112,8 @@ impl Qwen35DeviceState {
     ///
     /// Off by default. While the step is being recorded, some milliseconds once for each
     /// state, work of another thread fails if its queue shares a device stream with this
-    /// one's ([`CubeClKernelBackend::record`]).
+    /// one's ([`CubeClKernelBackend::record`]). A state that records holds on to about
+    /// 50 MB more device memory (Qwen3.5-2B on CUDA), which matters if many are kept.
     pub fn record_steps(mut self) -> Self {
         self.step = Step::to_be_recorded();
         self
