@@ -170,6 +170,49 @@ fn packed_weights_unpack_as_the_loader_dequantizes_them() {
     }
 }
 
+/// One row, as a written token has: its threads take one, two or four outputs at a time,
+/// by how long the row is. The limit is my own, set before the first run: a millionth of
+/// the size of the products is ten f32 roundings or so.
+#[test]
+#[ignore = "needs a GPU"]
+fn one_row_gives_the_products_of_the_weights() {
+    let gpu = CubeClKernelBackend::new_gpu(0);
+    // Outputs that fill cubes, and some that do not.
+    for (n, k) in [
+        (80, 512),
+        (80, 1024),
+        (80, 2048),
+        (24, 6144),
+        (82, 2048),
+        (40, 2560),
+    ] {
+        for (format, tensor_type, block, halves) in [
+            (PackedFormat::Q4K, GgmlTensorType::Q4K, 144, &[0, 2][..]),
+            (PackedFormat::Q5K, GgmlTensorType::Q5K, 176, &[0, 2]),
+            (PackedFormat::Q6K, GgmlTensorType::Q6K, 210, &[208]),
+        ] {
+            let data = blocks(n * k / 256, block, halves, 9);
+            let placed = gpu.place_packed_linear(format, &data, n, k).unwrap();
+            let w = dequantized(tensor_type, data, n, k);
+            let x = uneven(1, k);
+            let out = gpu.alloc(n).unwrap();
+            gpu.linear_placed_d(&gpu.upload(&x).unwrap(), 1, &placed, None, &out)
+                .unwrap();
+            let got = out.to_host_owned().unwrap();
+            let (mut error, mut size) = (0.0, 0.0);
+            for (got, w) in got.iter().zip(w.chunks_exact(k)) {
+                let products = w.iter().zip(&x).map(|(w, x)| f64::from(*w) * f64::from(*x));
+                let want: f64 = products.clone().sum();
+                error += (f64::from(*got) - want).powi(2);
+                size += products.map(|p| p * p).sum::<f64>();
+            }
+            let share = (error / size).sqrt();
+            println!("{format:?} {k} -> {n}: {share:.1e} of the size of the products");
+            assert!(share <= 1e-6, "{format:?} {k} -> {n}: {share:e}");
+        }
+    }
+}
+
 /// Inputs that share a scale.
 const INPUT_GROUP: usize = if cfg!(feature = "cubecl-cuda") {
     64

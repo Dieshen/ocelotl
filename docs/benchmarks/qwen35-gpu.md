@@ -69,6 +69,34 @@ device has to do less, or the same in fewer launches. bda2474 did the second: 14
 in place of 22 for a DeltaNet layer, and 6.3 ms. The first token written in a process
 takes 0.1 s more.
 
+## Written tokens at 5eb8860: inputs loaded once for four outputs
+
+Tokens a second after 128, each pair in turns:
+
+| | 6781179 | 5eb8860 | llama.cpp b13368 |
+|---|---|---|---|
+| Qwen3.5-2B, RTX 4080 Laptop, CUDA | 157.8 | 167.2 (0.69x) | 241 |
+| Qwen3.5-2B, RX 6600M, Vulkan | 101.4 | 104.0 | 125, some hours earlier |
+| Qwen3.5-2B, RX 6600M, ROCm | 103.7 | 108.2 | |
+| Gemma4 E4B, RTX 4080 Laptop, CUDA, replayed | 94.3 | 95.7 (0.97x) | 98.6 |
+| Gemma4 E4B, RX 6600M, Vulkan / ROCm | 48.8 / 46.2 | 49.1 / 46.6 | |
+
+The 2B's speeds were measured on 593366b, which does the same for its shapes, bit for bit.
+
+What led there, one row of Q4_K 2048 -> 12288 on CUDA, in us: everything 52.3; reading the
+weights alone 36.8; weights and inputs without unpacking or multiplying 50.9. Every output
+read all inputs again, 100 MB for 14 MB of weights. Now a thread takes four outputs side by
+side, and the product takes 39.6. The products of a token went from 4.59 to 3.84 ms.
+
+- Only where the row's units divide evenly among the threads. With some of them idle,
+  Q6_K 2560 -> 512 took 16% longer on ROCm.
+- One product got slower: Q4_K 6144 -> 2048 on Vulkan, by 6%.
+- The first written token of a process takes 0.1 s longer, once.
+
+Tried on the way, and dropped: other numbers of threads and outputs a workgroup (1.5% on
+CUDA), and placing a weight's bits in a float in place of converting it (nothing). Unpacking
+and multiplying are hidden behind the loads.
+
 ## Tried and dropped: several tokens in one pass over a DeltaNet line
 
 A thread can take a chunk of tokens at once: the line's products with all their keys, then
