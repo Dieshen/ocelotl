@@ -186,6 +186,20 @@ impl RowsWeight {
     pub fn out_features(&self) -> usize {
         self.out_features
     }
+
+    pub fn in_features(&self) -> usize {
+        self.in_features
+    }
+
+    /// The weights, if they are in f32.
+    pub(super) fn f32_handle(&self, op: &str) -> Result<cubecl::server::Handle> {
+        if self.precision != Precision::F32 || self.bf16 || self.scales.is_some() {
+            return Err(cubecl_wgpu_err(format!(
+                "{op}: a weight that is not in f32"
+            )));
+        }
+        Ok(self.handle.clone())
+    }
 }
 
 /// Where each text of a batch sits when their rows are laid end to end, on the

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ocelotl_core::{InvalidRequestError, OcelotlError, Result, RuntimeError, TokenId};
 use ocelotl_kernels::cubecl_backend::{
-    PackedFormat, Precision, RowsWeight, TOP_GROUP, best_of, top_of,
+    ExpertsWeight, PackedFormat, Precision, RowsWeight, TOP_GROUP, best_of, top_of,
 };
 use ocelotl_kernels::rope::rope_tables_ggml;
 use ocelotl_kernels::{CubeClKernelBackend, DeviceLinear, DeviceTensor, KernelBackend};
@@ -70,6 +70,15 @@ impl Projection {
                 Precision::F32,
             )?),
         })
+    }
+}
+
+impl<'a> From<&'a Projection> for ExpertsWeight<'a> {
+    fn from(matrix: &'a Projection) -> Self {
+        match matrix {
+            Projection::Packed(w) => Self::Packed(w),
+            Projection::Dense(w) => Self::Dense(w),
+        }
     }
 }
 

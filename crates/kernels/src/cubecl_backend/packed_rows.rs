@@ -12,6 +12,8 @@
 use cubecl::prelude::*;
 use ocelotl_core::Result;
 
+use super::dispatch::grid;
+use super::experts_ops::expert_at;
 use super::packed_linear::{
     PackedFormat, PackedWeight, byte_of, half_from_bits, signed_byte, word_at,
 };
@@ -35,16 +37,36 @@ const TOGETHER: usize = 4;
 /// Values per vector load.
 const LANES: usize = 4;
 
-/// `out = x · wᵀ`, for `x` of `rows` rows.
+/// Which of the matrices that lie one after the other in a weight to multiply with: a
+/// product of its own for each of `ids`.
+pub(super) struct Chosen<'a> {
+    pub(super) ids: &'a WgpuDeviceBuffer,
+    /// Matrices there are.
+    pub(super) count: usize,
+    /// Products that read the same row of `x`.
+    pub(super) per_row: usize,
+}
+
+/// `out = x · wᵀ`, for `x` of `rows` rows. With `chosen`, one row for each of its
+/// products, `out_features` being those of one matrix.
 pub(super) fn run_packed_rows(
     x: &WgpuDeviceBuffer,
     rows: usize,
     weight: &PackedWeight,
     in_features: usize,
     out_features: usize,
+    chosen: Option<Chosen<'_>>,
     out: &WgpuDeviceBuffer,
 ) -> Result<()> {
-    if x.len_f32 != rows * in_features || out.len_f32 != rows * out_features {
+    let (places, count, per_row) = match &chosen {
+        Some(chosen) => (chosen.ids.len_f32, chosen.count, chosen.per_row),
+        None => (rows, 1, 1),
+    };
+    let one_row_each = chosen.is_none() || rows == 1 && places % per_row == 0;
+    if !one_row_each
+        || x.len_f32 != places / per_row * in_features
+        || out.len_f32 != places * out_features
+    {
         return Err(cubecl_wgpu_err(format!(
             "packed rows: x={} out={} for {rows} rows of {in_features}->{out_features}",
             x.len_f32, out.len_f32
@@ -71,11 +93,15 @@ pub(super) fn run_packed_rows(
         .ok()
         .filter(|n| *n <= 65_535)
         .ok_or_else(|| cubecl_wgpu_err("packed rows: too many outputs for one dispatch"))?;
+    let client = &weight.client;
+    let products = if chosen.is_some() { places } else { 1 };
     let (cubes, dim) = (
-        CubeCount::Static(cubes, 1, 1),
+        grid(client, "packed rows", [cubes as usize, products, 1])?,
         CubeDim::new_1d(THREADS as u32),
     );
-    let client = &weight.client;
+    // Without a choice nothing reads them, but every binding needs a buffer.
+    let ids = chosen.as_ref().map_or(x, |chosen| chosen.ids);
+    let ids_arg = || unsafe { BufferArg::from_raw_parts(ids.clone_handle(), ids.len_f32) };
     let output = client.empty(size_of::<f32>() * out.len_f32);
     // SAFETY, of all three: `x` and the output have the lengths checked above,
     // and the block bytes were checked against the matrix when it was placed. A
@@ -93,9 +119,13 @@ pub(super) fn run_packed_rows(
                 LANES,
                 x_arg(),
                 data_arg(weight.words / LANES * LANES),
+                ids_arg(),
                 out_arg(),
                 in_features,
                 out_features,
+                count,
+                per_row,
+                chosen.is_some(),
                 rows,
                 outputs,
                 together,
@@ -110,9 +140,13 @@ pub(super) fn run_packed_rows(
                 LANES,
                 x_arg(),
                 data_arg(weight.words),
+                ids_arg(),
                 out_arg(),
                 in_features,
                 out_features,
+                count,
+                per_row,
+                chosen.is_some(),
                 rows,
                 outputs,
                 together,
@@ -125,9 +159,13 @@ pub(super) fn run_packed_rows(
                 dim,
                 x_arg(),
                 data_arg(weight.words),
+                ids_arg(),
                 out_arg(),
                 in_features,
                 out_features,
+                count,
+                per_row,
+                chosen.is_some(),
                 rows,
             );
         },
@@ -148,9 +186,13 @@ pub(super) fn run_packed_rows(
 fn packed_nibbles_kernel<N: Size>(
     x: &[Vector<f32, N>],
     data: &[Vector<u32, N>],
+    ids: &[f32],
     out: &mut [f32],
     k: usize,
     width: usize,
+    count: usize,
+    per_row: usize,
+    #[comptime] chosen: bool,
     #[comptime] rows: usize,
     #[comptime] outputs: usize,
     #[comptime] together: usize,
@@ -159,6 +201,7 @@ fn packed_nibbles_kernel<N: Size>(
     let share = comptime!(THREADS * together / outputs);
     let tid = UNIT_POS as usize;
     let first = CUBE_POS_X as usize * outputs + tid / share * together;
+    let (from, rows_before, products_before) = place_of(ids, k, width, count, per_row, chosen);
     // In vectors.
     let (block, nibbles) = comptime!(if fifth { (11usize, 3usize) } else { (9, 1) });
     let mut sums = zeros(comptime!(rows * together));
@@ -174,7 +217,7 @@ fn packed_nibbles_kernel<N: Size>(
             for high in 0..2usize {
                 #[unroll]
                 for w in 0..LANES {
-                    let xs = x[at + high * 8 + w];
+                    let xs = x[from / LANES + at + high * 8 + w];
                     inputs[high * LANES + w] = xs;
                     #[unroll]
                     for i in 0..LANES {
@@ -185,7 +228,7 @@ fn packed_nibbles_kernel<N: Size>(
         }
         #[unroll]
         for t in 0..together {
-            let base = ((first + t) * (k / 256) + unit / 8) * block;
+            let base = ((rows_before + first + t) * (k / 256) + unit / 8) * block;
             let header = data[base];
             let packed = data[base + nibbles + unit % 8];
             let mut fifths = Vector::<u32, N>::new(0);
@@ -225,7 +268,7 @@ fn packed_nibbles_kernel<N: Size>(
                     for r in 0..rows {
                         let mut xs = inputs[high * LANES + w];
                         if !held {
-                            xs = x[r * (k / LANES) + at + high * 8 + w];
+                            xs = x[from / LANES + r * (k / LANES) + at + high * 8 + w];
                         }
                         #[unroll]
                         for i in 0..LANES {
@@ -244,7 +287,15 @@ fn packed_nibbles_kernel<N: Size>(
             }
         }
     }
-    add_up(&sums, out, first, width, rows, together, share);
+    add_up(
+        &sums,
+        out,
+        products_before + first,
+        width,
+        rows,
+        together,
+        share,
+    );
 }
 
 /// Q6_K. A thread takes 16 lanes of the four runs of half a block at a time, 64
@@ -255,9 +306,13 @@ fn packed_nibbles_kernel<N: Size>(
 fn packed_six_kernel<N: Size>(
     x: &[Vector<f32, N>],
     data: &[u32],
+    ids: &[f32],
     out: &mut [f32],
     k: usize,
     width: usize,
+    count: usize,
+    per_row: usize,
+    #[comptime] chosen: bool,
     #[comptime] rows: usize,
     #[comptime] outputs: usize,
     #[comptime] together: usize,
@@ -265,6 +320,7 @@ fn packed_six_kernel<N: Size>(
     let share = comptime!(THREADS * together / outputs);
     let tid = UNIT_POS as usize;
     let first = CUBE_POS_X as usize * outputs + tid / share * together;
+    let (from, rows_before, products_before) = place_of(ids, k, width, count, per_row, chosen);
     let mut sums = zeros(comptime!(rows * together));
     // As in `packed_nibbles_kernel`.
     let held = comptime!(together > 1);
@@ -278,13 +334,13 @@ fn packed_six_kernel<N: Size>(
             for run in 0..4usize {
                 #[unroll]
                 for w in 0..LANES {
-                    inputs[run * LANES + w] = x[at + run * 8 + w];
+                    inputs[run * LANES + w] = x[from / LANES + at + run * 8 + w];
                 }
             }
         }
         #[unroll]
         for t in 0..together {
-            let base = ((first + t) * (k / 256) + unit / 4) * 210;
+            let base = ((rows_before + first + t) * (k / 256) + unit / 4) * 210;
             let lows = base + half * 64 + part * 16;
             let even = sixteen_bytes(data, lows);
             let odd = sixteen_bytes(data, lows + 32);
@@ -307,7 +363,7 @@ fn packed_six_kernel<N: Size>(
                     for r in 0..rows {
                         let mut xs = inputs[run * LANES + w];
                         if !held {
-                            xs = x[r * (k / LANES) + at + run * 8 + w];
+                            xs = x[from / LANES + r * (k / LANES) + at + run * 8 + w];
                         }
                         #[unroll]
                         for i in 0..LANES {
@@ -323,7 +379,15 @@ fn packed_six_kernel<N: Size>(
             }
         }
     }
-    add_up(&sums, out, first, width, rows, together, share);
+    add_up(
+        &sums,
+        out,
+        products_before + first,
+        width,
+        rows,
+        together,
+        share,
+    );
 }
 
 /// Q8_0, one output per cube. Threads side by side must read words side by side:
@@ -332,17 +396,22 @@ fn packed_six_kernel<N: Size>(
 fn packed_bytes_kernel(
     x: &[f32],
     data: &[u32],
+    ids: &[f32],
     out: &mut [f32],
     k: usize,
     width: usize,
+    count: usize,
+    per_row: usize,
+    #[comptime] chosen: bool,
     #[comptime] rows: usize,
 ) {
     let output = CUBE_POS_X as usize;
+    let (from, rows_before, products_before) = place_of(ids, k, width, count, per_row, chosen);
     let mut sums = zeros(rows);
     for unit in range_stepped(UNIT_POS as usize, k / 8, THREADS) {
         // 34 bytes: a half and 32 signed bytes, so every other block starts in
         // the middle of a word.
-        let base = (output * (k / 32) + unit / 4) * 34;
+        let base = ((rows_before + output) * (k / 32) + unit / 4) * 34;
         let scale = half_from_bits(word_at(data, base) & 0xffff);
         let first = (base + 2) / 4 + unit % 4 * 2;
         let aligned = base % 4 == 2;
@@ -361,12 +430,43 @@ fn packed_bytes_kernel(
                 let value = scale * signed_byte(byte_of(word, i as u32));
                 #[unroll]
                 for r in 0..rows {
-                    sums[r] += value * x[r * k + unit * 8 + w * 4 + i];
+                    sums[r] += value * x[from + r * k + unit * 8 + w * 4 + i];
                 }
             }
         }
     }
-    add_up(&sums, out, output, width, rows, 1usize, THREADS);
+    add_up(
+        &sums,
+        out,
+        products_before + output,
+        width,
+        rows,
+        1usize,
+        THREADS,
+    );
+}
+
+/// Of the product this cube works on, with `chosen` one of many: where its row starts in
+/// `x`, the rows of weights before its matrix, and the outputs before its own.
+#[cube]
+fn place_of(
+    ids: &[f32],
+    k: usize,
+    width: usize,
+    count: usize,
+    per_row: usize,
+    #[comptime] chosen: bool,
+) -> (usize, usize, usize) {
+    if chosen {
+        let place = CUBE_POS_Y as usize;
+        (
+            place / per_row * k,
+            expert_at(ids, place, count) * width,
+            place * width,
+        )
+    } else {
+        (usize::new(0), usize::new(0), usize::new(0))
+    }
 }
 
 #[cube]

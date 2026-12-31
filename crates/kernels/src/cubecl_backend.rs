@@ -41,6 +41,8 @@ mod dispatch;
 #[cfg(feature = "_gpu")]
 mod encoder_ops;
 #[cfg(feature = "_gpu")]
+mod experts_ops;
+#[cfg(feature = "_gpu")]
 mod int8_linear;
 #[cfg(feature = "_gpu")]
 mod packed_linear;
@@ -68,6 +70,8 @@ use dispatch::grid;
 use dispatch::wrapped;
 #[cfg(feature = "_gpu")]
 pub use encoder_ops::{Precision, RowsWeight, TextSpans, Turn};
+#[cfg(feature = "_gpu")]
+pub use experts_ops::{ChosenExperts, ExpertsWeight};
 #[cfg(feature = "_gpu")]
 pub use packed_linear::PackedFormat;
 #[cfg(feature = "_gpu")]
