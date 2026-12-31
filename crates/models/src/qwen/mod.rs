@@ -20,4 +20,4 @@ pub use qwen2_5::{
 pub use qwen3_5::{Qwen3_5Config, parse_qwen3_5_config_json};
 #[cfg(feature = "_gpu")]
 pub use qwen35::device::{Qwen35DeviceModel, Qwen35DeviceState};
-pub use qwen35::{Qwen35Config, Qwen35Model, Qwen35State};
+pub use qwen35::{ExpertsShape, FeedForward, Qwen35Config, Qwen35Model, Qwen35State};

@@ -4,6 +4,7 @@
 #[cfg(feature = "_gpu")]
 pub(crate) mod device;
 
+use std::ops::Range;
 use std::path::Path;
 
 use ocelotl_core::{InvalidModelError, OcelotlError, Result, UnsupportedError};
@@ -104,8 +105,10 @@ pub(crate) enum GgufMatrix {
 }
 
 impl GgufMatrix {
-    /// Load `names`, each with its inputs and outputs, in that order.
-    pub(crate) fn load_all(path: &Path, wanted: &[(String, [usize; 2])]) -> Result<Vec<Self>> {
+    /// Load `names` in that order, each with its inputs and outputs. A third number is how
+    /// many matrices of that shape the tensor has: they become one, with their outputs one
+    /// after the other.
+    pub(crate) fn load_all(path: &Path, wanted: &[(String, Vec<usize>)]) -> Result<Vec<Self>> {
         let names: Vec<String> = wanted.iter().map(|(name, _)| name.clone()).collect();
         let quantized = load_native_k_quant_tensors_or_none(path, &names)?;
         let dense_names: Vec<&String> = names
@@ -118,16 +121,17 @@ impl GgufMatrix {
             .iter()
             .zip(quantized)
             .map(|((name, shape), quantized)| {
-                let Some(raw) = quantized else {
+                let Some(mut raw) = quantized else {
                     let tensor = dense.next().expect("one dense tensor per name");
                     check_shape(path, name, &tensor.shape, shape)?;
                     return Ok(Self::Dense {
                         input_features: shape[0],
-                        output_features: shape[1],
+                        output_features: shape[1..].iter().product(),
                         values: tensor.values,
                     });
                 };
                 check_shape(path, name, &raw.shape, shape)?;
+                raw.shape = vec![shape[0], shape[1..].iter().product()];
                 let kind = match raw.tensor_type {
                     GgmlTensorType::Q4K => NativeProjectionKind::Q4K,
                     GgmlTensorType::Q5K => NativeProjectionKind::Q5K,
@@ -207,31 +211,45 @@ impl GgufMatrix {
         x: &[f32],
         rows: usize,
     ) -> Result<Vec<f32>> {
+        self.project_to(kernels, x, rows, 0..self.output_features())
+    }
+
+    pub(crate) fn output_features(&self) -> usize {
+        match self {
+            Self::Quantized(_, table) => table.row_count(),
+            Self::Dense {
+                output_features, ..
+            } => *output_features,
+        }
+    }
+
+    /// [`Self::project`] with only these outputs, as one of several matrices in one.
+    pub(crate) fn project_to(
+        &self,
+        kernels: &dyn KernelBackend,
+        x: &[f32],
+        rows: usize,
+        outputs: Range<usize>,
+    ) -> Result<Vec<f32>> {
+        let mut out = vec![0.0; rows * outputs.len()];
         match self {
             Self::Quantized(kind, table) => {
-                let mut out = vec![0.0; rows * table.row_count()];
-                let width = (table.row_len(), table.row_count());
-                quantized_product(kernels, kind, width, table.bytes(), x, rows, &mut out)?;
-                Ok(out)
+                let row = table.bytes().len() / table.row_count();
+                let data = &table.bytes()[outputs.start * row..outputs.end * row];
+                let width = (table.row_len(), outputs.len());
+                quantized_product(kernels, kind, width, data, x, rows, &mut out)?;
             }
             Self::Dense {
-                input_features,
-                output_features,
+                input_features: inputs,
                 values,
+                ..
             } => {
-                let mut out = vec![0.0; rows * output_features];
-                kernels.linear_out_by_in(
-                    x,
-                    rows,
-                    *input_features,
-                    values,
-                    *output_features,
-                    None,
-                    &mut out,
-                )?;
-                Ok(out)
+                let values = &values[outputs.start * inputs..outputs.end * inputs];
+                let width = outputs.len();
+                kernels.linear_out_by_in(x, rows, *inputs, values, width, None, &mut out)?;
             }
         }
+        Ok(out)
     }
 
     /// Append one output's weights: a token's embedding.

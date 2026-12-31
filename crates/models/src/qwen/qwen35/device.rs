@@ -14,7 +14,7 @@ use super::*;
 use crate::gguf::device::{
     HostRope, Joined, Projection, RopeTables, Step, check_keep, gather_logits, limit_queue,
     new_model_id, output_logits, place_output, project, project_each, queue_logits, read_best,
-    read_top, scaled_rows, tops,
+    read_top, scaled_rows, tops, unsupported,
 };
 
 /// Tokens that one pass takes. Attention holds `heads x rows x (past + rows)` scores;
@@ -217,12 +217,15 @@ impl Qwen35DeviceModel {
                         k_norm: b.upload(&w.k_norm)?,
                     })),
                 };
+                let FeedForwardWeights::Dense(w) = &layer.feed_forward else {
+                    return Err(unsupported("a layer with experts"));
+                };
                 Ok(DeviceLayer {
                     norm: b.upload(&layer.norm)?,
                     mixer,
                     ffn_norm: b.upload(&layer.ffn_norm)?,
-                    ffn_gate_up: Joined::place(b, &[&layer.ffn_gate, &layer.ffn_up], round)?,
-                    ffn_down: place(&layer.ffn_down)?,
+                    ffn_gate_up: Joined::place(b, &[&w.gate, &w.up], round)?,
+                    ffn_down: place(&w.down)?,
                 })
             })
             .collect::<Result<_>>()?;
@@ -663,7 +666,7 @@ impl Qwen35DeviceModel {
         see("attn_residual", hidden)?;
         see("attn_post_norm", &x)?;
         let wide = layer.ffn_gate_up.project(b, &x, pass.rows)?;
-        let gated = b.silu_gate_halves_d(&wide, self.config.feed_forward_length)?;
+        let gated = b.silu_gate_halves_d(&wide, wide.len() / pass.rows / 2)?;
         let out = project(b, &gated, pass.rows, &layer.ffn_down)?;
         see("ffn_out", &out)?;
         let next = self.layers.get(index + 1);
