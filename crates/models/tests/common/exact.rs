@@ -22,7 +22,7 @@ use rayon::prelude::*;
 pub struct ExactLinears {
     cpu: CpuKernelBackend,
     peaks: Mutex<BTreeMap<(usize, usize), f32>>,
-    /// Round Q4_K and Q6_K layers as the GPU does for a prompt.
+    /// Round the layers in K-quants as the GPU does for a prompt.
     rounds: bool,
 }
 
@@ -34,6 +34,15 @@ pub fn should_round() -> bool {
     let kind = gpu.place_linear(&small, 16, 16).unwrap().kind();
     cfg!(feature = "cubecl-cuda")
         || cfg!(any(feature = "cubecl-vulkan", feature = "cubecl-hip")) && kind == GPU_F32_KIND
+}
+
+/// Which formats those are: not Q5_K on CUDA, where it fails the logit gate.
+fn rounded_here(tensor_type: GgmlTensorType) -> bool {
+    match tensor_type {
+        GgmlTensorType::Q4K | GgmlTensorType::Q6K => true,
+        GgmlTensorType::Q5K => !cfg!(feature = "cubecl-cuda"),
+        _ => false,
+    }
 }
 
 /// Inputs that share a scale.
@@ -93,9 +102,7 @@ impl ExactLinears {
             data: data.to_vec(),
         })?;
         // The output matrix, wider than any layer's, is not rounded.
-        let rounds = self.rounds
-            && outputs < 100_000
-            && matches!(tensor_type, GgmlTensorType::Q4K | GgmlTensorType::Q6K);
+        let rounds = self.rounds && outputs < 100_000 && rounded_here(tensor_type);
         let mut x = x.to_vec();
         if rounds {
             round_to_bytes(&mut x, INPUT_GROUP);

@@ -1,6 +1,7 @@
 # Qwen3.5-2B on the GPU
 
-Qwen3.5-2B Q4_K_M on an RTX 4080 Laptop, CUDA, 2026-12-30. Our numbers are
+Qwen3.5-2B Q4_K_M on an RTX 4080 Laptop, CUDA, 2026-12-30, unless it says otherwise. Our
+numbers are
 `local_qwen35_speed` in `crates/models/tests/qwen35_device.rs`; llama.cpp's are `llama-bench
 -ngl 99 -b 1024 -ub 512 -fa 1`, build b13368. At least 50 s of steady work each.
 
@@ -27,6 +28,27 @@ Earlier the same day, in turns with each other:
   the state took 14 ms with the card idle. Without that wait a prompt became 30 ms shorter,
   because the higher limit came with it. A card with a fixed limit should gain about 14.
 - The signed bytes cost some accuracy: [parity.md](../validation/parity.md).
+
+## AMD
+
+An RX 6600M at 00b237b, two runs each; on Vulkan in turns with llama.cpp:
+
+| tokens a second | prompts of 1,024 | written after 128 |
+|---|---|---|
+| ocelotl, Vulkan | 2,361 | 102 |
+| llama.cpp b13368, Vulkan | 3,021 | 125 |
+| ocelotl against llama.cpp | 0.78x | 0.81x |
+| ocelotl, ROCm | 1,985 | 104 |
+
+llama.cpp's prompts had about 44 s of steady work. Its ROCm build crashed at the start.
+
+372bbe8 takes the Q5_K layers into the signed bytes too. Prompts of 1,024, tokens a second:
+
+| | 00b237b | 372bbe8 | llama.cpp b13368 |
+|---|---|---|---|
+| Vulkan, in turns with 00b237b | 2,359 | 3,054 | |
+| Vulkan, in turns with llama.cpp | | 3,056 | 3,011 |
+| ROCm | 1,979 | 2,190 | |
 
 ## Where the time went at b28590e
 
