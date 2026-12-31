@@ -104,7 +104,7 @@ fn compare_layers(
     let mut found = Vec::new();
     for (layer, input) in inputs.iter().take(cfg.layers).enumerate() {
         let mut want = BTreeMap::new();
-        cpu.layer_observed(layer, &mut input.clone(), &mut |name, x| {
+        cpu.layer_observed(layer, &mut input.clone(), None, &mut |name, x| {
             let name = name.strip_suffix(&format!("-{layer}")).unwrap();
             let twice = want.insert(name.to_string(), x.to_vec());
             assert!(twice.is_none(), "two steps are called {name}");

@@ -604,7 +604,7 @@ impl Qwen35Model {
 
         let mut layers = std::mem::take(&mut state.layers);
         for (index, (layer, kept)) in self.layers.iter().zip(&mut layers).enumerate() {
-            self.step(index, layer, kept, state.tokens, &mut hidden, seen)?;
+            self.step(index, layer, kept, state.tokens, &mut hidden, None, seen)?;
         }
 
         let wanted = self.norm(&hidden[first * h..], &self.output_norm)?;
@@ -617,7 +617,10 @@ impl Qwen35Model {
         Ok(logits)
     }
 
-    /// One layer: `hidden` holds a row a token, and `kept` what `past` tokens left.
+    /// One layer: `hidden` holds a row a token, and `kept` what `past` tokens left. With
+    /// `others`, another program's shares of the experts, each token takes those that are
+    /// largest there.
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &self,
         index: usize,
@@ -625,6 +628,7 @@ impl Qwen35Model {
         kept: &mut LayerState,
         past: usize,
         hidden: &mut [f32],
+        others: Option<&[f32]>,
         seen: Observer<'_>,
     ) -> Result<()> {
         let rows = hidden.len() / self.config.embedding_length;
@@ -646,7 +650,7 @@ impl Qwen35Model {
         see("attn_post_norm", &x);
         let out = match &layer.feed_forward {
             FeedForwardWeights::Dense(w) => self.swiglu(w, &x, rows, None)?,
-            FeedForwardWeights::Experts(w) => self.experts(w, &x, rows, &mut see)?,
+            FeedForwardWeights::Experts(w) => self.experts(w, &x, rows, others, &mut see)?,
         };
         see("ffn_out", &out);
         add(hidden, &out);
@@ -655,16 +659,20 @@ impl Qwen35Model {
     }
 
     /// One layer alone, from the start of a text, on `hidden` as another program has it:
-    /// so that a difference can be traced to the layer that makes it.
+    /// so that a difference can be traced to the layer that makes it. `others` are that
+    /// program's shares of the experts, if tokens are to take the experts it took: where
+    /// two are nearly level, the last bit of a number decides which one is taken. What
+    /// this model would have taken is still shown.
     #[doc(hidden)]
     pub fn layer_observed(
         &self,
         index: usize,
         hidden: &mut [f32],
+        others: Option<&[f32]>,
         seen: Observer<'_>,
     ) -> Result<()> {
         let kept = &mut self.new_state().layers[index];
-        self.step(index, &self.layers[index], kept, 0, hidden, seen)
+        self.step(index, &self.layers[index], kept, 0, hidden, others, seen)
     }
 
     fn norm(&self, x: &[f32], weight: &[f32]) -> Result<Vec<f32>> {
@@ -702,6 +710,7 @@ impl Qwen35Model {
         w: &ExpertWeights,
         x: &[f32],
         rows: usize,
+        others: Option<&[f32]>,
         see: Observer<'_>,
     ) -> Result<Vec<f32>> {
         let FeedForward::Experts(shape) = self.config.feed_forward else {
@@ -713,10 +722,16 @@ impl Qwen35Model {
         shares.chunks_exact_mut(shape.count).for_each(softmax);
         see("ffn_moe_probs", &shares);
         // For each token its experts, the one with most to say first, and their shares.
-        let chosen: Vec<(usize, f32)> = shares
-            .chunks_exact(shape.count)
-            .flat_map(|shares| choose(shares, shape.used))
-            .collect();
+        let choice = |by: &[f32]| -> Vec<(usize, f32)> {
+            by.chunks_exact(shape.count)
+                .zip(shares.chunks_exact(shape.count))
+                .flat_map(|(by, shares)| choose(by, shares, shape.used))
+                .collect()
+        };
+        let own = choice(&shares);
+        let ids: Vec<f32> = own.iter().map(|(expert, _)| *expert as f32).collect();
+        see("ffn_moe_topk", &ids);
+        let chosen = others.map_or(own, choice);
         let kept: Vec<f32> = chosen.iter().map(|(_, share)| *share).collect();
         see("ffn_moe_weights_norm", &kept);
 
@@ -944,11 +959,11 @@ fn softmax(x: &mut [f32]) {
     x.iter_mut().for_each(|x| *x = (f64::from(*x) / sum) as f32);
 }
 
-/// The `used` largest of `shares`, the first of equals first, scaled so that they add up
-/// to one. ggml's least sum, below which it divides by that instead, is a half's smallest.
-fn choose(shares: &[f32], used: usize) -> Vec<(usize, f32)> {
+/// The `used` experts that are largest in `by`, the first of equals first, with their
+/// `shares` scaled so that they add up to one. ggml's least sum, below which it divides by that instead, is a half's smallest.
+fn choose(by: &[f32], shares: &[f32], used: usize) -> Vec<(usize, f32)> {
     let mut order: Vec<usize> = (0..shares.len()).collect();
-    order.sort_by(|&a, &b| shares[b].total_cmp(&shares[a]));
+    order.sort_by(|&a, &b| by[b].total_cmp(&by[a]));
     order.truncate(used);
     let sum: f32 = order.iter().map(|&at| shares[at]).sum();
     let sum = sum.max(6.103_515_6e-5);
@@ -1097,12 +1112,14 @@ mod tests {
         softmax(&mut shares);
         let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
         assert!(close(shares[0], 1.0 / 9.0) && close(shares[1], 3.0 / 9.0));
-        let chosen = choose(&shares, 3);
+        let chosen = choose(&shares, &shares, 3);
         let order: Vec<usize> = chosen.iter().map(|(at, _)| *at).collect();
         assert_eq!(order, [1, 3, 2]);
         assert!(close(chosen[0].1, 3.0 / 8.0) && close(chosen[2].1, 2.0 / 8.0));
         // Shares too small to divide by.
-        let (_, share) = choose(&[1e-9, 0.0], 1)[0];
+        let (_, share) = choose(&[1e-9, 0.0], &[1e-9, 0.0], 1)[0];
+        // The order of one program with the shares of another.
+        assert_eq!(choose(&[0.0, 1.0], &[0.75, 0.25], 1), [(1, 1.0)]);
         assert!(close(share, 1e-9 / 6.103_515_6e-5));
         // Large ones do not overflow.
         let mut far = [900.0, 0.0];

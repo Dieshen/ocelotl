@@ -52,22 +52,60 @@ fn tokens(dir: &Path) -> Vec<TokenId> {
         .collect()
 }
 
+/// How much smaller the share of an expert may be that this model takes in place of one
+/// that llama.cpp takes: 1%. My own number, chosen after the 35B-A3B had two such tokens
+/// among 2,560, whose experts were 0.09% and 0.005% apart.
+const LEVEL: f32 = 0.01;
+
+/// Tokens that take other experts than llama.cpp's shares say, and how far apart those
+/// shares have the largest that is missing and the smallest that was taken. `own` are the
+/// experts this model takes.
+fn other_choices(own: &[f32], theirs: &[f32], count: usize) -> Vec<(usize, f32)> {
+    let used = own.len() * count / theirs.len();
+    let tokens = own.chunks_exact(used).zip(theirs.chunks_exact(count));
+    let other = tokens.enumerate().filter_map(|(token, (own, shares))| {
+        let own: Vec<usize> = own.iter().map(|expert| *expert as usize).collect();
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_by(|&a, &b| shares[b].total_cmp(&shares[a]));
+        // The order among those taken changes nothing.
+        let missing = order[..used].iter().find(|expert| !own.contains(expert))?;
+        let smallest = own.iter().map(|&e| shares[e]).fold(f32::INFINITY, f32::min);
+        Some((token, 1.0 - smallest / shares[*missing]))
+    });
+    other.collect()
+}
+
 /// Every step of every layer that the folder has a tensor for: name and difference.
 /// Each layer starts from llama.cpp's own input to it. Eight-bit activations turn the
 /// last bit of a number into a whole step, so two builds of llama.cpp are 8e-3 apart
-/// after 24 layers; carried along, that would hide what a layer does.
+/// after 24 layers; carried along, that would hide what a layer does. For the same reason
+/// each token takes the experts that llama.cpp took: which ones this model would have
+/// taken is held to its shares here, by [`LEVEL`].
 fn compare_layers(model: &Qwen35Model, dir: &Path) -> Vec<(String, f64)> {
     let mut found = Vec::new();
     let mut hidden = reference(dir, "model.input_embed").expect("the embedding");
     for layer in 0..model.config().layers {
+        let mut own = Vec::new();
         let mut seen = |name: &str, got: &[f32]| {
+            if name.starts_with("ffn_moe_topk") {
+                own = got.to_vec();
+            }
             if let Some(want) = reference(dir, name) {
                 found.push((name.to_string(), nmse(got, &want)));
             }
         };
+        let shares = reference(dir, &format!("ffn_moe_probs-{layer}"));
         model
-            .layer_observed(layer, &mut hidden, &mut seen)
+            .layer_observed(layer, &mut hidden, shares.as_deref(), &mut seen)
             .expect("the layer must run");
+        if let FeedForward::Experts(shape) = model.config().feed_forward {
+            let shares = shares.expect("llama.cpp's shares of the experts");
+            assert_eq!(own.len() * shape.count, shares.len() * shape.used);
+            for (token, gap) in other_choices(&own, &shares, shape.count) {
+                println!("layer {layer}, token {token}: other experts, {gap:.2e} apart");
+                assert!(gap <= LEVEL, "layer {layer}, token {token}: {gap:e} apart");
+            }
+        }
         hidden = reference(dir, &format!("l_out-{layer}")).expect("every layer's output");
     }
     found
@@ -142,6 +180,24 @@ fn the_tiny_model_with_experts_matches_llama_cpp() {
         assert!(*nmse <= MAX_TINY_NMSE, "{name}: {nmse:e} of {found:?}");
     }
     assert_pieces_change_nothing(&model, &tokens(&dir));
+}
+
+#[test]
+fn only_level_experts_may_change_places() {
+    // Two of four; the second and the third are 0.5% apart.
+    let shares = [0.4, 0.2, 0.199, 0.1];
+    let gap = |own: [f32; 2]| match other_choices(&own, &shares, 4)[..] {
+        [] => None,
+        [(0, gap)] => Some(gap),
+        ref other => panic!("{other:?}"),
+    };
+    assert_eq!(gap([0.0, 1.0]), None);
+    assert_eq!(gap([1.0, 0.0]), None);
+    assert!(gap([0.0, 2.0]).unwrap() <= LEVEL);
+    // The second and the third are level, but it is another one that was taken,
+    assert!(gap([0.0, 3.0]).unwrap() > LEVEL);
+    // or the first that is missing.
+    assert!(gap([1.0, 2.0]).unwrap() > LEVEL);
 }
 
 /// Every expert has to have been chosen by some token, first and second, for the test
