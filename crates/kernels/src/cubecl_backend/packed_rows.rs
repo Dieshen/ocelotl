@@ -65,6 +65,9 @@ pub(super) fn run_packed_rows(
         CubeDim::new_1d(THREADS as u32),
     );
     let client = &weight.client;
+    // NVIDIA converts integers at a fraction of the speed it multiplies floats. AMD
+    // converts any byte of a word at full speed.
+    let by_bits = client.name() == "cuda";
     let output = client.empty(size_of::<f32>() * out.len_f32);
     // SAFETY, of all three: `x` and the output have the lengths checked above,
     // and the block bytes were checked against the matrix when it was placed. A
@@ -88,6 +91,7 @@ pub(super) fn run_packed_rows(
                 rows,
                 outputs,
                 weight.format == PackedFormat::Q5K,
+                by_bits,
             );
         },
         PackedFormat::Q6K => unsafe {
@@ -103,6 +107,7 @@ pub(super) fn run_packed_rows(
                 out_features,
                 rows,
                 outputs,
+                by_bits,
             );
         },
         PackedFormat::Q8_0 => unsafe {
@@ -141,12 +146,15 @@ fn packed_nibbles_kernel<N: Size>(
     #[comptime] rows: usize,
     #[comptime] outputs: usize,
     #[comptime] fifth: bool,
+    #[comptime] by_bits: bool,
 ) {
     let share = comptime!(THREADS / outputs);
     let tid = UNIT_POS as usize;
     let output = CUBE_POS_X as usize * outputs + tid / share;
     // In vectors.
     let (block, nibbles) = comptime!(if fifth { (11usize, 3usize) } else { (9, 1) });
+    let bits = comptime!(if fifth { 5u32 } else { 4 });
+    let steps = comptime!(if fifth { 32.0f32 } else { 16.0 });
     let mut sums = zeros(rows);
     for unit in range_stepped(tid % share, k / 32, share) {
         let base = (output * (k / 256) + unit / 8) * block;
@@ -189,7 +197,10 @@ fn packed_nibbles_kernel<N: Size>(
                     let xs = x[r * (k / LANES) + at + high as usize * 8 + w];
                     #[unroll]
                     for i in 0..LANES {
-                        let q = f32::cast_from(byte_of(word, i as u32));
+                        let mut q = f32::cast_from(byte_of(word, i as u32));
+                        if by_bits {
+                            q = one_and_a_part(word, i as u32, bits);
+                        }
                         dots[r] = fma(q, xs.extract(i), dots[r]);
                         totals[r] += xs.extract(i);
                     }
@@ -197,7 +208,11 @@ fn packed_nibbles_kernel<N: Size>(
             }
             #[unroll]
             for r in 0..rows {
-                sums[r] += s * dots[r] - m * totals[r];
+                let mut dot = dots[r];
+                if by_bits {
+                    dot = (dot - totals[r]) * steps;
+                }
+                sums[r] += s * dot - m * totals[r];
             }
         }
     }
@@ -217,6 +232,7 @@ fn packed_six_kernel<N: Size>(
     width: usize,
     #[comptime] rows: usize,
     #[comptime] outputs: usize,
+    #[comptime] by_bits: bool,
 ) {
     let share = comptime!(THREADS / outputs);
     let tid = UNIT_POS as usize;
@@ -250,14 +266,22 @@ fn packed_six_kernel<N: Size>(
                     let xs = x[r * (k / LANES) + at + run * 8 + w];
                     #[unroll]
                     for i in 0..LANES {
-                        let q = f32::cast_from(byte_of(word, i as u32)) - 32.0;
+                        let mut q = f32::cast_from(byte_of(word, i as u32)) - 32.0;
+                        if by_bits {
+                            // 64ths, and 32 of them less.
+                            q = one_and_a_part(word, i as u32, 6u32) - 1.5;
+                        }
                         dots[r] = fma(q, xs.extract(i), dots[r]);
                     }
                 }
             }
             #[unroll]
             for r in 0..rows {
-                sums[r] += s * dots[r];
+                let mut dot = dots[r];
+                if by_bits {
+                    dot *= 64.0;
+                }
+                sums[r] += s * dot;
             }
         }
     }
@@ -305,6 +329,16 @@ fn packed_bytes_kernel(
         }
     }
     add_up(&sums, out, output, width, rows, THREADS);
+}
+
+/// `1 + n / 2^bits` for the number `n` of `bits` bits in byte `index` of `word`, exactly:
+/// the bits of `n` are the first of the fraction. No conversion, which would take longer
+/// than the multiplication it is for.
+#[cube]
+fn one_and_a_part(word: u32, index: u32, #[comptime] bits: u32) -> f32 {
+    let fraction = (word >> (index * 8)) << comptime!(23 - bits);
+    let kept = comptime!(((1u32 << bits) - 1) << (23 - bits));
+    f32::reinterpret((fraction & kept) | 0x3f80_0000)
 }
 
 #[cube]
