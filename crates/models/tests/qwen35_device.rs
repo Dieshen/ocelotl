@@ -21,8 +21,8 @@ use std::time::Instant;
 
 use exact::{ExactLinears, should_round};
 use ocelotl_core::TokenId;
-use ocelotl_kernels::{CpuKernelBackend, CpuKernelMode, CubeClKernelBackend};
-use ocelotl_models::qwen::{FeedForward, Qwen35DeviceModel, Qwen35Model};
+use ocelotl_kernels::{CpuKernelBackend, CpuKernelMode, CubeClKernelBackend, SharedKernelBackend};
+use ocelotl_models::qwen::{ExpertsShape, FeedForward, Qwen35DeviceModel, Qwen35Model};
 
 /// llama.cpp's limit for a backend against its CPU after a matrix product. For the real
 /// file. Like the next one, chosen before the first run.
@@ -56,14 +56,64 @@ fn tiny() -> (Qwen35Model, Qwen35DeviceModel, Vec<TokenId>) {
 }
 
 fn tiny_in(folder: &str) -> (Qwen35Model, Qwen35DeviceModel, Vec<TokenId>) {
+    tiny_with(folder, 0)
+}
+
+/// With the experts of the last `host_layers` layers on the host.
+fn tiny_with(folder: &str, host_layers: usize) -> (Qwen35Model, Qwen35DeviceModel, Vec<TokenId>) {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/qwen35");
     let dir = fixtures.join(folder);
     let load = || Qwen35Model::load(&dir.join("model.gguf"), Arc::new(scalar())).unwrap();
     let tokens = std::fs::read(dir.join("tokens.u32")).unwrap();
     let tokens = tokens.chunks_exact(4);
     let tokens = tokens.map(|b| TokenId(u32::from_le_bytes(b.try_into().unwrap())));
-    let gpu = Qwen35DeviceModel::place(load(), CubeClKernelBackend::new_gpu(0)).unwrap();
+    let backend = CubeClKernelBackend::new_gpu(0);
+    let gpu = Qwen35DeviceModel::place_part(load(), backend, host_layers).unwrap();
     (load(), gpu, tokens.collect())
+}
+
+/// How much smaller the share of an expert may be that the device takes in place of one
+/// that the CPU takes: that of `qwen35_reference.rs`.
+const LEVEL: f32 = 0.01;
+
+/// Fails if the device's `logits` make a token take an expert whose share is well below
+/// that of one it leaves out, by the CPU's `shares`.
+fn check_choice(layer: usize, logits: &[f32], shares: &[f32], shape: ExpertsShape) {
+    let order = |x: &[f32]| -> Vec<usize> {
+        let mut order: Vec<usize> = (0..x.len()).collect();
+        order.sort_by(|&a, &b| x[b].total_cmp(&x[a]));
+        order.truncate(shape.used);
+        order
+    };
+    let tokens = logits.chunks_exact(shape.count);
+    for (token, (logits, shares)) in tokens.zip(shares.chunks_exact(shape.count)).enumerate() {
+        let (taken, due) = (order(logits), order(shares));
+        let Some(missing) = due.iter().find(|expert| !taken.contains(expert)) else {
+            continue;
+        };
+        let least = taken
+            .iter()
+            .map(|&e| shares[e])
+            .fold(f32::INFINITY, f32::min);
+        let gap = 1.0 - least / shares[*missing];
+        println!("layer {layer}, token {token}: other experts, {gap:.2e} apart");
+        assert!(gap <= LEVEL, "layer {layer}, token {token}: {gap:e} apart");
+    }
+}
+
+/// The local model on the device, loaded with `kernels`. With
+/// `OCELOTL_QWEN35_HOST_LAYERS` the experts of as many layers stay on the host.
+fn local_device_model(kernels: SharedKernelBackend, round: bool) -> Qwen35DeviceModel {
+    let model = Qwen35Model::load(&local_path(), kernels).unwrap();
+    let backend = CubeClKernelBackend::new_gpu(0);
+    let host_layers = std::env::var("OCELOTL_QWEN35_HOST_LAYERS");
+    let host_layers = host_layers.map_or(0, |n| n.parse().expect("a number of layers"));
+    let placed = if round {
+        Qwen35DeviceModel::place_part(model, backend, host_layers)
+    } else {
+        Qwen35DeviceModel::place_part_unrounded(model, backend, host_layers)
+    };
+    placed.unwrap()
 }
 
 fn local_path() -> PathBuf {
@@ -111,8 +161,18 @@ fn compare_layers(
     .unwrap();
     let mut found = Vec::new();
     for (layer, input) in inputs.iter().take(cfg.layers).enumerate() {
+        // The device first: the CPU then takes the experts that the device took.
+        let mut got = Vec::new();
+        gpu.layer_observed(layer, input, &mut |name, x| {
+            got.push((name.to_string(), x.to_host_owned()?));
+            Ok(())
+        })
+        .unwrap();
+        let logits = got.iter().find(|(name, _)| name == "ffn_moe_logits");
+        let logits = logits.map(|(_, logits)| logits.as_slice());
+
         let mut want = BTreeMap::new();
-        cpu.layer_observed(layer, &mut input.clone(), None, &mut |name, x| {
+        cpu.layer_observed(layer, &mut input.clone(), logits, &mut |name, x| {
             let name = name.strip_suffix(&format!("-{layer}")).unwrap();
             let twice = want.insert(name.to_string(), x.to_vec());
             assert!(twice.is_none(), "two steps are called {name}");
@@ -127,17 +187,17 @@ fn compare_layers(
             let both = beside(q, k, width);
             want.insert("queries_and_keys".to_string(), both);
         }
-        let mut steps = 0;
-        gpu.layer_observed(layer, input, &mut |name, x| {
-            steps += 1;
-            let want = &want[name];
-            found.push((format!("{name}-{layer}"), nmse(&x.to_host_owned()?, want)));
-            Ok(())
-        })
-        .unwrap();
-        let experts = matches!(cfg.feed_forward, FeedForward::Experts(_));
-        let mixer = if cfg.recurrent[layer] { 12 } else { 11 };
-        assert_eq!(steps, mixer + if experts { 3 } else { 0 });
+        let mut steps = if cfg.recurrent[layer] { 12 } else { 11 };
+        if let FeedForward::Experts(shape) = cfg.feed_forward {
+            steps += 3;
+            check_choice(layer, logits.unwrap(), &want["ffn_moe_probs"], shape);
+        }
+        assert_eq!(got.len(), steps);
+        let steps = got.iter();
+        found.extend(steps.map(|(name, got)| {
+            let nmse = nmse(got, &want[name.as_str()]);
+            (format!("{name}-{layer}"), nmse)
+        }));
     }
     found
 }
@@ -350,6 +410,34 @@ fn the_tiny_model_replays_as_launched() {
     gpu.extend_top(&mut empty, &tokens[..2]).unwrap();
 }
 
+/// Some layers' experts on the host, and all of them.
+#[test]
+#[ignore = "needs a GPU"]
+fn experts_may_stay_on_the_host() {
+    for host_layers in [2, 5] {
+        println!("{host_layers} layers on the host:");
+        let (cpu, gpu, tokens) = tiny_with("tiny_experts", host_layers);
+        for rows in [tokens.len(), 1] {
+            judge(&compare_layers(&cpu, &gpu, &tokens[..rows]), MAX_TINY_NMSE);
+        }
+        // Asked to record, it says why it does not, and goes on.
+        let mut plain = gpu.new_state(tokens.len()).unwrap();
+        let mut asked = gpu.new_state(tokens.len()).unwrap().record_steps();
+        for token in tokens[..6].chunks(1) {
+            let want = gpu.extend(&mut plain, token, 0).unwrap();
+            assert!(gpu.extend(&mut asked, token, 0).unwrap() == want);
+        }
+        assert!(asked.replays_steps().unwrap_err().contains("on the host"));
+        logits_match_the_cpu_in_any_pieces((cpu, gpu, tokens));
+    }
+    let backend = CubeClKernelBackend::new_gpu(0);
+    for (folder, host_layers) in [("tiny", 1), ("tiny_experts", 6)] {
+        let (cpu, _, _) = tiny_in(folder);
+        let placed = Qwen35DeviceModel::place_part(cpu, backend.clone(), host_layers);
+        assert!(placed.is_err(), "{host_layers} layers of {folder}");
+    }
+}
+
 /// Another model's recording must not be replayed for this one. The two have different
 /// weights: with the same ones, nobody could tell whose were read.
 #[test]
@@ -402,8 +490,7 @@ fn other_tiny() -> Qwen35DeviceModel {
 #[test]
 #[ignore = "needs a GPU that records and OCELOTL_QWEN35_GGUF_PATH"]
 fn local_qwen35_replays_as_launched() {
-    let model = Qwen35Model::load(&local_path(), Arc::new(scalar())).unwrap();
-    let model = Qwen35DeviceModel::place(model, CubeClKernelBackend::new_gpu(0)).unwrap();
+    let model = local_device_model(Arc::new(scalar()), true);
     let tokens = mixed_text(64);
     assert_replays_as_launched(&model, &tokens);
     assert_picks_as_the_host(&model, &tokens, 40);
@@ -433,11 +520,11 @@ fn what_the_device_model_cannot_read_is_refused() {
 #[test]
 #[ignore = "needs a GPU and OCELOTL_QWEN35_GGUF_PATH"]
 fn local_qwen35_layers_match_the_cpu() {
-    let path = local_path();
+    // The device's first: the host then holds only the experts that stay on it, and not
+    // two whole models. They are worked out as the CPU's are.
     let kernels = Arc::new(ExactLinears::new(scalar(), false));
-    let cpu = Qwen35Model::load(&path, kernels.clone()).unwrap();
-    let gpu = Qwen35Model::load(&path, Arc::new(scalar())).unwrap();
-    let gpu = Qwen35DeviceModel::place_unrounded(gpu, CubeClKernelBackend::new_gpu(0)).unwrap();
+    let gpu = local_device_model(kernels.clone(), false);
+    let cpu = Qwen35Model::load(&local_path(), kernels.clone()).unwrap();
     let found = compare_layers(&cpu, &gpu, &mixed_text(576));
     kernels.print_peaks();
     judge(&found, MAX_NMSE);
@@ -454,19 +541,16 @@ fn local_qwen35_rounded_layers_match_the_cpu() {
         println!("nothing is rounded on this device");
         return;
     }
-    let path = local_path();
+    let gpu = local_device_model(Arc::new(scalar()), true);
     let cpu = Arc::new(ExactLinears::new(scalar(), true));
-    let cpu = Qwen35Model::load(&path, cpu).unwrap();
-    let gpu = Qwen35Model::load(&path, Arc::new(scalar())).unwrap();
-    let gpu = Qwen35DeviceModel::place(gpu, CubeClKernelBackend::new_gpu(0)).unwrap();
+    let cpu = Qwen35Model::load(&local_path(), cpu).unwrap();
     judge(&compare_layers(&cpu, &gpu, &mixed_text(576)), MAX_NMSE);
 }
 
 #[test]
 #[ignore = "needs a GPU and OCELOTL_QWEN35_GGUF_PATH"]
 fn local_qwen35_pieces_give_the_logits_of_the_whole() {
-    let model = Qwen35Model::load(&local_path(), Arc::new(scalar())).unwrap();
-    let model = Qwen35DeviceModel::place_unrounded(model, CubeClKernelBackend::new_gpu(0)).unwrap();
+    let model = local_device_model(Arc::new(scalar()), false);
     let tokens = mixed_text(200);
     let whole = in_pieces(&model, &tokens, &[tokens.len()]);
     for sizes in [&[1][..], &[2, 1, 7, 60]] {
@@ -488,8 +572,7 @@ fn local_qwen35_speed() {
     const PROMPT: usize = 1024;
     const CONTEXT: usize = 128;
     const ROOM: usize = 512;
-    let model = Qwen35Model::load(&local_path(), Arc::new(scalar())).unwrap();
-    let model = Qwen35DeviceModel::place(model, CubeClKernelBackend::new_gpu(0)).unwrap();
+    let model = local_device_model(Arc::new(scalar()), true);
     // Calls `work` until the time is up, and prints how fast it did its `tokens`.
     let report = |what: &str, tokens: usize, work: &mut dyn FnMut()| {
         let (started, mut calls) = (Instant::now(), Vec::new());

@@ -164,19 +164,42 @@ impl CubeClKernelBackend {
         shared: &DeviceTensor,
         gate: &DeviceTensor,
     ) -> Result<DeviceTensor> {
+        self.add_gated(made, &chosen.shares, chosen.used, shared, gate)
+    }
+
+    /// `x + shared * sigmoid(gate)`, `gate` having one value for each row.
+    pub fn add_gated_rows_d(
+        &self,
+        x: &DeviceTensor,
+        shared: &DeviceTensor,
+        gate: &DeviceTensor,
+    ) -> Result<DeviceTensor> {
+        // As one expert that has all to say.
+        let shares = self.upload(&vec![1.0; gate.len()])?;
+        self.add_gated(x, &shares, 1, shared, gate)
+    }
+
+    fn add_gated(
+        &self,
+        made: &DeviceTensor,
+        shares: &DeviceTensor,
+        used: usize,
+        shared: &DeviceTensor,
+        gate: &DeviceTensor,
+    ) -> Result<DeviceTensor> {
         const OP: &str = "add_experts_d";
         let out = self.alloc(shared.len())?;
         let (made, shared) = (resident(OP, "made", made)?, resident(OP, "shared", shared)?);
         let (gate, sum) = (resident(OP, "gate", gate)?, resident(OP, "out", &out)?);
-        let shares = resident(OP, "shares", &chosen.shares)?;
-        let rows = shares.len_f32 / chosen.used;
+        let shares = resident(OP, "shares", shares)?;
+        let rows = shares.len_f32 / used;
         let cells = shared.len_f32;
         if cells == 0 || cells % rows != 0 {
             return Err(cubecl_wgpu_err(format!(
                 "{OP}: {cells} values in {rows} rows"
             )));
         }
-        check_len(OP, "made", made, cells.checked_mul(chosen.used))?;
+        check_len(OP, "made", made, cells.checked_mul(used))?;
         check_len(OP, "gate", gate, Some(rows))?;
         // SAFETY: the lengths were checked above, and cells past the last end early.
         unsafe {
@@ -190,7 +213,7 @@ impl CubeClKernelBackend {
                 BufferArg::from_raw_parts(gate.clone_handle(), rows),
                 BufferArg::from_raw_parts(sum.clone_handle(), cells),
                 cells / rows,
-                chosen.used,
+                used,
             );
         }
         Ok(out)
