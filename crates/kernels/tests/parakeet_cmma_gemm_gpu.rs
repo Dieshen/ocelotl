@@ -20,6 +20,8 @@
 use std::time::Instant;
 
 use cubecl::Device;
+use cubecl::ir::features::MmaConfig;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use half::f16;
 use ocelotl_kernels::{CpuKernelBackend, CpuKernelMode};
@@ -91,6 +93,23 @@ fn deterministic(len: usize, seed: u32) -> Vec<f32> {
 fn cmma_gemm_at_parakeet_window_shapes() {
     const CALLS: usize = 50;
     let client = Device::Wgpu(Default::default()).client();
+    let half = ElemType::Float(FloatKind::F16);
+    let available = client.features().matmul.cmma.contains(&MmaConfig {
+        a_type: half,
+        b_type: half,
+        cd_type: ElemType::Float(FloatKind::F32),
+        m: 16,
+        k: 16,
+        n: 16,
+    });
+    if !available {
+        assert!(
+            std::env::var_os("OCELOTL_EXPECT_CMMA").is_none(),
+            "OCELOTL_EXPECT_CMMA is set but the device has no f16 tensor cores"
+        );
+        eprintln!("skipped: the device has no f16 tensor cores");
+        return;
+    }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let cpu = CpuKernelBackend::with_mode_and_threads(CpuKernelMode::Avx2, threads).expect("cpu");
 
