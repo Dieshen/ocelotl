@@ -88,6 +88,8 @@ versions may make breaking changes.
 
 ### Changed
 
+- CubeCL 0.11.4 to 0.12.0-pre.4. The GPU features need Rust 1.95, and CUDA and HIP builds
+  another LLVM: run `ci/pin-llvm.ps1` again. See `docs/benchmarks/cubecl-0.12.md`.
 - CubeCL 0.10 to 0.11.4. The `cubecl-hip` feature gives right results again on
   ROCm 7.2.4. The GPU features need Rust 1.87. CUDA and HIP builds unpack a
   prebuilt LLVM: run `ci/pin-llvm.ps1` first. See `docs/benchmarks/cubecl-0.11.md`.

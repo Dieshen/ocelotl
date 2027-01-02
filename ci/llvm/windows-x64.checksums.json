@@ -1,8 +1,8 @@
 {
-  "archive_sha256": "6639be1a76a8e48ce1bd5b698a13882a169b914c585eaa3b11fdffe62832d915",
-  "content_sha256": "cccf46735863a859b0db852fa350b6b17f9e390a34fd3ae1cc653c2f466250da",
-  "created_at_utc": "2026-10-19T18:23:15Z",
+  "archive_sha256": "1b799a333bffd751de9a6d02ea31740330f578db62884fa88621dde1bf8c9460",
+  "content_sha256": "2b56c1cdfcf37c2a427c3bf144c05b94e6293f736c7f640a14796f45eb014b0f",
+  "created_at_utc": "2026-12-21T15:22:30Z",
   "platform": "windows-x64",
-  "release_number": "4",
+  "release_number": "5",
   "version": "23.1.0"
 }
