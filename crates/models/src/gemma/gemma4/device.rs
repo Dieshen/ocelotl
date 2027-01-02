@@ -552,9 +552,7 @@ impl Gemma4DeviceModel {
         made
     }
 
-    /// Record the step that takes `token`. That does the step, but leaves its
-    /// logits nowhere: replay the recording for them. The replay writes the same
-    /// keys and values to the same place.
+    /// Record the step that takes `token`, without doing it: that is for the replay.
     fn record_step(&self, cache: &Gemma4DeviceCache, token: TokenId) -> Result<RecordedStep> {
         let b = &self.backend;
         let past = cache.len;

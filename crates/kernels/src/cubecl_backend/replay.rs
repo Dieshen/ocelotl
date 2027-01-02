@@ -63,24 +63,12 @@ fn failed(what: &str, e: &ServerError) -> ocelotl_core::OcelotlError {
     cubecl_wgpu_err(format!("{what} a recording failed: {e:?}"))
 }
 
-/// Ends a recording that an error or a panic left open: until then the queue
-/// would record everything asked of it and do nothing.
-struct OpenWindow<'a>(Option<&'a super::Client>);
-
-impl Drop for OpenWindow<'_> {
-    fn drop(&mut self) {
-        if let Some(client) = self.0.take() {
-            // The error that got us here is the one to report.
-            let _ = client.stop_capture();
-        }
-    }
-}
-
 impl CubeClKernelBackend {
-    /// Call `launches` twice, once to do them and once to record them. The
-    /// recording does the same with the same memory, so between replays change
-    /// inputs with [`Self::overwrite_d`]. Returned with it is what the second call
-    /// returned: tensors in there hold nothing until the first replay.
+    /// Record what `launches` asks of the device, and do none of it: that is for the
+    /// replays. CubeCL calls it a few times, first to plan the memory. A recording
+    /// does the same with the same memory each time, so between replays change inputs
+    /// with [`Self::overwrite_d`]. Returned with it is what the last call returned:
+    /// tensors in there hold nothing until the first replay.
     ///
     /// `launches` may start kernels and nothing else. An upload or a read in it is
     /// an error, and so is anything the device cannot record.
@@ -88,16 +76,17 @@ impl CubeClKernelBackend {
     /// While this runs, a thread whose queue shares a device stream with this one
     /// is refused. CubeCL has 128 streams and deals them out in turn.
     pub fn record<T>(&self, mut launches: impl FnMut() -> Result<T>) -> Result<(Recording, T)> {
-        let client = gpu_device().client();
-        client
-            .graph_prepare()
-            .map_err(|e| failed("preparing", &e))?;
-        let mut window = OpenWindow(Some(&client));
-        drop(launches()?);
-        client.start_capture().map_err(|e| failed("starting", &e))?;
-        let made = launches()?;
-        window.0 = None;
-        let graph = client.stop_capture().map_err(|e| failed("ending", &e))?;
+        let mut error = None;
+        // Nothing more is asked of the device after an error, which CubeCL does not see.
+        let captured = gpu_device().client().capture(|| match error {
+            Some(_) => None,
+            None => launches().map_err(|e| error = Some(e)).ok(),
+        });
+        if let Some(error) = error {
+            return Err(error);
+        }
+        let (graph, made) = captured.map_err(|e| failed("making", &e))?;
+        let made = made.ok_or_else(|| cubecl_wgpu_err("a recording made nothing"))?;
         let queue = DeviceQueue::current();
         Ok((Recording { graph, queue }, made))
     }

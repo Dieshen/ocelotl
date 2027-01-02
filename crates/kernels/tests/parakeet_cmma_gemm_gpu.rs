@@ -66,7 +66,7 @@ fn gemm_cmma_16(x: &[f16], w: &[f16], out: &mut [f32], k: usize, n: usize) {
             w.slice(col0 * k + kk, w.len()),
             k as u32,
         );
-        cmma::execute::<f16, f16, f32, f32, _>(&a, &b, &acc, &acc);
+        cmma::execute(&a, &b, &acc, &acc);
     }
     cmma::store(
         out.slice_mut(row0 * n + col0, out.len()),

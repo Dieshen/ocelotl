@@ -537,7 +537,7 @@ impl Qwen35DeviceModel {
         let layers = std::mem::take(&mut state.layers);
         let (past, step) = (state.tokens, &mut state.step);
         let made = state.queue.run(|| match tokens {
-            [token] if self.replays(step, &layers, past, *token)? => {
+            [token] if self.replays(step, &layers, past, *token) => {
                 self.replay(step, past, *token, replayed).map(Some)
             }
             _ => self
@@ -556,13 +556,13 @@ impl Qwen35DeviceModel {
         kept: &[DeviceLayerState],
         past: usize,
         token: TokenId,
-    ) -> Result<bool> {
+    ) -> bool {
         match step {
             Step::RecordAfter(_) if self.host_layers() > 0 => {
                 *step = Step::Refused("some of the experts are on the host".to_string());
             }
             Step::RecordAfter(0) => {
-                *step = match self.record_step(kept, past, token)? {
+                *step = match self.record_step(kept, past, token) {
                     Ok(step) => Step::Recorded(Box::new(step)),
                     Err(error) => Step::Refused(error.to_string()),
                 };
@@ -570,7 +570,7 @@ impl Qwen35DeviceModel {
             Step::RecordAfter(more) => *more -= 1,
             _ => {}
         }
-        Ok(matches!(step, Step::Recorded(step) if step.model == self.id))
+        matches!(step, Step::Recorded(step) if step.model == self.id)
     }
 
     /// One token, by the recording that [`Self::replays`] saw.
@@ -595,43 +595,8 @@ impl Qwen35DeviceModel {
         read(step)
     }
 
-    /// Record the step that takes `token`, and leave the state before it: recording does
-    /// the step once, and a replay will do it again. The outer error means that the state
-    /// is lost, the inner one that there is no recording.
+    /// Record the step that takes `token`, without doing it: that is for the replay.
     fn record_step(
-        &self,
-        kept: &[DeviceLayerState],
-        past: usize,
-        token: TokenId,
-    ) -> Result<Result<RecordedStep>> {
-        let b = &self.backend;
-        // The keys and values are written again to the same place, and need no copy.
-        let before = kept
-            .iter()
-            .map(|layer| match layer {
-                DeviceLayerState::Delta { recent, matrices } => {
-                    let recent = b.rows_from_d(recent, self.config.delta_channels(), 0)?;
-                    let matrices = b.rows_from_d(matrices, self.config.delta.width, 0)?;
-                    Ok(Some([recent, matrices]))
-                }
-                DeviceLayerState::Attention { .. } => Ok(None),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let made = self.record_launches(kept, past, token);
-        for (layer, before) in kept.iter().zip(&before) {
-            let (DeviceLayerState::Delta { recent, matrices }, Some(before)) = (layer, before)
-            else {
-                continue;
-            };
-            // Into the memory they have: the recording holds on to it.
-            for (now, before) in [recent, matrices].into_iter().zip(before) {
-                b.columns_d(before, before.len(), 0, before.len(), now, None)?;
-            }
-        }
-        Ok(made)
-    }
-
-    fn record_launches(
         &self,
         kept: &[DeviceLayerState],
         past: usize,

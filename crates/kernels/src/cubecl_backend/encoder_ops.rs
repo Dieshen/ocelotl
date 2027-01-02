@@ -1143,7 +1143,13 @@ pub(super) fn run_linear_rows(
         // SAFETY: each length below is what that buffer holds, or fewer.
         unsafe { BufferArg::from_raw_parts(handle.clone(), len) }
     };
-    let weights = || array(&weight.handle, values);
+    // Q8_0 weights are a byte each: as `W`, which is four at most, a quarter as many.
+    let unpacked = if weight.scales.is_some() {
+        values / LANES
+    } else {
+        values
+    };
+    let weights = || array(&weight.handle, unpacked);
     let words = || array(&weight.handle, values / LANES);
     let scales = || array(weight.scales.as_ref().unwrap_or(&weight.handle), blocks);
     let output = x.client.empty(size_of::<f32>() * out.len_f32);
@@ -1986,7 +1992,7 @@ fn round_rows_kernel<N: Size>(
             inverse = 1.0 / scale;
         }
         // `max` may drop a NaN, which would turn a broken row into zeros.
-        scales[block] = select(total <= f32::new(f32::MAX), scale, total);
+        scales[block] = select(total <= f32::new(f32::MAX as f64), scale, total);
         #[unroll]
         for part in 0..group / (LANES * LANES) {
             let mut packed = Vector::<i32, N>::new(0);

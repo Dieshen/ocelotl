@@ -433,11 +433,12 @@ fn unpack<F: Float + CubeElement>(
     // Every format has whole vectors of values to a block.
     let vectors = elements / LANES;
     let (count, dim) = (cell_count(vectors)?, cell_dim());
+    // Lengths count single values, also where the kernel takes vectors.
     // SAFETY: both lengths are the allocated lengths, and every kernel
     // terminates past `out.len()`; the block count was checked at placement.
     unsafe {
         let packed = BufferArg::from_raw_parts(weight.handle.clone(), weight.words);
-        let out = BufferArg::from_raw_parts(dense.clone(), vectors);
+        let out = BufferArg::from_raw_parts(dense.clone(), elements);
         match weight.format {
             PackedFormat::Q4K => unpack_q4_or_q5_k::launch_unchecked::<F>(
                 client, count, dim, LANES, packed, out, times, false,

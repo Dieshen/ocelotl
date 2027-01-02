@@ -125,7 +125,7 @@ fn gemm_f16_cmma<N: Size>(
                 #[unroll]
                 for j in 0..CMMA_COL_TILES {
                     let acc = accs.index(i * CMMA_COL_TILES + j);
-                    cmma::execute::<half::f16, half::f16, f32, f32, _>(&a, b.index(j), acc, acc);
+                    cmma::execute(&a, b.index(j), acc, acc);
                 }
             }
         }
@@ -197,11 +197,8 @@ pub(super) fn run_linear_cmma_f16(
             )?,
             CubeDim::new_1d((row_planes * CMMA_COL_PLANES) as u32 * plane),
             CMMA_LANES,
-            BufferArg::from_raw_parts(x_buf.clone_handle(), rows * in_features / CMMA_LANES),
-            BufferArg::from_raw_parts(
-                weight.handle.clone(),
-                out_features * in_features / CMMA_LANES,
-            ),
+            BufferArg::from_raw_parts(x_buf.clone_handle(), rows * in_features),
+            BufferArg::from_raw_parts(weight.handle.clone(), out_features * in_features),
             BufferArg::from_raw_parts(bias_handle, bias_len),
             BufferArg::from_raw_parts(output.clone(), rows * out_features),
             rows,
