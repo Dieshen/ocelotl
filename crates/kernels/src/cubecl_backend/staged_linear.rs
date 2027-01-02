@@ -197,11 +197,8 @@ pub(super) fn run_linear_cmma_f16(
             )?,
             CubeDim::new_1d((row_planes * CMMA_COL_PLANES) as u32 * plane),
             CMMA_LANES,
-            BufferArg::from_raw_parts(x_buf.clone_handle(), rows * in_features / CMMA_LANES),
-            BufferArg::from_raw_parts(
-                weight.handle.clone(),
-                out_features * in_features / CMMA_LANES,
-            ),
+            BufferArg::from_raw_parts(x_buf.clone_handle(), rows * in_features),
+            BufferArg::from_raw_parts(weight.handle.clone(), out_features * in_features),
             BufferArg::from_raw_parts(bias_handle, bias_len),
             BufferArg::from_raw_parts(output.clone(), rows * out_features),
             rows,
