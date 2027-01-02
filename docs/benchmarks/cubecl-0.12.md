@@ -15,6 +15,23 @@ CUDA is only type-checked.*
 - LLVM is bundle 23.1.0-5. The GPU features need Rust 1.95. The default build still needs only 1.85.
 - Smaller: `number_allocs` is `allocation_count`, `cmma::execute` takes no type arguments, `F::new` takes an `f64`.
 
+## Results against 0.11.4
+
+Every GPU test that passes on 0.11.4 passes, and the four embedding models give the same bits, in F32, F16
+and Q8_0. Tokens a second, mean of two runs, taken in turns:
+
+| Model, 1,024-token prompts | ROCm 0.11.4 | ROCm 0.12 | Vulkan 0.11.4 | Vulkan 0.12 |
+|---|---|---|---|---|
+| Gemma4 E4B Q4_K_M, prompt | 1,354 | 1,346 | 1,872 | 1,874 |
+| Qwen3.5-2B Q4_K_M, prompt | 2,183 | 2,142 | 3,030 | 3,029 |
+| Qwen3.5-2B, writing | 108.3 | 111.6 | 104.0 | 103.9 |
+| Qwen3.5-2B, writing, replayed | 116.0 | 120.6 | 122.4 | 121.1 |
+
+**It holds more GPU memory, and that is open.** Where passes differ in length, Gemma4 settles at more: 7.6 GB
+and not 4.5 in `written_text_is_what_whole_passes_write` on ROCm, and a peak of 7.7 and not 4.5 to 5.3 in
+`cached_steps_give_the_logits_of_whole_passes` on Vulkan. Nothing ran out of the card's 8 GB with one test
+to a process. The cause was not looked for.
+
 ## How the lengths were checked
 
 A copy of CubeCL reported each launch whose stated length was not the size of its buffer, while every GPU test
