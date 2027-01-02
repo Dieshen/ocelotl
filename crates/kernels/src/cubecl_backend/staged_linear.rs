@@ -125,7 +125,7 @@ fn gemm_f16_cmma<N: Size>(
                 #[unroll]
                 for j in 0..CMMA_COL_TILES {
                     let acc = accs.index(i * CMMA_COL_TILES + j);
-                    cmma::execute::<half::f16, half::f16, f32, f32, _>(&a, b.index(j), acc, acc);
+                    cmma::execute(&a, b.index(j), acc, acc);
                 }
             }
         }

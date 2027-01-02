@@ -300,11 +300,11 @@ fn group_bests_kernel(x: &[f32], out: &mut [f32], keep: u32) {
     #[unroll]
     for step in 0..TOP_GROUP / ELEMENT_THREADS as usize {
         let at = step * threads + tid;
-        let mut value = f32::new(f32::MIN);
+        let mut value = f32::new(f32::MIN as f64);
         if first + at < x.len() {
             let read = x[first + at];
             // False for a NaN too, which has no place in an order.
-            if read.abs() <= f32::new(f32::MAX) {
+            if read.abs() <= f32::new(f32::MAX as f64) {
                 value = read;
             } else {
                 broken += 1;
@@ -378,7 +378,7 @@ fn group_tops_kernel(x: &[f32], out: &mut [f32]) {
     let threads = comptime!(ELEMENT_THREADS as usize);
     let tid = UNIT_POS as usize;
     let first = CUBE_POS_X as usize * TOP_GROUP;
-    let mut best = f32::new(f32::MIN);
+    let mut best = f32::new(f32::MIN as f64);
     let mut place = 0u32;
     let mut broken = 0u32;
     #[unroll]
@@ -387,7 +387,7 @@ fn group_tops_kernel(x: &[f32], out: &mut [f32]) {
         if first + at < x.len() {
             let value = x[first + at];
             // False for a NaN too.
-            if value.abs() <= f32::new(f32::MAX) {
+            if value.abs() <= f32::new(f32::MAX as f64) {
                 if value > best {
                     best = value;
                     place = at as u32;

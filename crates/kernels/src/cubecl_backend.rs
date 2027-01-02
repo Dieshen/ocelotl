@@ -150,7 +150,7 @@ impl CubeClKernelBackend {
             .client()
             .memory_report(cubecl::MemoryScope::CurrentStream)
             .usage()
-            .number_allocs
+            .allocation_count
     }
 
     /// Wait until the device has done everything asked of it so far, where a long
@@ -1712,7 +1712,7 @@ fn gemm_f16_cmma(
             w.slice(col0 * k + kk, w.len()),
             k as u32,
         );
-        cmma::execute::<half::f16, half::f16, f32, f32, _>(&a, &b, &acc, &acc);
+        cmma::execute(&a, &b, &acc, &acc);
     }
     let mut tile = Shared::<[f32]>::new_slice(256usize);
     cmma::store(&mut tile, &acc, 16u32, cmma::MatrixLayout::RowMajor);

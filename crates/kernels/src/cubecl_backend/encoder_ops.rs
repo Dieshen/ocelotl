@@ -1992,7 +1992,7 @@ fn round_rows_kernel<N: Size>(
             inverse = 1.0 / scale;
         }
         // `max` may drop a NaN, which would turn a broken row into zeros.
-        scales[block] = select(total <= f32::new(f32::MAX), scale, total);
+        scales[block] = select(total <= f32::new(f32::MAX as f64), scale, total);
         #[unroll]
         for part in 0..group / (LANES * LANES) {
             let mut packed = Vector::<i32, N>::new(0);
